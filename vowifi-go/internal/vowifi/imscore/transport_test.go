@@ -16,6 +16,7 @@ import (
 	swusim "github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/ipsec3gpp"
 	imsnet "github.com/iniwex5/vowifi-go/internal/vowifi/netstack"
+	"github.com/iniwex5/vowifi-go/internal/vowifi/sipkit"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"go.uber.org/zap"
 )
@@ -165,6 +166,125 @@ func TestInboundListenerFailurePublishesHealthFailure(t *testing.T) {
 	if tx.InboundTransportReady() {
 		t.Fatal("listener remained ready after serve failure")
 	}
+}
+
+func TestSIPNetworkTransportStagesRekeyWithoutMovingOrdinaryTraffic(t *testing.T) {
+	clientEndpoint, serverEndpoint := newSIPMemoryEndpointPair()
+	clientIP := net.ParseIP("2001:db8::10")
+	serverIP := net.ParseIP("2001:db8::20")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	serverNetwork, err := imsnet.NewNetwork(ctx, imsnet.Config{Endpoint: serverEndpoint, LocalIPv6: serverIP})
+	if err != nil {
+		t.Fatalf("NewNetwork server: %v", err)
+	}
+	defer serverNetwork.Close()
+	oldClientPolicy, oldServerPolicy := sipTestIPSecPolicies(clientIP, serverIP)
+	newClientPolicy, newServerPolicy := sipTestRekeyIPSecPolicies(clientIP, serverIP)
+	removeOldServer, err := serverNetwork.InstallIPSec3GPP(ctx, oldServerPolicy)
+	if err != nil {
+		t.Fatalf("Install old server policy: %v", err)
+	}
+	defer removeOldServer()
+	removeNewServer, err := serverNetwork.InstallIPSec3GPP(ctx, newServerPolicy)
+	if err != nil {
+		t.Fatalf("Install new server policy: %v", err)
+	}
+	defer removeNewServer()
+
+	serverUA, err := sipgo.NewUA(sipgo.WithUserAgent("pcscf-rekey-test"), sipgo.WithUserAgentHostname(serverIP.String()))
+	if err != nil {
+		t.Fatalf("NewUA server: %v", err)
+	}
+	defer serverUA.Close()
+	server, err := sipgo.NewServer(serverUA)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	sources := make(chan int, 3)
+	server.OnRegister(func(req *sip.Request, tx sip.ServerTransaction) {
+		sources <- sourcePort(t, req.Source())
+		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil))
+	})
+	serverTCP, err := serverNetwork.ListenTCP(ctx, &net.TCPAddr{IP: serverIP, Port: oldServerPolicy.FlowC.LocalPort})
+	if err != nil {
+		t.Fatalf("server ListenTCP: %v", err)
+	}
+	defer serverTCP.Close()
+	go func() { _ = server.ServeTCP(serverTCP) }()
+
+	tx, err := NewSIPNetworkTransport(SIPNetworkTransportConfig{
+		UserAgent: "vowifi-go-rekey-test", LocalHost: clientIP.String(), LocalPort: 53520,
+		RemoteAddr: net.JoinHostPort(serverIP.String(), "5060"), Timeout: 2 * time.Second,
+		InnerPacketEndpoint: clientEndpoint,
+	})
+	if err != nil {
+		t.Fatalf("NewSIPNetworkTransport: %v", err)
+	}
+	if err := tx.StartInbound(ctx); err != nil {
+		t.Fatalf("StartInbound: %v", err)
+	}
+	cleanup, err := tx.InstallIPSec3GPP(ctx, oldClientPolicy)
+	if err != nil {
+		t.Fatalf("Install old client policy: %v", err)
+	}
+	defer cleanup()
+	defer tx.Close()
+
+	rekeyHandle, err := tx.BeginIPSec3GPPRekey(ctx, newClientPolicy)
+	if err != nil {
+		t.Fatalf("BeginIPSec3GPPRekey: %v", err)
+	}
+	oldRequest := rekeyTestREGISTER(t, clientIP, 1)
+	if _, err := tx.Do(ctx, oldRequest); err != nil {
+		t.Fatalf("ordinary request on old generation: %v", err)
+	}
+	newRequest := rekeyTestREGISTER(t, clientIP, 2)
+	if _, err := rekeyHandle.Do(ctx, newRequest); err != nil {
+		t.Fatalf("authentication request on staged generation: %v", err)
+	}
+	if err := rekeyHandle.Commit(); err != nil {
+		t.Fatalf("Commit rekey: %v", err)
+	}
+	activeRequest := rekeyTestREGISTER(t, clientIP, 3)
+	if _, err := tx.Do(ctx, activeRequest); err != nil {
+		t.Fatalf("ordinary request on committed generation: %v", err)
+	}
+	for index, want := range []int{oldClientPolicy.LocalPortC, newClientPolicy.LocalPortC, newClientPolicy.LocalPortC} {
+		select {
+		case got := <-sources:
+			if got != want {
+				t.Fatalf("request %d source port=%d want %d", index+1, got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("request %d observation timeout: %v", index+1, ctx.Err())
+		}
+	}
+	if port := sourcePort(t, tx.InboundAddr()); port != oldClientPolicy.LocalPortS {
+		t.Fatalf("rekey changed protected server listener to %d", port)
+	}
+}
+
+func rekeyTestREGISTER(t *testing.T, localIP net.IP, cseq uint32) *sip.Request {
+	t.Helper()
+	req, err := sipkit.BuildIMSRequest(sipkit.IMSRequestConfig{
+		Method:     sip.REGISTER,
+		RequestURI: sipkit.SIPURI("", "ims.example"),
+		From:       sipkit.SIPURI("001010123456789", "ims.example"),
+		To:         sipkit.SIPURI("001010123456789", "ims.example"),
+		Contact:    sipkit.SIPURI("001010123456789", localIP.String()),
+		CallID:     "rekey-test@" + localIP.String(),
+		FromTag:    "rekey-test",
+		CSeq:       cseq,
+		LocalHost:  localIP.String(),
+		LocalPort:  53520,
+		Transport:  "tcp",
+	})
+	if err != nil {
+		t.Fatalf("BuildIMSRequest: %v", err)
+	}
+	return req
 }
 
 func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *testing.T) {
@@ -600,6 +720,27 @@ func sipTestIPSecPolicies(clientIP, serverIP net.IP) (ipsec3gpp.Policy, ipsec3gp
 		FlowS:  flow(32909, 50366, 4014258191, 18878377),
 		Replay: 32,
 	}
+	return client, server
+}
+
+func sipTestRekeyIPSecPolicies(clientIP, serverIP net.IP) (ipsec3gpp.Policy, ipsec3gpp.Policy) {
+	client, server := sipTestIPSecPolicies(clientIP, serverIP)
+	client.LocalPortC = 50962
+	client.RemotePortC = 32910
+	client.FlowC.LocalPort = 50962
+	client.FlowC.OutboundSPI = 28878376
+	client.FlowC.InboundSPI = 3598682164
+	client.FlowS.RemotePort = 32910
+	client.FlowS.OutboundSPI = 28878377
+	client.FlowS.InboundSPI = 3014258191
+	server.LocalPortS = 32910
+	server.RemotePortS = 50962
+	server.FlowC.RemotePort = 50962
+	server.FlowC.OutboundSPI = 3598682164
+	server.FlowC.InboundSPI = 28878376
+	server.FlowS.LocalPort = 32910
+	server.FlowS.OutboundSPI = 3014258191
+	server.FlowS.InboundSPI = 28878377
 	return client, server
 }
 

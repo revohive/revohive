@@ -16,6 +16,8 @@ const (
 	ipProtoESP byte = 50
 )
 
+var ErrInboundSPIUnavailable = errors.New("ipsec3gpp: inbound ESP SPI unavailable")
+
 type Transport struct {
 	policy Policy
 
@@ -148,8 +150,7 @@ func (t *Transport) TransformInbound(packet []byte) ([]byte, bool, error) {
 	spi := binary.BigEndian.Uint32(info.payload[:4])
 	flow := t.inbound[spi]
 	if flow == nil {
-		t.transformErrors.Add(1)
-		return nil, true, fmt.Errorf("ipsec3gpp: inbound ESP SPI 0x%08x unavailable", spi)
+		return nil, true, fmt.Errorf("%w: 0x%08x", ErrInboundSPIUnavailable, spi)
 	}
 	plain, nextHeader, err := ipsec.DecapsulateWithNextHeaderInto(nil, flow.inSA, info.payload)
 	if err != nil {

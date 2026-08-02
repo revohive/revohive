@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iniwex5/vowifi-go/engine/ikev2"
 	swusim "github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/engine/swu"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/imscore"
@@ -318,10 +319,17 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 	if sipCfg.LocalPort <= 0 {
 		sipCfg.LocalPort = imscore.GenerateRandomSIPPort()
 	}
-	if localHost := imsLocalHostForStart(session); localHost != "" {
-		sipCfg.LocalHost = localHost
+	ipStack := ""
+	if prepared != nil {
+		ipStack = prepared.EffectiveCarrier.IPStack
 	}
-	sipCfg.RemoteAddr = imsPCSCFAddrForStart(session)
+	if localHost, registrars := imsSIPNetworkForStart(session, ipStack); localHost != "" {
+		sipCfg.LocalHost = localHost
+		sipCfg.RegistrarCandidates = registrars
+		if len(registrars) > 0 {
+			sipCfg.RemoteAddr = registrars[0]
+		}
+	}
 	if sipCfg.Transport == "" {
 		sipCfg.Transport = "udp"
 	}
@@ -340,8 +348,9 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 		zap.String("route", registerRoute),
 		zap.String("preset_id", imsPresetIDForLog(prepared)),
 		zap.String("register_template", imsRegisterTemplateForLog(prepared)),
-		zap.String("register_policy", "default"),
-		zap.String("register_policy_source", "default"),
+		zap.String("register_policy", firstNonEmpty(sipCfg.RegisterPolicy.ID, "default")),
+		zap.String("register_policy_source", registerPolicySourceForLog(sipCfg)),
+		zap.Strings("registrar_candidates", sipCfg.RegistrarCandidates),
 	)
 	var akaProvider swusim.AKAProvider
 	if req.SIM != nil {
@@ -443,6 +452,16 @@ func applyIMSRegisterTemplate(cfg *imscore.SIPMessageConfig, tpl carrier.IMSRegi
 	if tpl.UsePlainDigestPlaceholder {
 		cfg.UsePlainDigestPlaceholder = true
 	}
+	if tpl.EnableInitialRejectFallback {
+		cfg.EnableInitialRejectFallback = true
+	}
+	cfg.RegisterPolicy = imscore.RegisterPolicy{
+		ID:                               strings.TrimSpace(tpl.RegisterPolicy.ID),
+		TemporaryStatusCodes:             append([]int(nil), tpl.RegisterPolicy.TemporaryStatusCodes...),
+		ForbiddenStatusCodes:             append([]int(nil), tpl.RegisterPolicy.ForbiddenStatusCodes...),
+		InitialRejectFallbackStatusCodes: append([]int(nil), tpl.RegisterPolicy.InitialRejectFallbackStatusCodes...),
+		TemporaryRetrySeconds:            tpl.RegisterPolicy.TemporaryRetrySeconds,
+	}
 	if len(tpl.SecurityClientMechanisms) > 0 {
 		cfg.SecurityClientMechanisms = securityMechanismsForStart(tpl.SecurityClientMechanisms)
 	}
@@ -453,7 +472,7 @@ func defaultSIPTransportForStart(req StartRequest, _ *identity.PreparedSession, 
 		UserAgent:           firstNonEmpty(sipCfg.UserAgent, imscore.ResolveUserAgentForModel(sipCfg.DeviceModel)),
 		LocalHost:           sipCfg.LocalHost,
 		LocalPort:           sipCfg.LocalPort,
-		RemoteAddr:          firstNonEmpty(sipCfg.RemoteAddr, imsPCSCFAddrForStart(session)),
+		RemoteAddr:          firstNonEmpty(sipCfg.RemoteAddr, firstRegistrarForStart(session)),
 		Timeout:             30 * time.Second,
 		InnerPacketEndpoint: session.InnerPacketEndpoint(),
 		LogSIPPlaintext:     true,
@@ -510,6 +529,15 @@ func imsRegisterTemplateForLog(prepared *identity.PreparedSession) string {
 	return id
 }
 
+func registerPolicySourceForLog(cfg imscore.SIPMessageConfig) string {
+	if strings.TrimSpace(cfg.RegisterPolicy.ID) != "" || cfg.EnableInitialRejectFallback ||
+		len(cfg.RegisterPolicy.TemporaryStatusCodes) > 0 || len(cfg.RegisterPolicy.ForbiddenStatusCodes) > 0 ||
+		len(cfg.RegisterPolicy.InitialRejectFallbackStatusCodes) > 0 {
+		return "carrier"
+	}
+	return "default"
+}
+
 func preparedProfileSMSC(prepared *identity.PreparedSession) string {
 	if prepared == nil {
 		return ""
@@ -526,42 +554,71 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func imsLocalHostForStart(session *swu.Session) string {
+func imsSIPNetworkForStart(session *swu.Session, preferredStack string) (string, []string) {
 	if session == nil {
-		return ""
+		return "", nil
 	}
-	cp := session.CPConfig()
-	for _, ip := range cp.IPv4Addrs {
-		if ip4 := ip.To4(); ip4 != nil {
-			return ip4.String()
-		}
-	}
-	for _, ip := range cp.IPv6Addrs {
-		if ip16 := ip.To16(); ip16 != nil {
-			return ip16.String()
-		}
-	}
-	return ""
+	return selectIMSSIPNetwork(session.CPConfig(), preferredStack)
 }
 
-func imsPCSCFAddrForStart(session *swu.Session) string {
-	if session == nil {
-		return ""
-	}
-	cp := session.CPConfig()
+func selectIMSSIPNetwork(cp ikev2.CPConfig, preferredStack string) (string, []string) {
+	registrarsByFamily := map[int][]string{4: {}, 6: {}}
+	seen := make(map[string]struct{})
 	for _, attr := range cp.Raw {
+		var ip net.IP
+		family := 0
 		switch attr.Type {
 		case 20:
 			if len(attr.Value) >= net.IPv4len {
-				return net.JoinHostPort(net.IP(attr.Value[:net.IPv4len]).String(), "5060")
+				ip = net.IP(attr.Value[:net.IPv4len])
+				family = 4
 			}
 		case 21:
 			if len(attr.Value) >= net.IPv6len {
-				return net.JoinHostPort(net.IP(attr.Value[:net.IPv6len]).String(), "5060")
+				ip = net.IP(attr.Value[:net.IPv6len])
+				family = 6
+			}
+		}
+		if family == 0 || ip == nil || ip.IsUnspecified() {
+			continue
+		}
+		addr := net.JoinHostPort(ip.String(), "5060")
+		if _, ok := seen[addr]; ok {
+			continue
+		}
+		seen[addr] = struct{}{}
+		registrarsByFamily[family] = append(registrarsByFamily[family], addr)
+	}
+	localByFamily := map[int][]net.IP{4: cp.IPv4Addrs, 6: cp.IPv6Addrs}
+	families := []int{4, 6}
+	if strings.EqualFold(strings.TrimSpace(preferredStack), "ipv6") {
+		families = []int{6, 4}
+	}
+	for _, family := range families {
+		if len(registrarsByFamily[family]) == 0 {
+			continue
+		}
+		for _, ip := range localByFamily[family] {
+			if family == 4 {
+				if ip4 := ip.To4(); ip4 != nil {
+					return ip4.String(), registrarsByFamily[family]
+				}
+				continue
+			}
+			if ip.To4() == nil && ip.To16() != nil {
+				return ip.String(), registrarsByFamily[family]
 			}
 		}
 	}
-	return ""
+	return "", nil
+}
+
+func firstRegistrarForStart(session *swu.Session) string {
+	_, registrars := imsSIPNetworkForStart(session, "")
+	if len(registrars) == 0 {
+		return ""
+	}
+	return registrars[0]
 }
 
 func connectSWUUDP(ctx context.Context, cfg *swu.Config, logger *zap.Logger) (*swu.Session, error) {

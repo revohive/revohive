@@ -130,6 +130,12 @@ func dialTCPWithKeepalive(
 	default:
 	}
 	if localAddr != (tcpip.FullAddress{}) {
+		// IMS sec-agree assigns a fixed protected client port that must be
+		// reused when an on-demand TCP flow is recreated. Allow a new endpoint
+		// to reclaim that port after the previous connection has closed or is
+		// waiting out TCP teardown; the transport still serializes creation so
+		// this cannot create two active flows for the same security generation.
+		ep.SocketOptions().SetReuseAddress(true)
 		if tcpErr = ep.Bind(localAddr); tcpErr != nil {
 			return fail(fmt.Errorf("bind %v: %s", tcpFullAddress(localAddr), tcpErr))
 		}

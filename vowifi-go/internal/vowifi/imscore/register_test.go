@@ -47,6 +47,44 @@ func (t errorSIPTransport) Do(context.Context, *sip.Request) (*sip.Response, err
 	return nil, t.err
 }
 
+type scriptedAKAProvider struct {
+	results []swusim.AKAResult
+	errors  []error
+	calls   int
+}
+
+func (p *scriptedAKAProvider) CalculateAKA(_, _ []byte) (swusim.AKAResult, error) {
+	index := p.calls
+	p.calls++
+	if index >= len(p.results) {
+		return swusim.AKAResult{}, errors.New("unexpected AKA calculation")
+	}
+	var err error
+	if index < len(p.errors) {
+		err = p.errors[index]
+	}
+	return p.results[index], err
+}
+
+type scriptedRegisterTransport struct {
+	requests []*sip.Request
+	handle   func(int, *sip.Request) (*sip.Response, error)
+	selected []string
+}
+
+func (t *scriptedRegisterTransport) Do(_ context.Context, req *sip.Request) (*sip.Response, error) {
+	t.requests = append(t.requests, req)
+	if t.handle == nil {
+		return sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil), nil
+	}
+	return t.handle(len(t.requests), req)
+}
+
+func (t *scriptedRegisterTransport) SelectRegistrar(_ context.Context, registrar string) error {
+	t.selected = append(t.selected, registrar)
+	return nil
+}
+
 func (f *fakeSIPTransport) Do(_ context.Context, req *sip.Request) (*sip.Response, error) {
 	f.requests = append(f.requests, req)
 	switch len(f.requests) {
@@ -71,6 +109,47 @@ type fakeIPSec3GPPInstaller struct {
 	policies      []ipsec3gpp.Policy
 	cleanupCalled bool
 	err           error
+}
+
+type fakeIPSec3GPPRekeyer struct {
+	tx       SIPTransport
+	policies []ipsec3gpp.Policy
+	handle   *fakeIPSec3GPPRekey
+	handles  []*fakeIPSec3GPPRekey
+}
+
+type fakeIPSec3GPPRekey struct {
+	tx        SIPTransport
+	doCalls   int
+	committed bool
+	aborted   bool
+}
+
+func (f *fakeIPSec3GPPRekeyer) InstallIPSec3GPP(_ context.Context, policy ipsec3gpp.Policy) (func() error, error) {
+	f.policies = append(f.policies, policy)
+	return func() error { return nil }, nil
+}
+
+func (f *fakeIPSec3GPPRekeyer) BeginIPSec3GPPRekey(_ context.Context, policy ipsec3gpp.Policy) (IPSec3GPPRekey, error) {
+	f.policies = append(f.policies, policy)
+	f.handle = &fakeIPSec3GPPRekey{tx: f.tx}
+	f.handles = append(f.handles, f.handle)
+	return f.handle, nil
+}
+
+func (f *fakeIPSec3GPPRekey) Do(ctx context.Context, req *sip.Request) (*sip.Response, error) {
+	f.doCalls++
+	return f.tx.Do(ctx, req)
+}
+
+func (f *fakeIPSec3GPPRekey) Commit() error {
+	f.committed = true
+	return nil
+}
+
+func (f *fakeIPSec3GPPRekey) Abort() error {
+	f.aborted = true
+	return nil
 }
 
 func (f *fakeIPSec3GPPInstaller) InstallIPSec3GPP(_ context.Context, policy ipsec3gpp.Policy) (func() error, error) {
@@ -523,16 +602,18 @@ func TestServiceRegisterAcceptsO2SecurityServerWithoutEAlg(t *testing.T) {
 			IK:  bytes.Repeat([]byte{0xb2}, 16),
 		}},
 		SIP: SIPMessageConfig{
-			Domain:              "ims.mnc003.mcc262.3gppnetwork.org",
-			PrivateIdentity:     "262036015762730@ims.mnc003.mcc262.3gppnetwork.org",
-			LocalHost:           "2001:db8::10",
-			LocalPort:           50667,
-			RemoteAddr:          "[2001:db8::20]:5060",
-			SecAgreeMode:        "required",
-			SecurityClientSPI:   4016352514,
-			SecurityClientSPIs:  3228772543,
-			SecurityClientPort:  61664,
-			SecurityClientPortS: 56991,
+			Domain:                   "ims.mnc003.mcc262.3gppnetwork.org",
+			MCC:                      "262",
+			PrivateIdentity:          "262036015762730@ims.mnc003.mcc262.3gppnetwork.org",
+			LocalHost:                "2001:db8::10",
+			LocalPort:                50667,
+			RemoteAddr:               "[2001:db8::20]:5060",
+			SecAgreeMode:             "required",
+			IncludePANIAuthenticated: true,
+			SecurityClientSPI:        4016352514,
+			SecurityClientSPIs:       3228772543,
+			SecurityClientPort:       61664,
+			SecurityClientPortS:      56991,
 		},
 	})
 
@@ -574,6 +655,7 @@ func TestServiceRegisterAcceptsO2SecurityServerWithoutEAlg(t *testing.T) {
 	if auth == nil || ParseDigestChallenge(auth.Value())["realm"] != "epc.mnc007.mcc262.3gppnetwork.org" {
 		t.Fatalf("Authorization=%v", auth)
 	}
+	authenticatedAuthorization := auth.Value()
 	if len(installer.policies) != 1 {
 		t.Fatalf("installed policies=%d", len(installer.policies))
 	}
@@ -604,11 +686,437 @@ func TestServiceRegisterAcceptsO2SecurityServerWithoutEAlg(t *testing.T) {
 	if refreshCSeq := refresh.CSeq(); refreshCSeq == nil || refreshCSeq.SeqNo != 3 {
 		t.Fatalf("refresh REGISTER CSeq=%v", refreshCSeq)
 	}
+	if auth := refresh.GetHeader("Authorization"); auth == nil || auth.Value() != authenticatedAuthorization {
+		t.Fatalf("refresh REGISTER Authorization=%v want last successful AKA authorization", auth)
+	}
+	if pani := refresh.GetHeader("P-Access-Network-Info"); pani == nil || pani.Value() != "IEEE-802.11;country=DE" {
+		t.Fatalf("refresh REGISTER PANI=%v", pani)
+	}
+	refreshSecurity := refresh.GetHeader("Security-Client")
+	if refreshSecurity == nil {
+		t.Fatal("refresh REGISTER missing Security-Client")
+	}
+	refreshOffers, err := ipsec3gpp.ParseSecurityMechanisms(refreshSecurity.Value())
+	if err != nil || len(refreshOffers) == 0 {
+		t.Fatalf("refresh Security-Client=%v err=%v", refreshOffers, err)
+	}
+	if refreshOffers[0].PortS != policy.LocalPortS || refreshOffers[0].PortC == policy.LocalPortC || refreshOffers[0].SPIc == policy.FlowC.InboundSPI || refreshOffers[0].SPIs == policy.FlowS.InboundSPI {
+		t.Fatalf("refresh Security-Client did not keep port-s and rotate port-c/SPIs: %+v old=%+v", refreshOffers[0], policy)
+	}
 	if err := svc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if got := svc.GetSecurityVerify(); got != "" {
 		t.Fatalf("Security-Verify retained after close: %q", got)
+	}
+}
+
+func TestServiceRefreshHandlesFreshAKAChallengeWithoutBootstrapDigest(t *testing.T) {
+	initialNonce := lifecycleAKANonce(0x10)
+	refreshNonce := lifecycleAKANonce(0x40)
+	tx := &scriptedRegisterTransport{}
+	tx.handle = func(index int, req *sip.Request) (*sip.Response, error) {
+		switch index {
+		case 1:
+			return lifecycleREGISTERChallenge(req, initialNonce), nil
+		case 2:
+			return sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil), nil
+		case 3:
+			auth := req.GetHeader("Authorization")
+			if auth == nil || ParseDigestChallenge(auth.Value())["nonce"] != initialNonce {
+				return sip.NewResponseFromRequest(req, sip.StatusServiceUnavailable, "cached digest missing", nil), nil
+			}
+			res := sip.NewResponseFromRequest(req, sip.StatusUnauthorized, "Unauthorized", nil)
+			res.AppendHeader(sip.NewHeader("WWW-Authenticate", `Digest realm="ims.example", nonce="`+refreshNonce+`", algorithm=AKAv1-MD5`))
+			return res, nil
+		case 4:
+			auth := req.GetHeader("Authorization")
+			fields := map[string]string{}
+			if auth != nil {
+				fields = ParseDigestChallenge(auth.Value())
+			}
+			if fields["nonce"] != refreshNonce || fields["response"] == "" {
+				return nil, errors.New("refresh challenge response is missing")
+			}
+			return sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil), nil
+		default:
+			return nil, errors.New("unexpected REGISTER transaction")
+		}
+	}
+	svc := NewService(Config{
+		IMSI:         "001010123456789",
+		SIPTransport: tx,
+		SIM:          &fakeAKAProvider{res: swusim.AKAResult{RES: []byte{0x11, 0x22, 0x33, 0x44}}},
+		SIP: SIPMessageConfig{
+			Domain: "ims.example", MCC: "262", LocalHost: "192.0.2.10", Transport: "tcp",
+			SecAgreeMode: "off", IncludePANIAuthenticated: true,
+		},
+	})
+	if err := svc.Register(context.Background()); err != nil {
+		t.Fatalf("initial Register: %v", err)
+	}
+	if err := svc.Register(context.Background()); err != nil {
+		t.Fatalf("refresh Register: %v", err)
+	}
+	if len(tx.requests) != 4 {
+		t.Fatalf("REGISTER requests=%d want 4", len(tx.requests))
+	}
+	refresh := tx.requests[2]
+	initialAuth := tx.requests[1].GetHeader("Authorization")
+	refreshAuth := refresh.GetHeader("Authorization")
+	if initialAuth == nil || refreshAuth == nil || refreshAuth.Value() != initialAuth.Value() {
+		t.Fatalf("refresh first leg did not reuse last successful AKA authorization:\n%s", refresh.String())
+	}
+	if pani := refresh.GetHeader("P-Access-Network-Info"); pani == nil {
+		t.Fatalf("refresh first leg is missing PANI:\n%s", refresh.String())
+	}
+}
+
+func TestServiceRegisterCompletesAUTSChallengeLoop(t *testing.T) {
+	firstNonce := lifecycleAKANonce(0x10)
+	secondNonce := lifecycleAKANonce(0x40)
+	tx := &scriptedRegisterTransport{}
+	tx.handle = func(index int, req *sip.Request) (*sip.Response, error) {
+		switch index {
+		case 1:
+			return lifecycleREGISTERChallenge(req, firstNonce), nil
+		case 2:
+			auth := req.GetHeader("Authorization")
+			if auth == nil || ParseDigestChallenge(auth.Value())["auts"] == "" {
+				return nil, errors.New("AUTS Authorization is missing")
+			}
+			return lifecycleREGISTERChallenge(req, secondNonce), nil
+		case 3:
+			auth := req.GetHeader("Authorization")
+			fields := map[string]string{}
+			if auth != nil {
+				fields = ParseDigestChallenge(auth.Value())
+			}
+			if fields["nonce"] != secondNonce || fields["response"] == "" || fields["auts"] != "" {
+				return nil, fmt.Errorf("final AKA Authorization fields=%v", fields)
+			}
+			return sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil), nil
+		default:
+			return nil, errors.New("unexpected REGISTER transaction")
+		}
+	}
+	sim := &scriptedAKAProvider{
+		results: []swusim.AKAResult{
+			{AUTS: bytes.Repeat([]byte{0xa5}, 14)},
+			{RES: []byte{0x11, 0x22, 0x33, 0x44}},
+		},
+		errors: []error{swusim.ErrSyncFailure, nil},
+	}
+	svc := NewService(Config{
+		IMSI: "001010123456789", SIPTransport: tx, SIM: sim,
+		SIP: SIPMessageConfig{Domain: "ims.example", LocalHost: "192.0.2.10", SecAgreeMode: "off"},
+	})
+	if err := svc.Register(context.Background()); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if sim.calls != 2 || len(tx.requests) != 3 {
+		t.Fatalf("AKA calls=%d REGISTER requests=%d", sim.calls, len(tx.requests))
+	}
+	for index, want := range []uint32{1, 2, 3} {
+		if cseq := tx.requests[index].CSeq(); cseq == nil || cseq.SeqNo != want {
+			t.Fatalf("request %d CSeq=%v want %d", index, cseq, want)
+		}
+	}
+}
+
+func TestServiceRefreshStagesAndCommitsAuthenticatedIPSecRekey(t *testing.T) {
+	oldSecurity := "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=11;spi-s=22;port-c=5070;port-s=5080"
+	newSecurity := "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=33;spi-s=44;port-c=5071;port-s=5080"
+	tx := &scriptedRegisterTransport{}
+	tx.handle = func(index int, req *sip.Request) (*sip.Response, error) {
+		switch index {
+		case 1:
+			res := lifecycleREGISTERChallenge(req, lifecycleAKANonce(0x20))
+			res.AppendHeader(sip.NewHeader("Security-Server", newSecurity))
+			return res, nil
+		case 2:
+			return sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil), nil
+		default:
+			return nil, errors.New("unexpected REGISTER transaction")
+		}
+	}
+	rekeyer := &fakeIPSec3GPPRekeyer{tx: tx}
+	svc := NewService(Config{
+		IMSI: "001010123456789", SIPTransport: tx, IPSec3GPPInstaller: rekeyer,
+		SIM: &fakeAKAProvider{res: swusim.AKAResult{
+			RES: []byte{0x11, 0x22, 0x33, 0x44},
+			CK:  bytes.Repeat([]byte{0xa1}, 16),
+			IK:  bytes.Repeat([]byte{0xb2}, 16),
+		}},
+		SIP: SIPMessageConfig{
+			Domain: "ims.example", LocalHost: "192.0.2.10", RemoteAddr: "192.0.2.20:5060", Transport: "tcp",
+			SecurityClientMechanisms: []SecurityMechanism{{Alg: "hmac-sha-1-96", EAlg: "null"}},
+		},
+	})
+	svc.contactRegistered.Store(true)
+	svc.registered.Store(true)
+	svc.storeRegisterAuthorization(`Digest username="001010123456789@ims.example",realm="ims.example",nonce="old",uri="sip:ims.example",response="old-response",algorithm=AKAv1-MD5`, false)
+	svc.securityInstallMu.Lock()
+	svc.ipsec3gppInstalled = true
+	svc.securityVerifyHeader = oldSecurity
+	svc.protectedRoute = protectedSIPRoute{RemoteIP: "192.0.2.20", LocalPortC: 5062, LocalPortS: 5064, RemotePortS: 5080}
+	svc.securityInstallMu.Unlock()
+	if err := svc.Register(context.Background()); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if len(tx.requests) != 2 {
+		t.Fatalf("REGISTER requests=%d want 2", len(tx.requests))
+	}
+	firstAuthorization := tx.requests[0].GetHeader("Authorization")
+	if firstAuthorization == nil || ParseDigestChallenge(firstAuthorization.Value())["nonce"] != "old" {
+		t.Fatalf("refresh did not carry cached AKA authorization: %v", firstAuthorization)
+	}
+	firstSecurity := tx.requests[0].GetHeader("Security-Client")
+	secondSecurity := tx.requests[1].GetHeader("Security-Client")
+	if firstSecurity == nil || secondSecurity == nil || firstSecurity.Value() != secondSecurity.Value() {
+		t.Fatalf("rekey Security-Client changed across challenge: first=%v second=%v", firstSecurity, secondSecurity)
+	}
+	if verify := tx.requests[1].GetHeader("Security-Verify"); verify == nil || verify.Value() != newSecurity {
+		t.Fatalf("authenticated re-registration Security-Verify=%v want %q", verify, newSecurity)
+	}
+	if rekeyer.handle == nil || !rekeyer.handle.committed || rekeyer.handle.aborted {
+		t.Fatalf("rekey handle=%+v", rekeyer.handle)
+	}
+	if len(rekeyer.policies) != 1 {
+		t.Fatalf("rekey policies=%d", len(rekeyer.policies))
+	}
+	policy := rekeyer.policies[0]
+	if policy.LocalPortS != 5064 || policy.LocalPortC == 5062 || policy.RemotePortS != 5080 || policy.RemotePortC != 5071 {
+		t.Fatalf("rekey policy=%+v", policy)
+	}
+	if got := svc.GetSecurityVerify(); got != newSecurity {
+		t.Fatalf("Security-Verify=%q want %q", got, newSecurity)
+	}
+	active, ok := svc.protectedSIPRoute()
+	if !ok || active.LocalPortC != policy.LocalPortC || active.LocalPortS != 5064 {
+		t.Fatalf("active protected route=%+v installed=%t", active, ok)
+	}
+}
+
+func TestServiceRefreshAbortsIncompleteRekeyBeforeAUTS(t *testing.T) {
+	oldSecurity := "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=11;spi-s=22;port-c=5070;port-s=5080"
+	firstSecurity := "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=33;spi-s=44;port-c=5071;port-s=5080"
+	finalSecurity := "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=55;spi-s=66;port-c=5072;port-s=5080"
+	nonces := []string{lifecycleAKANonce(0x10), lifecycleAKANonce(0x30), lifecycleAKANonce(0x50)}
+	tx := &scriptedRegisterTransport{}
+	tx.handle = func(index int, req *sip.Request) (*sip.Response, error) {
+		challenge := func(nonce, security string) *sip.Response {
+			res := lifecycleREGISTERChallenge(req, nonce)
+			res.AppendHeader(sip.NewHeader("Security-Server", security))
+			return res
+		}
+		switch index {
+		case 1:
+			return challenge(nonces[0], firstSecurity), nil
+		case 2:
+			auth := req.GetHeader("Authorization")
+			if auth == nil || ParseDigestChallenge(auth.Value())["response"] == "" {
+				return nil, errors.New("first rekey AKA response is missing")
+			}
+			return challenge(nonces[1], firstSecurity), nil
+		case 3:
+			auth := req.GetHeader("Authorization")
+			if auth == nil || ParseDigestChallenge(auth.Value())["auts"] == "" {
+				return nil, errors.New("AUTS response is missing")
+			}
+			return challenge(nonces[2], finalSecurity), nil
+		case 4:
+			auth := req.GetHeader("Authorization")
+			if auth == nil || ParseDigestChallenge(auth.Value())["response"] == "" {
+				return nil, errors.New("final rekey AKA response is missing")
+			}
+			return sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil), nil
+		default:
+			return nil, errors.New("unexpected REGISTER transaction")
+		}
+	}
+	sim := &scriptedAKAProvider{
+		results: []swusim.AKAResult{
+			{RES: []byte{0x11, 0x22, 0x33, 0x44}, CK: bytes.Repeat([]byte{0xa1}, 16), IK: bytes.Repeat([]byte{0xb1}, 16)},
+			{AUTS: bytes.Repeat([]byte{0xa5}, 14)},
+			{RES: []byte{0x55, 0x66, 0x77, 0x88}, CK: bytes.Repeat([]byte{0xa2}, 16), IK: bytes.Repeat([]byte{0xb2}, 16)},
+		},
+		errors: []error{nil, swusim.ErrSyncFailure, nil},
+	}
+	rekeyer := &fakeIPSec3GPPRekeyer{tx: tx}
+	svc := NewService(Config{
+		IMSI: "001010123456789", SIPTransport: tx, IPSec3GPPInstaller: rekeyer, SIM: sim,
+		SIP: SIPMessageConfig{
+			Domain: "ims.example", LocalHost: "192.0.2.10", RemoteAddr: "192.0.2.20:5060", Transport: "tcp",
+			SecurityClientMechanisms: []SecurityMechanism{{Alg: "hmac-sha-1-96", EAlg: "null"}},
+		},
+	})
+	svc.contactRegistered.Store(true)
+	svc.registered.Store(true)
+	svc.storeRegisterAuthorization(`Digest username="001010123456789@ims.example",realm="ims.example",nonce="old",uri="sip:ims.example",response="old-response",algorithm=AKAv1-MD5`, false)
+	svc.securityInstallMu.Lock()
+	svc.ipsec3gppInstalled = true
+	svc.securityVerifyHeader = oldSecurity
+	svc.protectedRoute = protectedSIPRoute{RemoteIP: "192.0.2.20", LocalPortC: 5062, LocalPortS: 5064, RemotePortS: 5080}
+	svc.activeSecurityClient = securityClientProposal{SPIc: 77, SPIs: 88, PortC: 5062, PortS: 5064}
+	svc.securityInstallMu.Unlock()
+
+	if err := svc.Register(context.Background()); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if len(tx.requests) != 4 || sim.calls != 3 {
+		t.Fatalf("REGISTER requests=%d AKA calls=%d", len(tx.requests), sim.calls)
+	}
+	if len(rekeyer.handles) != 2 {
+		t.Fatalf("rekey generations=%d want 2", len(rekeyer.handles))
+	}
+	first, final := rekeyer.handles[0], rekeyer.handles[1]
+	if first.doCalls != 1 || !first.aborted || first.committed {
+		t.Fatalf("incomplete rekey=%+v", first)
+	}
+	if final.doCalls != 1 || final.aborted || !final.committed {
+		t.Fatalf("final rekey=%+v", final)
+	}
+	if got := svc.GetSecurityVerify(); got != finalSecurity {
+		t.Fatalf("Security-Verify=%q want %q", got, finalSecurity)
+	}
+}
+
+func TestRegisterFailurePreservesRetryHintsAndExpiryState(t *testing.T) {
+	now := time.Date(2026, 7, 11, 7, 12, 54, 0, time.UTC)
+	svc := NewService(Config{
+		Now: func() time.Time { return now },
+		SIP: SIPMessageConfig{Domain: "ims.example", LocalHost: "192.0.2.10", SecAgreeMode: "off"},
+	})
+	res := sip.NewResponse(sip.StatusServiceUnavailable, "Service Unavailable")
+	res.AppendHeader(sip.NewHeader("Retry-After", "89 (registrar busy);duration=30"))
+	err := newRegisterResponseError(registerRefresh, res, "")
+	if err.RetryAfter != 89*time.Second || err.MinExpires != 0 {
+		t.Fatalf("retry hints=%+v", err)
+	}
+	svc.registered.Store(true)
+	svc.contactRegistered.Store(true)
+	svc.smsReady.Store(true)
+	svc.lifecycleMu.Lock()
+	svc.registrationExpiresAt = now.Add(12 * time.Minute)
+	svc.lifecycleMu.Unlock()
+	svc.deferRegisterRetry(err, 30*time.Second)
+	if wait := svc.nextLifecycleWait(30 * time.Second); wait != 30*time.Second {
+		t.Fatalf("lifecycle wait=%v; stale refresh deadline caused a busy loop", wait)
+	}
+	if svc.registrationDue(now.Add(88 * time.Second)) {
+		t.Fatal("REGISTER retried before Retry-After elapsed")
+	}
+	if !svc.registrationDue(now.Add(89 * time.Second)) {
+		t.Fatal("REGISTER not due when Retry-After elapsed")
+	}
+	if !svc.IsRegistered() {
+		t.Fatal("valid existing registration was cleared by refresh failure")
+	}
+	now = now.Add(12 * time.Minute)
+	if svc.IsRegistered() || svc.contactRegistered.Load() || svc.smsReady.Load() {
+		t.Fatal("expired registration retained IMS/SMS readiness")
+	}
+}
+
+func TestFailedRefreshKeepsExistingNegotiatedKeepalive(t *testing.T) {
+	tx := &scriptedRegisterTransport{}
+	tx.handle = func(_ int, req *sip.Request) (*sip.Response, error) {
+		res := sip.NewResponseFromRequest(req, sip.StatusServiceUnavailable, "Service Unavailable", nil)
+		res.AppendHeader(sip.NewHeader("Retry-After", "89"))
+		return res, nil
+	}
+	svc := NewService(Config{
+		SIPTransport: tx,
+		SIP:          SIPMessageConfig{Domain: "ims.example", LocalHost: "192.0.2.10", Transport: "tcp", SecAgreeMode: "off"},
+	})
+	svc.registered.Store(true)
+	svc.contactRegistered.Store(true)
+	want := sipKeepalivePolicy{minInterval: 48 * time.Second, maxInterval: 60 * time.Second}
+	svc.setSIPKeepalivePolicy(want)
+	if err := svc.Register(context.Background()); err == nil {
+		t.Fatal("refresh unexpectedly succeeded")
+	}
+	if got := svc.currentSIPKeepalivePolicy(); got != want {
+		t.Fatalf("keepalive after failed refresh=%+v want %+v", got, want)
+	}
+}
+
+func TestRegisterIntervalTooBriefUpdatesRequestedExpiry(t *testing.T) {
+	now := time.Date(2026, 7, 11, 7, 12, 54, 0, time.UTC)
+	svc := NewService(Config{
+		Now: func() time.Time { return now },
+		SIP: SIPMessageConfig{Domain: "ims.example", LocalHost: "192.0.2.10", ExpiresSeconds: 60, SecAgreeMode: "off"},
+	})
+	res := sip.NewResponse(statusIntervalTooBrief, "Interval Too Brief")
+	res.AppendHeader(sip.NewHeader("Min-Expires", "600"))
+	err := newRegisterResponseError(registerInitial, res, "")
+	svc.deferRegisterRetry(err, 30*time.Second)
+	if got := svc.requestedRegisterExpires(); got != 600 {
+		t.Fatalf("requested expires=%d want 600", got)
+	}
+	if !svc.registrationDue(now.Add(time.Millisecond)) {
+		t.Fatal("423 retry was not scheduled immediately with Min-Expires")
+	}
+}
+
+func TestCarrierTemporaryRegisterPolicyControlsFallbackDelay(t *testing.T) {
+	svc := NewService(Config{
+		SIP: SIPMessageConfig{
+			Domain: "ims.example", LocalHost: "192.0.2.10", SecAgreeMode: "off",
+			RegisterPolicy: RegisterPolicy{ID: "carrier", TemporaryStatusCodes: []int{503}, TemporaryRetrySeconds: 17},
+		},
+	})
+	err := newRegisterResponseError(registerInitial, sip.NewResponse(sip.StatusServiceUnavailable, "Service Unavailable"), "")
+	if delay := svc.registerRetryDelay(err, 30*time.Second); delay != 17*time.Second {
+		t.Fatalf("carrier retry delay=%v want 17s", delay)
+	}
+	svc.registerPolicy.TemporaryRetrySeconds = 0
+	if delay := svc.registerRetryDelay(err, 30*time.Second); delay != time.Second {
+		t.Fatalf("zero carrier retry delay=%v want normalized 1s", delay)
+	}
+}
+
+func TestRegisterFailureAdvancesAvailableRegistrar(t *testing.T) {
+	now := time.Date(2026, 7, 11, 7, 12, 54, 0, time.UTC)
+	tx := &scriptedRegisterTransport{}
+	dispatch := &fakeDispatcher{}
+	svc := NewService(Config{
+		SIPTransport: tx,
+		Dispatch:     dispatch,
+		Now:          func() time.Time { return now },
+		SIP: SIPMessageConfig{
+			Domain: "ims.example", LocalHost: "2001:db8::10", RemoteAddr: "[2001:db8::20]:5060",
+			RegistrarCandidates: []string{"[2001:db8::20]:5060", "[2001:db8::30]:5060"},
+			Transport:           "udp", SecAgreeMode: "off",
+		},
+	})
+	svc.registered.Store(true)
+	svc.contactRegistered.Store(true)
+	res := sip.NewResponse(sip.StatusServiceUnavailable, "Service Unavailable")
+	res.AppendHeader(sip.NewHeader("Retry-After", "89"))
+	switched, err := svc.advanceRegistrarForNextRetry(context.Background(), newRegisterResponseError(registerRefresh, res, ""))
+	if err != nil || !switched {
+		t.Fatalf("advanceRegistrarForNextRetry switched=%t err=%v", switched, err)
+	}
+	if len(tx.selected) != 1 || tx.selected[0] != "[2001:db8::30]:5060" || svc.currentRegistrar() != tx.selected[0] {
+		t.Fatalf("selected=%v remote=%q", tx.selected, svc.currentRegistrar())
+	}
+	if svc.IsRegistered() || svc.contactRegistered.Load() {
+		t.Fatal("registrar switch retained old registration")
+	}
+	if route := svc.registerRouteHeaderValue(); !strings.Contains(route, "[2001:db8::30]:5060") {
+		t.Fatalf("register route=%q", route)
+	}
+	svc.registrarMu.RLock()
+	unavailableUntil := svc.registrarUnavailableUntil[strings.ToLower("[2001:db8::20]:5060")]
+	svc.registrarMu.RUnlock()
+	if !unavailableUntil.Equal(now.Add(89 * time.Second)) {
+		t.Fatalf("unavailable until=%v", unavailableUntil)
+	}
+	events := dispatch.snapshot()
+	if len(events) != 1 || events[0].Type() != eventhost.EventTypeIMSRecoveryNeeded {
+		t.Fatalf("events=%+v", events)
 	}
 }
 

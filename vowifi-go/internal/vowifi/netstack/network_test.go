@@ -225,16 +225,50 @@ func TestNetworkIPv6IPSec3GPPDualTCPFlows(t *testing.T) {
 	}
 	defer serverCleanup()
 
-	assertTCPFlow(t, ctx,
-		serverNetwork, &net.TCPAddr{IP: serverIP, Port: 6000},
-		clientNetwork, &net.TCPAddr{IP: clientIP, Port: 50961},
-		[]byte("REGISTER authenticated"),
-	)
-	assertTCPFlow(t, ctx,
-		clientNetwork, &net.TCPAddr{IP: clientIP, Port: 50366},
-		serverNetwork, &net.TCPAddr{IP: serverIP, Port: 32909},
-		[]byte("NOTIFY inbound"),
-	)
+	serverListenerAddr := &net.TCPAddr{IP: serverIP, Port: 6000}
+	serverListener, err := serverNetwork.ListenTCP(ctx, serverListenerAddr)
+	if err != nil {
+		t.Fatalf("server ListenTCP: %v", err)
+	}
+	defer serverListener.Close()
+	clientListenerAddr := &net.TCPAddr{IP: clientIP, Port: 50366}
+	clientListener, err := clientNetwork.ListenTCP(ctx, clientListenerAddr)
+	if err != nil {
+		t.Fatalf("client ListenTCP: %v", err)
+	}
+	defer clientListener.Close()
+	assertTCPFlowToListener(t, ctx, serverListener, serverListenerAddr,
+		clientNetwork, &net.TCPAddr{IP: clientIP, Port: 50961}, []byte("REGISTER authenticated"))
+	assertTCPFlowToListener(t, ctx, clientListener, clientListenerAddr,
+		serverNetwork, &net.TCPAddr{IP: serverIP, Port: 32909}, []byte("NOTIFY inbound"))
+
+	rekeyClientPolicy, rekeyServerPolicy := testRekeyDualFlowPolicies(clientIP, serverIP)
+	rekeyClientCleanup, err := clientNetwork.InstallIPSec3GPP(ctx, rekeyClientPolicy)
+	if err != nil {
+		t.Fatalf("client rekey InstallIPSec3GPP: %v", err)
+	}
+	defer rekeyClientCleanup()
+	rekeyServerCleanup, err := serverNetwork.InstallIPSec3GPP(ctx, rekeyServerPolicy)
+	if err != nil {
+		t.Fatalf("server rekey InstallIPSec3GPP: %v", err)
+	}
+	defer rekeyServerCleanup()
+	assertTCPFlowToListener(t, ctx, serverListener, serverListenerAddr,
+		clientNetwork, &net.TCPAddr{IP: clientIP, Port: 50962}, []byte("REGISTER authenticated rekey"))
+	assertTCPFlowToListener(t, ctx, clientListener, clientListenerAddr,
+		serverNetwork, &net.TCPAddr{IP: serverIP, Port: 32910}, []byte("NOTIFY on new SA"))
+	if err := clientCleanup(); err != nil {
+		t.Fatalf("remove old client policy: %v", err)
+	}
+	if err := serverCleanup(); err != nil {
+		t.Fatalf("remove old server policy: %v", err)
+	}
+	if got := len(clientNetwork.bridge.currentTransformers()); got != 1 {
+		t.Fatalf("client transformers after old SA removal=%d want 1", got)
+	}
+	if got := len(serverNetwork.bridge.currentTransformers()); got != 1 {
+		t.Fatalf("server transformers after old SA removal=%d want 1", got)
+	}
 
 	clientStats := clientNetwork.Stats()
 	serverStats := serverNetwork.Stats()
@@ -287,6 +321,44 @@ func assertTCPFlow(t *testing.T, ctx context.Context, listenerNetwork *Network, 
 	}
 }
 
+func assertTCPFlowToListener(t *testing.T, ctx context.Context, listener net.Listener, listenerAddr *net.TCPAddr, dialNetwork *Network, dialAddr *net.TCPAddr, payload []byte) {
+	t.Helper()
+	accepted := make(chan net.Conn, 1)
+	acceptErr := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			acceptErr <- err
+			return
+		}
+		accepted <- conn
+	}()
+	conn, err := dialNetwork.DialContext(ctx, "tcp6", dialAddr, listenerAddr)
+	if err != nil {
+		t.Fatalf("DialContext %v -> %v: %v", dialAddr, listenerAddr, err)
+	}
+	defer conn.Close()
+	var acceptedConn net.Conn
+	select {
+	case acceptedConn = <-accepted:
+	case err := <-acceptErr:
+		t.Fatalf("Accept %v: %v", listenerAddr, err)
+	case <-ctx.Done():
+		t.Fatalf("Accept %v timeout: %v", listenerAddr, ctx.Err())
+	}
+	defer acceptedConn.Close()
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("Write %v -> %v: %v", dialAddr, listenerAddr, err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(acceptedConn, got); err != nil {
+		t.Fatalf("Read %v: %v", listenerAddr, err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("payload=%q want=%q", got, payload)
+	}
+}
+
 func testDualFlowPolicies(clientIP, serverIP net.IP) (ipsec3gpp.Policy, ipsec3gpp.Policy) {
 	ck := bytes.Repeat([]byte{0xa1}, 16)
 	ik := bytes.Repeat([]byte{0xb2}, 16)
@@ -312,6 +384,27 @@ func testDualFlowPolicies(clientIP, serverIP net.IP) (ipsec3gpp.Policy, ipsec3gp
 		FlowS:  flow(32909, 50366, 0x02000002, 0x01000001),
 		Replay: 32,
 	}
+	return client, server
+}
+
+func testRekeyDualFlowPolicies(clientIP, serverIP net.IP) (ipsec3gpp.Policy, ipsec3gpp.Policy) {
+	client, server := testDualFlowPolicies(clientIP, serverIP)
+	client.LocalPortC = 50962
+	client.RemotePortC = 32910
+	client.FlowC.LocalPort = 50962
+	client.FlowC.OutboundSPI = 0x03000002
+	client.FlowC.InboundSPI = 0x04000001
+	client.FlowS.RemotePort = 32910
+	client.FlowS.OutboundSPI = 0x03000001
+	client.FlowS.InboundSPI = 0x04000002
+	server.LocalPortS = 32910
+	server.RemotePortS = 50962
+	server.FlowC.RemotePort = 50962
+	server.FlowC.OutboundSPI = 0x04000001
+	server.FlowC.InboundSPI = 0x03000002
+	server.FlowS.LocalPort = 32910
+	server.FlowS.OutboundSPI = 0x04000002
+	server.FlowS.InboundSPI = 0x03000001
 	return client, server
 }
 

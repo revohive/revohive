@@ -17,39 +17,50 @@ const (
 	defaultSMSPPreferredService      = "urn:urn-7:3gpp-service.ims.icsi.mmtel"
 )
 
+type RegisterPolicy struct {
+	ID                               string
+	TemporaryStatusCodes             []int
+	ForbiddenStatusCodes             []int
+	InitialRejectFallbackStatusCodes []int
+	TemporaryRetrySeconds            int
+}
+
 type SIPMessageConfig struct {
-	Domain                    string
-	PrivateIdentity           string
-	PublicIdentity            string
-	MCC                       string
-	MNC                       string
-	IMEI                      string
-	DeviceModel               string
-	LocalHost                 string
-	LocalPort                 int
-	RemoteAddr                string
-	Transport                 string
-	UserAgent                 string
-	RouteSet                  []string
-	PAccessNetworkInfo        string
-	ICSIRef                   string
-	SMSRoutingMethod          string
-	SMSRoutingGW              string
-	SupportedHeader           string
-	AllowHeader               string
-	ContactAccessType         string
-	ContactUserMode           string
-	ContactParamOrder         []string
-	ExpiresSeconds            int
-	RegisterRouteMode         string
-	IncludePANIAuthenticated  bool
-	SecAgreeMode              string
-	UsePlainDigestPlaceholder bool
-	SecurityClientMechanisms  []SecurityMechanism
-	SecurityClientSPI         uint32
-	SecurityClientSPIs        uint32
-	SecurityClientPort        int
-	SecurityClientPortS       int
+	Domain                      string
+	PrivateIdentity             string
+	PublicIdentity              string
+	MCC                         string
+	MNC                         string
+	IMEI                        string
+	DeviceModel                 string
+	LocalHost                   string
+	LocalPort                   int
+	RemoteAddr                  string
+	RegistrarCandidates         []string
+	Transport                   string
+	UserAgent                   string
+	RouteSet                    []string
+	PAccessNetworkInfo          string
+	ICSIRef                     string
+	SMSRoutingMethod            string
+	SMSRoutingGW                string
+	SupportedHeader             string
+	AllowHeader                 string
+	ContactAccessType           string
+	ContactUserMode             string
+	ContactParamOrder           []string
+	ExpiresSeconds              int
+	RegisterRouteMode           string
+	IncludePANIAuthenticated    bool
+	SecAgreeMode                string
+	UsePlainDigestPlaceholder   bool
+	EnableInitialRejectFallback bool
+	RegisterPolicy              RegisterPolicy
+	SecurityClientMechanisms    []SecurityMechanism
+	SecurityClientSPI           uint32
+	SecurityClientSPIs          uint32
+	SecurityClientPort          int
+	SecurityClientPortS         int
 }
 
 func (s *Service) buildOutboundMESSAGE(msg OutboundSMSMessage) (*sip.Request, error) {

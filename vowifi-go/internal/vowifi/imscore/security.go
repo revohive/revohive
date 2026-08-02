@@ -20,6 +20,18 @@ type SecurityMechanism struct {
 	PortS int
 }
 
+// securityClientProposal is the set of UE-side IPsec parameters advertised by
+// one REGISTER procedure.  A re-registration keeps the protected server port
+// stable, but proposes fresh SPIs and a fresh protected client port so a new
+// pair of SAs can be installed if the S-CSCF decides to authenticate it.
+type securityClientProposal struct {
+	Header string
+	SPIc   uint32
+	SPIs   uint32
+	PortC  int
+	PortS  int
+}
+
 func (s *Service) secAgreeEnabled() bool {
 	if s == nil {
 		return false
@@ -33,27 +45,52 @@ func (s *Service) secAgreeEnabled() bool {
 	return len(s.securityClient) > 0 || strings.TrimSpace(s.securityVerifyHeader) != ""
 }
 
-func (s *Service) securityClientHeaderValue() string {
+func (s *Service) newRegisterSecurityProposal(op registerOperation) (securityClientProposal, error) {
 	if s == nil || !s.secAgreeEnabled() || len(s.securityClient) == 0 {
-		return ""
+		return securityClientProposal{}, nil
 	}
-	if strings.TrimSpace(s.securityClientHeader) != "" {
-		return s.securityClientHeader
+	if op == registerInitial {
+		s.ensureSecurityClientParameters()
+		proposal := securityClientProposal{
+			SPIc:  s.securityClientSPI,
+			SPIs:  s.securityClientSPIs,
+			PortC: s.securityClientPort,
+			PortS: s.securityClientPortS,
+		}
+		proposal.Header = securityClientHeaderFor(s.securityClient, proposal)
+		return proposal, nil
 	}
-	s.ensureSecurityClientParameters()
-	parts := make([]string, 0, len(s.securityClient))
-	for i, mech := range s.securityClient {
-		mech.SPIc = s.securityClientSPI
-		mech.SPIs = s.securityClientSPIs
-		mech.PortC = s.securityClientPort
-		mech.PortS = s.securityClientPortS
-		s.securityClient[i] = mech
-		if v := securityClientMechanismHeaderValue(mech); v != "" {
-			parts = append(parts, v)
+
+	active, activeProposal, ok := s.activeIPSec3GPPState()
+	if !ok || active.LocalPortC <= 0 || active.LocalPortS <= 0 {
+		return securityClientProposal{}, fmt.Errorf("ipsec3gpp: active security association unavailable for %s", op)
+	}
+	proposal := securityClientProposal{PortS: active.LocalPortS}
+	for proposal.SPIc == 0 || proposal.SPIc == activeProposal.SPIc || proposal.SPIc == activeProposal.SPIs {
+		proposal.SPIc = randomSecuritySPI()
+	}
+	for proposal.SPIs == 0 || proposal.SPIs == proposal.SPIc || proposal.SPIs == activeProposal.SPIc || proposal.SPIs == activeProposal.SPIs {
+		proposal.SPIs = randomSecuritySPI()
+	}
+	for proposal.PortC <= 0 || proposal.PortC == active.LocalPortC || proposal.PortC == proposal.PortS {
+		proposal.PortC = randomSecurityPort(proposal.PortS)
+	}
+	proposal.Header = securityClientHeaderFor(s.securityClient, proposal)
+	return proposal, nil
+}
+
+func securityClientHeaderFor(mechanisms []SecurityMechanism, proposal securityClientProposal) string {
+	parts := make([]string, 0, len(mechanisms))
+	for _, mech := range mechanisms {
+		mech.SPIc = proposal.SPIc
+		mech.SPIs = proposal.SPIs
+		mech.PortC = proposal.PortC
+		mech.PortS = proposal.PortS
+		if value := securityClientMechanismHeaderValue(mech); value != "" {
+			parts = append(parts, value)
 		}
 	}
-	s.securityClientHeader = strings.Join(parts, ",")
-	return s.securityClientHeader
+	return strings.Join(parts, ",")
 }
 
 func (s *Service) ensureSecurityClientParameters() {

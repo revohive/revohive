@@ -123,6 +123,7 @@ type Service struct {
 	contactUser                 string
 	contactParamOrder           []string
 	expiresSeconds              int
+	registerMinExpires          atomic.Int64
 	registerRouteMode           string
 	includePANIAuthenticated    bool
 	secAgreeMode                string
@@ -130,18 +131,28 @@ type Service struct {
 	registerCallID              string
 	registerFromTag             string
 	registerCSeq                uint32
+	registerAuthMu              sync.RWMutex
+	registerAuthorization       string
+	registerAuthorizationProxy  bool
 	securityClient              []SecurityMechanism
-	securityClientHeader        string
 	securityVerifyHeader        string
 	securityClientSPI           uint32
 	securityClientSPIs          uint32
 	securityClientPort          int
 	securityClientPortS         int
 	remoteAddr                  string
+	registrarMu                 sync.RWMutex
+	registrarCandidates         []string
+	registrarIndex              int
+	registrarUnavailableUntil   map[string]time.Time
+	autoRegisterRoute           bool
+	enableInitialRejectFallback bool
+	registerPolicy              RegisterPolicy
 	ipsec3gppInstaller          IPSec3GPPInstaller
 	ipsec3gppCleanup            func() error
 	ipsec3gppInstalled          bool
 	protectedRoute              protectedSIPRoute
+	activeSecurityClient        securityClientProposal
 	securityInstallMu           sync.Mutex
 	registerRetryInterval       time.Duration
 	registrationRecoveryDelay   time.Duration
@@ -163,6 +174,8 @@ type Service struct {
 	lifecycleMu                 sync.RWMutex
 	associatedPublicAOR         string
 	registerRefreshAt           time.Time
+	registrationExpiresAt       time.Time
+	nextRegisterAttemptAt       time.Time
 	subscription                registrationEventSubscription
 	lifecycleWake               chan struct{}
 	sipKeepaliveMu              sync.RWMutex
@@ -215,13 +228,19 @@ func NewService(cfg Config) *Service {
 		logger = zap.NewNop()
 	}
 	sipCfg := normalizeRegisterSIPConfig(cfg.SIP)
+	registrarCandidates := normalizedRegistrarCandidates(sipCfg.RemoteAddr, sipCfg.RegistrarCandidates)
+	remoteAddr := strings.TrimSpace(sipCfg.RemoteAddr)
+	if remoteAddr == "" && len(registrarCandidates) > 0 {
+		remoteAddr = registrarCandidates[0]
+	}
 	userAgent := strings.TrimSpace(sipCfg.UserAgent)
 	if userAgent == "" {
 		userAgent = ResolveUserAgentForModel(sipCfg.DeviceModel)
 	}
 	routeSet := normalizedRegisterRouteSet(sipCfg.RouteSet)
+	autoRegisterRoute := len(routeSet) == 0
 	if len(routeSet) == 0 {
-		routeSet = DefaultRegisterRouteSet(sipCfg.RemoteAddr, sipCfg.Transport)
+		routeSet = DefaultRegisterRouteSet(remoteAddr, sipCfg.Transport)
 	}
 	contactUser := ""
 	if strings.EqualFold(strings.TrimSpace(sipCfg.ContactUserMode), "uuid") {
@@ -230,65 +249,70 @@ func NewService(cfg Config) *Service {
 	localHost := strings.TrimSpace(sipCfg.LocalHost)
 	businessCtx, businessCancel := context.WithCancel(context.Background())
 	return &Service{
-		deviceID:                  strings.TrimSpace(cfg.DeviceID),
-		traceID:                   strings.TrimSpace(cfg.TraceID),
-		imsi:                      strings.TrimSpace(cfg.IMSI),
-		smsc:                      strings.TrimSpace(cfg.SMSC),
-		store:                     cfg.DeliveryStore,
-		dispatch:                  cfg.Dispatch,
-		smsTx:                     cfg.SMSTransport,
-		sipTx:                     cfg.SIPTransport,
-		sim:                       cfg.SIM,
-		logger:                    logger,
-		ipsec3gppInstaller:        cfg.IPSec3GPPInstaller,
-		domain:                    strings.TrimSpace(sipCfg.Domain),
-		privateID:                 strings.TrimSpace(sipCfg.PrivateIdentity),
-		publicID:                  strings.TrimSpace(sipCfg.PublicIdentity),
-		mcc:                       strings.TrimSpace(sipCfg.MCC),
-		mnc:                       strings.TrimSpace(sipCfg.MNC),
-		imei:                      strings.TrimSpace(sipCfg.IMEI),
-		deviceModel:               strings.TrimSpace(sipCfg.DeviceModel),
-		localHost:                 localHost,
-		localPort:                 sipCfg.LocalPort,
-		transport:                 strings.TrimSpace(sipCfg.Transport),
-		userAgent:                 userAgent,
-		routeSet:                  routeSet,
-		pani:                      strings.TrimSpace(sipCfg.PAccessNetworkInfo),
-		icsiRef:                   strings.TrimSpace(sipCfg.ICSIRef),
-		smsRoutingMethod:          sipCfg.SMSRoutingMethod,
-		smsRoutingGW:              sipCfg.SMSRoutingGW,
-		supportedHeader:           strings.TrimSpace(sipCfg.SupportedHeader),
-		allowHeader:               strings.TrimSpace(sipCfg.AllowHeader),
-		contactAccessType:         strings.TrimSpace(sipCfg.ContactAccessType),
-		contactUserMode:           strings.TrimSpace(sipCfg.ContactUserMode),
-		contactUser:               contactUser,
-		contactParamOrder:         append([]string(nil), sipCfg.ContactParamOrder...),
-		expiresSeconds:            sipCfg.ExpiresSeconds,
-		registerRouteMode:         strings.TrimSpace(sipCfg.RegisterRouteMode),
-		includePANIAuthenticated:  sipCfg.IncludePANIAuthenticated,
-		secAgreeMode:              strings.TrimSpace(sipCfg.SecAgreeMode),
-		usePlainDigestPlaceholder: sipCfg.UsePlainDigestPlaceholder,
-		registerCallID:            sipkit.NewCallID(localHost),
-		registerFromTag:           sipkit.NewTag(),
-		securityClient:            append([]SecurityMechanism(nil), sipCfg.SecurityClientMechanisms...),
-		securityClientSPI:         sipCfg.SecurityClientSPI,
-		securityClientSPIs:        sipCfg.SecurityClientSPIs,
-		securityClientPort:        sipCfg.SecurityClientPort,
-		securityClientPortS:       sipCfg.SecurityClientPortS,
-		remoteAddr:                strings.TrimSpace(sipCfg.RemoteAddr),
-		registerRetryInterval:     cfg.RegisterRetryInterval,
-		registrationRecoveryDelay: recoveryDelay,
-		deregisterTimeout:         cfg.DeregisterTimeout,
-		submitReportTimeout:       submitReportTimeout,
-		registerErrorHandler:      cfg.RegisterErrorHandler,
-		reconnectHandler:          cfg.ReconnectHandler,
-		now:                       now,
-		newID:                     newID,
-		lifecycleWake:             make(chan struct{}, 1),
-		sipKeepaliveWake:          make(chan struct{}, 1),
-		businessCtx:               businessCtx,
-		businessCancel:            businessCancel,
-		closeDone:                 make(chan struct{}),
+		deviceID:                    strings.TrimSpace(cfg.DeviceID),
+		traceID:                     strings.TrimSpace(cfg.TraceID),
+		imsi:                        strings.TrimSpace(cfg.IMSI),
+		smsc:                        strings.TrimSpace(cfg.SMSC),
+		store:                       cfg.DeliveryStore,
+		dispatch:                    cfg.Dispatch,
+		smsTx:                       cfg.SMSTransport,
+		sipTx:                       cfg.SIPTransport,
+		sim:                         cfg.SIM,
+		logger:                      logger,
+		ipsec3gppInstaller:          cfg.IPSec3GPPInstaller,
+		domain:                      strings.TrimSpace(sipCfg.Domain),
+		privateID:                   strings.TrimSpace(sipCfg.PrivateIdentity),
+		publicID:                    strings.TrimSpace(sipCfg.PublicIdentity),
+		mcc:                         strings.TrimSpace(sipCfg.MCC),
+		mnc:                         strings.TrimSpace(sipCfg.MNC),
+		imei:                        strings.TrimSpace(sipCfg.IMEI),
+		deviceModel:                 strings.TrimSpace(sipCfg.DeviceModel),
+		localHost:                   localHost,
+		localPort:                   sipCfg.LocalPort,
+		transport:                   strings.TrimSpace(sipCfg.Transport),
+		userAgent:                   userAgent,
+		routeSet:                    routeSet,
+		pani:                        strings.TrimSpace(sipCfg.PAccessNetworkInfo),
+		icsiRef:                     strings.TrimSpace(sipCfg.ICSIRef),
+		smsRoutingMethod:            sipCfg.SMSRoutingMethod,
+		smsRoutingGW:                sipCfg.SMSRoutingGW,
+		supportedHeader:             strings.TrimSpace(sipCfg.SupportedHeader),
+		allowHeader:                 strings.TrimSpace(sipCfg.AllowHeader),
+		contactAccessType:           strings.TrimSpace(sipCfg.ContactAccessType),
+		contactUserMode:             strings.TrimSpace(sipCfg.ContactUserMode),
+		contactUser:                 contactUser,
+		contactParamOrder:           append([]string(nil), sipCfg.ContactParamOrder...),
+		expiresSeconds:              sipCfg.ExpiresSeconds,
+		registerRouteMode:           strings.TrimSpace(sipCfg.RegisterRouteMode),
+		includePANIAuthenticated:    sipCfg.IncludePANIAuthenticated,
+		secAgreeMode:                strings.TrimSpace(sipCfg.SecAgreeMode),
+		usePlainDigestPlaceholder:   sipCfg.UsePlainDigestPlaceholder,
+		registerCallID:              sipkit.NewCallID(localHost),
+		registerFromTag:             sipkit.NewTag(),
+		securityClient:              append([]SecurityMechanism(nil), sipCfg.SecurityClientMechanisms...),
+		securityClientSPI:           sipCfg.SecurityClientSPI,
+		securityClientSPIs:          sipCfg.SecurityClientSPIs,
+		securityClientPort:          sipCfg.SecurityClientPort,
+		securityClientPortS:         sipCfg.SecurityClientPortS,
+		remoteAddr:                  remoteAddr,
+		registrarCandidates:         registrarCandidates,
+		registrarUnavailableUntil:   make(map[string]time.Time),
+		autoRegisterRoute:           autoRegisterRoute,
+		enableInitialRejectFallback: sipCfg.EnableInitialRejectFallback,
+		registerPolicy:              cloneRegisterPolicy(sipCfg.RegisterPolicy),
+		registerRetryInterval:       cfg.RegisterRetryInterval,
+		registrationRecoveryDelay:   recoveryDelay,
+		deregisterTimeout:           cfg.DeregisterTimeout,
+		submitReportTimeout:         submitReportTimeout,
+		registerErrorHandler:        cfg.RegisterErrorHandler,
+		reconnectHandler:            cfg.ReconnectHandler,
+		now:                         now,
+		newID:                       newID,
+		lifecycleWake:               make(chan struct{}, 1),
+		sipKeepaliveWake:            make(chan struct{}, 1),
+		businessCtx:                 businessCtx,
+		businessCancel:              businessCancel,
+		closeDone:                   make(chan struct{}),
 	}
 }
 

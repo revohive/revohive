@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	sipTransportReadyTimeout = time.Second
-	sipTCPKeepalivePeriod    = 30 * time.Second
+	sipTransportReadyTimeout       = time.Second
+	sipTCPKeepalivePeriod          = 30 * time.Second
+	securityAssociationRetireDelay = 32 * time.Second
 )
 
 type SIPNetworkTransportConfig struct {
@@ -47,6 +48,7 @@ type SIPNetworkTransport struct {
 	remoteIP            net.IP
 	bootstrapRemoteAddr string
 	bootstrapConn       net.PacketConn
+	bootstrapClient     *sipgo.Client
 	timeout             time.Duration
 	sipDump             *sipPlaintextLogger
 
@@ -65,6 +67,10 @@ type SIPNetworkTransport struct {
 	protectedFlowID         uint64
 	protectedClientPort     int
 	protectedRemotePort     int
+	activeTransformCleanup  func() error
+	transformCleanups       []func() error
+	retiredProtectedFlows   []*protectedClientFlow
+	pendingRekey            *sipNetworkIPSecRekey
 	installCleanup          func() error
 	installed               bool
 	closed                  bool
@@ -180,6 +186,7 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		remoteIP:            append(net.IP(nil), remoteIP...),
 		bootstrapRemoteAddr: remoteAddr,
 		bootstrapConn:       bootstrapConn,
+		bootstrapClient:     bootstrapClient,
 		activeClient:        bootstrapClient,
 		activeRemoteAddr:    remoteAddr,
 		activeNetwork:       "udp",
@@ -304,7 +311,43 @@ func (t *SIPNetworkTransport) RemoteAddr() string {
 	if t == nil {
 		return ""
 	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	return t.bootstrapRemoteAddr
+}
+
+// SelectRegistrar returns the transport to its bootstrap UDP path for a new
+// same-family P-CSCF. Any installed protected path must be removed first.
+func (t *SIPNetworkTransport) SelectRegistrar(_ context.Context, remoteAddr string) error {
+	if t == nil {
+		return net.ErrClosed
+	}
+	remoteIP, remotePort, err := parseRequiredSIPAddr(remoteAddr)
+	if err != nil {
+		return err
+	}
+	if (t.localIP.To4() == nil) != (remoteIP.To4() == nil) {
+		return errors.New("IMS SIP registrar address family differs from local address")
+	}
+	t.installMu.Lock()
+	defer t.installMu.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return net.ErrClosed
+	}
+	if t.installed {
+		return errors.New("IMS SIP protected path must be removed before selecting registrar")
+	}
+	t.remoteIP = append(net.IP(nil), remoteIP...)
+	t.bootstrapRemoteAddr = net.JoinHostPort(remoteIP.String(), fmt.Sprint(remotePort))
+	t.activeClient = t.bootstrapClient
+	t.activeRemoteAddr = t.bootstrapRemoteAddr
+	t.activeNetwork = "udp"
+	if t.bootstrapConn != nil {
+		t.inboundAddr = t.bootstrapConn.LocalAddr().String()
+	}
+	return nil
 }
 
 func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec3gpp.Policy) (func() error, error) {
@@ -396,9 +439,19 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 			t.clientFlowMu.Lock()
 			t.mu.Lock()
 			flow := t.protectedFlow
+			retiredFlows := append([]*protectedClientFlow(nil), t.retiredProtectedFlows...)
+			pending := t.pendingRekey
+			transformCleanups := append([]func() error(nil), t.transformCleanups...)
+			if len(transformCleanups) == 0 {
+				transformCleanups = append(transformCleanups, removeTransform)
+			}
 			t.protectedFlow = nil
 			t.protectedClientPort = 0
 			t.protectedRemotePort = 0
+			t.activeTransformCleanup = nil
+			t.transformCleanups = nil
+			t.retiredProtectedFlows = nil
+			t.pendingRekey = nil
 			t.activeClient = nil
 			t.activeRemoteAddr = ""
 			t.activeNetwork = ""
@@ -410,10 +463,22 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 			if flow != nil {
 				cleanupErr = errors.Join(cleanupErr, flow.Close())
 			}
+			for _, retired := range retiredFlows {
+				if retired != nil && retired != flow {
+					cleanupErr = errors.Join(cleanupErr, retired.Close())
+				}
+			}
+			if pending != nil {
+				cleanupErr = errors.Join(cleanupErr, pending.cleanupResources())
+			}
 			t.clientFlowMu.Unlock()
 			cleanupErr = errors.Join(cleanupErr, inboundListener.Close())
 			<-inboundDone
-			cleanupErr = errors.Join(cleanupErr, removeTransform())
+			for _, remove := range transformCleanups {
+				if remove != nil {
+					cleanupErr = errors.Join(cleanupErr, remove())
+				}
+			}
 		})
 		return cleanupErr
 	}
@@ -432,6 +497,8 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 	t.protectedFlow = protectedFlow
 	t.protectedClientPort = policy.FlowC.LocalPort
 	t.protectedRemotePort = policy.FlowC.RemotePort
+	t.activeTransformCleanup = removeTransform
+	t.transformCleanups = append(t.transformCleanups[:0], removeTransform)
 	t.activeClient = protectedClient
 	t.activeRemoteAddr = protectedRemote
 	t.activeNetwork = "tcp"
@@ -446,6 +513,257 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 		handler(true, nil)
 	}
 	return cleanup, nil
+}
+
+type sipNetworkIPSecRekey struct {
+	transport       *SIPNetworkTransport
+	policy          ipsec3gpp.Policy
+	flow            *protectedClientFlow
+	client          *sipgo.Client
+	remoteAddr      string
+	removeTransform func() error
+
+	mu          sync.Mutex
+	state       uint8 // 0=pending, 1=committed, 2=aborted
+	cleanupOnce sync.Once
+	cleanupErr  error
+}
+
+func (t *SIPNetworkTransport) BeginIPSec3GPPRekey(ctx context.Context, policy ipsec3gpp.Policy) (IPSec3GPPRekey, error) {
+	if t == nil || t.network == nil {
+		return nil, net.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	t.installMu.Lock()
+	defer t.installMu.Unlock()
+	t.mu.RLock()
+	started, installed, closed := t.started, t.installed, t.closed
+	activeLocalPort := t.protectedClientPort
+	activeRemotePort := t.protectedRemotePort
+	pending := t.pendingRekey
+	t.mu.RUnlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	if !started || !installed {
+		return nil, errors.New("IMS SIP active IPsec3GPP policy unavailable")
+	}
+	if pending != nil {
+		return nil, errors.New("IMS SIP IPsec3GPP rekey already pending")
+	}
+	if !policy.LocalIP.Equal(t.localIP) || !policy.RemoteIP.Equal(t.remoteIP) {
+		return nil, errors.New("IMS SIP IPsec3GPP rekey address mismatch")
+	}
+	if policy.FlowS.LocalPort <= 0 || policy.FlowS.LocalPort != policy.LocalPortS {
+		return nil, errors.New("IMS SIP IPsec3GPP rekey server port unavailable")
+	}
+	if inboundPort := sipPortFromAddr(t.InboundAddr()); inboundPort != policy.FlowS.LocalPort {
+		return nil, fmt.Errorf("IMS SIP IPsec3GPP rekey changed listener port from %d to %d", inboundPort, policy.FlowS.LocalPort)
+	}
+	if policy.FlowC.LocalPort == activeLocalPort {
+		return nil, fmt.Errorf("IMS SIP IPsec3GPP rekey reused protected client port %d", activeLocalPort)
+	}
+	if policy.FlowC.RemotePort != activeRemotePort {
+		return nil, fmt.Errorf("IMS SIP IPsec3GPP rekey changed P-CSCF server port from %d to %d", activeRemotePort, policy.FlowC.RemotePort)
+	}
+
+	removeTransform, err := t.network.InstallIPSec3GPP(ctx, policy)
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error, flow *protectedClientFlow) (IPSec3GPPRekey, error) {
+		if flow != nil {
+			_ = flow.Close()
+		}
+		_ = removeTransform()
+		return nil, err
+	}
+	flow, err := t.openProtectedClientFlow(ctx, policy.FlowC.LocalPort, policy.FlowC.RemotePort)
+	if err != nil {
+		return fail(err, nil)
+	}
+	client, err := sipgo.NewClient(t.ua,
+		sipgo.WithClientHostname(t.localIP.String()),
+		sipgo.WithClientPort(policy.FlowC.LocalPort),
+		sipgo.WithClientConnectionAddr(flow.conn.LocalAddr().String()),
+		sipgo.WithClientNAT(),
+	)
+	if err != nil {
+		return fail(err, flow)
+	}
+	rekey := &sipNetworkIPSecRekey{
+		transport:       t,
+		policy:          policy,
+		flow:            flow,
+		client:          client,
+		remoteAddr:      net.JoinHostPort(t.remoteIP.String(), fmt.Sprint(policy.FlowC.RemotePort)),
+		removeTransform: removeTransform,
+	}
+	t.mu.Lock()
+	if t.closed || !t.installed || t.pendingRekey != nil || flow.Ended() {
+		t.mu.Unlock()
+		_ = rekey.cleanupResources()
+		if flow.Ended() {
+			return nil, errors.New("IMS pending rekey client flow closed during setup")
+		}
+		return nil, net.ErrClosed
+	}
+	t.pendingRekey = rekey
+	t.mu.Unlock()
+	return rekey, nil
+}
+
+func (r *sipNetworkIPSecRekey) Do(ctx context.Context, req *sip.Request) (*sip.Response, error) {
+	if r == nil || r.transport == nil || req == nil {
+		return nil, ErrNoSIPTransport
+	}
+	r.mu.Lock()
+	pending := r.state == 0
+	client := r.client
+	flow := r.flow
+	remoteAddr := r.remoteAddr
+	r.mu.Unlock()
+	if !pending || client == nil || flow == nil || flow.Ended() {
+		return nil, errors.New("IMS pending IPsec3GPP rekey path unavailable")
+	}
+	if !strings.EqualFold(req.Transport(), "tcp") {
+		return nil, fmt.Errorf("IMS SIP rekey request transport %q is not TCP", req.Transport())
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r.transport.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.transport.timeout)
+		defer cancel()
+	}
+	req.SetDestination(remoteAddr)
+	return client.Do(ctx, req)
+}
+
+func (r *sipNetworkIPSecRekey) Commit() error {
+	if r == nil || r.transport == nil {
+		return errors.New("IMS pending IPsec3GPP rekey unavailable")
+	}
+	t := r.transport
+	t.installMu.Lock()
+	defer t.installMu.Unlock()
+	r.mu.Lock()
+	if r.state == 1 {
+		r.mu.Unlock()
+		return nil
+	}
+	if r.state != 0 {
+		r.mu.Unlock()
+		return errors.New("IMS pending IPsec3GPP rekey was aborted")
+	}
+	t.mu.Lock()
+	if t.closed || !t.installed || t.pendingRekey != r || r.flow == nil || r.flow.Ended() {
+		t.mu.Unlock()
+		r.mu.Unlock()
+		return net.ErrClosed
+	}
+	oldFlow := t.protectedFlow
+	oldTransformCleanup := t.activeTransformCleanup
+	t.protectedFlow = r.flow
+	t.protectedClientPort = r.policy.FlowC.LocalPort
+	t.protectedRemotePort = r.policy.FlowC.RemotePort
+	t.activeClient = r.client
+	t.activeRemoteAddr = r.remoteAddr
+	t.activeNetwork = "tcp"
+	t.activeTransformCleanup = r.removeTransform
+	t.transformCleanups = append(t.transformCleanups, r.removeTransform)
+	if oldFlow != nil && oldFlow != r.flow {
+		t.retiredProtectedFlows = append(t.retiredProtectedFlows, oldFlow)
+	}
+	t.pendingRekey = nil
+	r.state = 1
+	t.mu.Unlock()
+	r.mu.Unlock()
+
+	if oldFlow != nil || oldTransformCleanup != nil {
+		go t.retireSecurityGeneration(oldFlow, oldTransformCleanup)
+	}
+	t.logger.Info("IMS protected IPsec3GPP generation 已切换",
+		zap.String("local", r.flow.conn.LocalAddr().String()),
+		zap.String("remote", r.flow.conn.RemoteAddr().String()),
+		zap.Duration("old_sa_retire_delay", securityAssociationRetireDelay),
+	)
+	return nil
+}
+
+func (r *sipNetworkIPSecRekey) Abort() error {
+	if r == nil || r.transport == nil {
+		return nil
+	}
+	t := r.transport
+	t.installMu.Lock()
+	r.mu.Lock()
+	if r.state == 1 || r.state == 2 {
+		r.mu.Unlock()
+		t.installMu.Unlock()
+		return nil
+	}
+	r.state = 2
+	t.mu.Lock()
+	if t.pendingRekey == r {
+		t.pendingRekey = nil
+	}
+	t.mu.Unlock()
+	r.mu.Unlock()
+	t.installMu.Unlock()
+	return r.cleanupResources()
+}
+
+func (r *sipNetworkIPSecRekey) cleanupResources() error {
+	if r == nil {
+		return nil
+	}
+	r.cleanupOnce.Do(func() {
+		if r.flow != nil {
+			r.cleanupErr = errors.Join(r.cleanupErr, r.flow.Close())
+		}
+		if r.removeTransform != nil {
+			r.cleanupErr = errors.Join(r.cleanupErr, r.removeTransform())
+		}
+	})
+	return r.cleanupErr
+}
+
+func (t *SIPNetworkTransport) retireSecurityGeneration(flow *protectedClientFlow, removeTransform func() error) {
+	timer := time.NewTimer(securityAssociationRetireDelay)
+	defer timer.Stop()
+	<-timer.C
+	if flow != nil {
+		_ = flow.Close()
+	}
+	if removeTransform != nil {
+		_ = removeTransform()
+	}
+	t.mu.Lock()
+	for i := range t.retiredProtectedFlows {
+		if t.retiredProtectedFlows[i] != flow {
+			continue
+		}
+		copy(t.retiredProtectedFlows[i:], t.retiredProtectedFlows[i+1:])
+		t.retiredProtectedFlows = t.retiredProtectedFlows[:len(t.retiredProtectedFlows)-1]
+		break
+	}
+	t.mu.Unlock()
+}
+
+func sipPortFromAddr(raw string) int {
+	_, port, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil {
+		return 0
+	}
+	parsed, err := strconv.Atoi(port)
+	if err != nil {
+		return 0
+	}
+	return parsed
 }
 
 func (t *SIPNetworkTransport) openProtectedClientFlow(ctx context.Context, localPort, remotePort int) (*protectedClientFlow, error) {

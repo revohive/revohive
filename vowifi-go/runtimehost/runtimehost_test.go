@@ -3,11 +3,13 @@ package runtimehost
 import (
 	"context"
 	"errors"
+	"net"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/emiago/sipgo/sip"
+	"github.com/iniwex5/vowifi-go/engine/ikev2"
 	"github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/engine/swu"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/imscore"
@@ -163,20 +165,28 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 		EffectiveCarrier: carrier.EffectiveCarrierConfig{
 			DeviceModel: "iphone15,4",
 			IMSRegisterTemplate: carrier.IMSRegisterTemplate{
-				ID:                        "custom",
-				SupportedHeader:           "path",
-				AllowHeader:               "REGISTER, MESSAGE",
-				ICSIRef:                   "urn%3Acustom",
-				SMSRoutingMethod:          "ip_sm_gw",
-				SMSRoutingGW:              "sip:sms-gw.example.net",
-				ContactAccessType:         "wlan1",
-				ContactUserMode:           "uuid",
-				ExpiresSeconds:            600000,
-				RegisterRouteMode:         "omit",
-				ContactParamOrder:         []string{"audio", "smsip"},
-				IncludePANIAuthenticated:  true,
-				SecAgreeMode:              "off",
-				UsePlainDigestPlaceholder: true,
+				ID:                          "custom",
+				SupportedHeader:             "path",
+				AllowHeader:                 "REGISTER, MESSAGE",
+				ICSIRef:                     "urn%3Acustom",
+				SMSRoutingMethod:            "ip_sm_gw",
+				SMSRoutingGW:                "sip:sms-gw.example.net",
+				ContactAccessType:           "wlan1",
+				ContactUserMode:             "uuid",
+				ExpiresSeconds:              600000,
+				RegisterRouteMode:           "omit",
+				ContactParamOrder:           []string{"audio", "smsip"},
+				IncludePANIAuthenticated:    true,
+				SecAgreeMode:                "off",
+				UsePlainDigestPlaceholder:   true,
+				EnableInitialRejectFallback: true,
+				RegisterPolicy: carrier.IMSRegisterPolicy{
+					ID:                               "custom-policy",
+					TemporaryStatusCodes:             []int{480, 503},
+					ForbiddenStatusCodes:             []int{403},
+					InitialRejectFallbackStatusCodes: []int{400, 403},
+					TemporaryRetrySeconds:            17,
+				},
 			},
 		},
 	}
@@ -204,6 +214,13 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 	if !got.UsePlainDigestPlaceholder {
 		t.Fatalf("UsePlainDigestPlaceholder not propagated: %#v", got)
 	}
+	if !got.EnableInitialRejectFallback || got.RegisterPolicy.ID != "custom-policy" ||
+		!reflect.DeepEqual(got.RegisterPolicy.TemporaryStatusCodes, []int{480, 503}) ||
+		!reflect.DeepEqual(got.RegisterPolicy.ForbiddenStatusCodes, []int{403}) ||
+		!reflect.DeepEqual(got.RegisterPolicy.InitialRejectFallbackStatusCodes, []int{400, 403}) ||
+		got.RegisterPolicy.TemporaryRetrySeconds != 17 {
+		t.Fatalf("REGISTER failure policy not propagated: %#v", got)
+	}
 	if got.ContactAccessType != "wlan1" || got.ContactUserMode != "uuid" || got.ExpiresSeconds != 600000 || got.RegisterRouteMode != "omit" {
 		t.Fatalf("Vodafone register shape not propagated: %#v", got)
 	}
@@ -218,6 +235,27 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 	}
 	if got.UserAgent != "iOS/18.2.1 iPhone (iPhone15,4)" {
 		t.Fatalf("UserAgent = %q", got.UserAgent)
+	}
+}
+
+func TestSelectIMSSIPNetworkHonorsFamilyAndKeepsCandidates(t *testing.T) {
+	cp := ikev2.CPConfig{
+		IPv4Addrs: []net.IP{net.ParseIP("10.0.0.10")},
+		IPv6Addrs: []net.IP{net.ParseIP("2001:db8::10")},
+		Raw: []ikev2.CPAttribute{
+			{Type: 20, Value: net.ParseIP("198.51.100.20").To4()},
+			{Type: 21, Value: net.ParseIP("2001:db8::20").To16()},
+			{Type: 21, Value: net.ParseIP("2001:db8::30").To16()},
+			{Type: 21, Value: net.ParseIP("2001:db8::20").To16()},
+		},
+	}
+	local, registrars := selectIMSSIPNetwork(cp, "ipv6")
+	if local != "2001:db8::10" || !reflect.DeepEqual(registrars, []string{"[2001:db8::20]:5060", "[2001:db8::30]:5060"}) {
+		t.Fatalf("IPv6 selection local=%q registrars=%v", local, registrars)
+	}
+	local, registrars = selectIMSSIPNetwork(cp, "ipv4")
+	if local != "10.0.0.10" || !reflect.DeepEqual(registrars, []string{"198.51.100.20:5060"}) {
+		t.Fatalf("IPv4 selection local=%q registrars=%v", local, registrars)
 	}
 }
 

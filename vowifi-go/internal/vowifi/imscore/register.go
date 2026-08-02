@@ -43,23 +43,134 @@ type AKAChallengeResult struct {
 	SyncFailure   bool
 }
 
+type registerOperation uint8
+
+var ErrRegisterAuthorizationUnavailable = errors.New("IMS REGISTER reusable AKA authorization unavailable")
+
+const (
+	registerInitial registerOperation = iota
+	registerRefresh
+	registerDeregister
+	maxRegisterAuthRounds = 4
+)
+
+func (op registerOperation) String() string {
+	switch op {
+	case registerRefresh:
+		return "refresh"
+	case registerDeregister:
+		return "deregister"
+	default:
+		return "initial"
+	}
+}
+
+func (op registerOperation) expires(s *Service) int {
+	if op == registerDeregister {
+		return 0
+	}
+	return s.requestedRegisterExpires()
+}
+
+func (s *Service) requestedRegisterExpires() int {
+	if s == nil {
+		return 0
+	}
+	expires := s.expiresSeconds
+	if minimum := int(s.registerMinExpires.Load()); minimum > expires {
+		expires = minimum
+	}
+	return expires
+}
+
+// RegisterResponseError preserves the SIP failure metadata needed by the
+// lifecycle scheduler. Callers can use errors.As without parsing log text.
+type RegisterResponseError struct {
+	Operation  string
+	StatusCode int
+	Reason     string
+	RetryAfter time.Duration
+	MinExpires int
+	Response   *sip.Response
+	Detail     string
+	Cause      error
+}
+
+type RegisterTransportError struct {
+	Operation string
+	Err       error
+}
+
+func (e *RegisterTransportError) Error() string {
+	if e == nil || e.Err == nil {
+		return "IMS REGISTER transport failed"
+	}
+	return fmt.Sprintf("IMS REGISTER %s transport failed: %v", e.Operation, e.Err)
+}
+
+func (e *RegisterTransportError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func (e *RegisterResponseError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+func (e *RegisterResponseError) Error() string {
+	if e == nil {
+		return "IMS REGISTER failed"
+	}
+	detail := strings.TrimSpace(e.Detail)
+	if detail != "" {
+		detail = ": " + detail
+	}
+	return fmt.Sprintf("IMS REGISTER %s failed: %d %s%s", e.Operation, e.StatusCode, strings.TrimSpace(e.Reason), detail)
+}
+
+func newRegisterResponseError(op registerOperation, res *sip.Response, detail string) *RegisterResponseError {
+	err := &RegisterResponseError{Operation: op.String(), Response: res, Detail: strings.TrimSpace(detail)}
+	if res == nil {
+		return err
+	}
+	err.StatusCode = res.StatusCode
+	err.Reason = strings.TrimSpace(res.Reason)
+	err.RetryAfter, err.MinExpires = parseRegisterRetryHintsFromResponse(res)
+	return err
+}
+
 func (s *Service) Register(ctx context.Context) error {
 	if s == nil {
 		return ErrNotRegistered
 	}
-	if s.closing.Load() {
+	if s.closing.Load() || s.reconnectTriggering.Load() {
 		return ErrNotRegistered
 	}
 	s.registerMu.Lock()
 	defer s.registerMu.Unlock()
+	op := registerInitial
+	previousKeepalive := sipKeepalivePolicy{}
 	if s.contactRegistered.Load() {
+		op = registerRefresh
+		previousKeepalive = s.currentSIPKeepalivePolicy()
 		// RFC 6223 requires a registration keep-alive to be renegotiated by
 		// every refresh. Stop the previous schedule as soon as refresh begins.
 		s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
 	}
-	res, err := s.exchangeREGISTER(ctx, s.expiresSeconds, true)
+	res, err := s.exchangeREGISTER(ctx, op)
 	if err != nil {
+		if previousKeepalive.enabled() && !s.closing.Load() && !s.reconnectTriggering.Load() {
+			s.setSIPKeepalivePolicy(previousKeepalive)
+		}
 		return err
+	}
+	if s.closing.Load() || s.reconnectTriggering.Load() {
+		return ErrNotRegistered
 	}
 	s.acceptREGISTER200(ctx, res)
 	return nil
@@ -72,15 +183,18 @@ func (s *Service) deregister(ctx context.Context) error {
 	s.registerMu.Lock()
 	defer s.registerMu.Unlock()
 	s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
-	res, err := s.exchangeREGISTER(ctx, 0, false)
+	res, err := s.exchangeREGISTER(ctx, registerDeregister)
 	if err != nil {
 		return err
 	}
 	s.registered.Store(false)
 	s.contactRegistered.Store(false)
 	s.smsReady.Store(false)
+	s.clearRegisterAuthorization()
 	s.lifecycleMu.Lock()
 	s.registerRefreshAt = time.Time{}
+	s.registrationExpiresAt = time.Time{}
+	s.nextRegisterAttemptAt = time.Time{}
 	s.subscription = registrationEventSubscription{}
 	s.lifecycleMu.Unlock()
 	s.logger.Info("IMS 主动去注册成功",
@@ -91,7 +205,7 @@ func (s *Service) deregister(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) exchangeREGISTER(ctx context.Context, expires int, installSecurity bool) (*sip.Response, error) {
+func (s *Service) exchangeREGISTER(ctx context.Context, op registerOperation) (*sip.Response, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -99,76 +213,155 @@ func (s *Service) exchangeREGISTER(ctx context.Context, expires int, installSecu
 		return nil, ErrNoSIPTransport
 	}
 
-	initialCSeq := s.nextRegisterCSeq()
-	req, err := s.buildREGISTERWithExpires("", initialCSeq, expires)
+	proposal, err := s.newRegisterSecurityProposal(op)
 	if err != nil {
 		return nil, err
 	}
-	s.logREGISTERRequest(initialCSeq, false, req)
-	startedAt := time.Now()
-	res, err := s.sipTx.Do(ctx, req)
-	if err != nil {
-		s.logREGISTERError(initialCSeq, false, err, time.Since(startedAt))
-		return nil, err
+	authorization := ""
+	proxyAuthorization := false
+	authorizationReusable := false
+	if op != registerInitial {
+		authorization, proxyAuthorization = s.currentRegisterAuthorization()
+		if strings.TrimSpace(authorization) == "" {
+			return nil, ErrRegisterAuthorizationUnavailable
+		}
+		authorizationReusable = true
 	}
-	if res == nil {
-		return nil, errors.New("IMS REGISTER empty response")
-	}
-	s.logREGISTERResponse(initialCSeq, false, res, time.Since(startedAt))
-	if res.IsSuccess() {
-		s.logREGISTERSuccess(res)
-		return res, nil
-	}
-	if res.StatusCode != sip.StatusUnauthorized && res.StatusCode != sip.StatusProxyAuthRequired {
-		return res, fmt.Errorf("IMS REGISTER failed: %d %s", res.StatusCode, res.Reason)
-	}
+	securityServerHeader := ""
+	authRounds := 0
+	var rekey *pendingIPSec3GPPRekey
+	committed := false
+	defer func() {
+		if rekey != nil && !committed {
+			_ = rekey.Abort()
+		}
+	}()
+	for {
+		cseq := s.nextRegisterCSeq()
+		req, err := s.buildREGISTERForOperationWithProposal(op, authorization, cseq, proposal, securityServerHeader)
+		if err != nil {
+			return nil, err
+		}
+		if proxyAuthorization && authorization != "" {
+			req.RemoveHeader("Authorization")
+			req.AppendHeader(sip.NewHeader("Proxy-Authorization", authorization))
+		}
+		authenticated := authorization != ""
+		s.logREGISTERRequest(op, cseq, authenticated, req)
+		startedAt := time.Now()
+		tx := s.sipTx
+		if rekey != nil {
+			tx = rekey
+		}
+		res, err := tx.Do(ctx, req)
+		if err != nil {
+			s.logREGISTERError(op, cseq, authenticated, err, time.Since(startedAt))
+			return nil, &RegisterTransportError{Operation: op.String(), Err: err}
+		}
+		if res == nil {
+			return nil, &RegisterTransportError{Operation: op.String(), Err: errors.New("empty SIP response")}
+		}
+		s.logREGISTERResponse(op, cseq, authenticated, res, time.Since(startedAt))
+		if res.IsSuccess() {
+			if rekey != nil {
+				if err := s.commitIPSec3GPPRekey(rekey); err != nil {
+					return res, err
+				}
+				committed = true
+			}
+			if authorizationReusable {
+				s.storeRegisterAuthorization(authorization, proxyAuthorization)
+			}
+			s.logREGISTERSuccess(op, res)
+			return res, nil
+		}
+		if res.StatusCode != sip.StatusUnauthorized && res.StatusCode != sip.StatusProxyAuthRequired {
+			return res, newRegisterResponseError(op, res, "")
+		}
+		if authRounds >= maxRegisterAuthRounds {
+			return res, newRegisterResponseError(op, res, "authentication challenge rounds exceeded")
+		}
 
-	authHeaderName, challenge := authenticationChallenge(res)
-	if challenge == "" {
-		return res, errors.New("missing auth header in 401/407")
-	}
-	securityServerHeader := securityVerifyHeaderValue(res)
-	s.logREGISTERChallenge(initialCSeq, authHeaderName, res)
-	auth, err := ProcessAKAChallenge(challenge, AKAChallengeInput{
-		Username: s.privateIdentityUser(),
-		Realm:    s.registerRealm(),
-		Method:   string(sip.REGISTER),
-		URI:      req.Recipient.String(),
-		SIM:      s.sim,
-	})
-	if err != nil {
-		return res, err
-	}
-	if installSecurity {
-		if err := s.installIPSec3GPP(ctx, auth, securityServerHeader); err != nil {
+		authHeaderName, challenge := authenticationChallenge(res)
+		if challenge == "" {
+			return res, newRegisterResponseError(op, res, "missing auth header in 401/407")
+		}
+		if header := securityVerifyHeaderValue(res); header != "" {
+			securityServerHeader = header
+		}
+		s.logREGISTERChallenge(op, cseq, authHeaderName, res)
+		auth, err := ProcessAKAChallenge(challenge, AKAChallengeInput{
+			Username: s.privateIdentityUser(),
+			Realm:    s.registerRealm(),
+			Method:   string(sip.REGISTER),
+			URI:      req.Recipient.String(),
+			SIM:      s.sim,
+		})
+		if err != nil {
 			return res, err
 		}
+		// AUTS has no CK/IK. Discard any incomplete generation and send it on
+		// the current old path, then create new SAs only after a normal AKA
+		// result from the next challenge.
+		if auth.SyncFailure {
+			if rekey != nil {
+				if err := rekey.Abort(); err != nil {
+					return res, err
+				}
+				rekey = nil
+			}
+		} else {
+			if op == registerInitial {
+				if err := s.installIPSec3GPPForProposal(ctx, auth, securityServerHeader, proposal); err != nil {
+					return res, err
+				}
+			} else if s.secAgreeEnabled() {
+				if rekey != nil {
+					if err := rekey.Abort(); err != nil {
+						return res, err
+					}
+					rekey = nil
+				}
+				rekey, err = s.beginIPSec3GPPRekey(ctx, auth, securityServerHeader, proposal)
+				if err != nil {
+					return res, err
+				}
+			}
+		}
+		authorization = auth.Authorization
+		proxyAuthorization = authHeaderName == "Proxy-Authenticate"
+		authorizationReusable = !auth.SyncFailure
+		authRounds++
 	}
-	authCSeq := s.nextRegisterCSeq()
-	authReq, err := s.buildREGISTERWithExpires(auth.Authorization, authCSeq, expires)
-	if err != nil {
-		return res, err
+}
+
+func (s *Service) currentRegisterAuthorization() (string, bool) {
+	if s == nil {
+		return "", false
 	}
-	if authHeaderName == "Proxy-Authenticate" {
-		authReq.RemoveHeader("Authorization")
-		authReq.AppendHeader(sip.NewHeader("Proxy-Authorization", auth.Authorization))
+	s.registerAuthMu.RLock()
+	defer s.registerAuthMu.RUnlock()
+	return strings.TrimSpace(s.registerAuthorization), s.registerAuthorizationProxy
+}
+
+func (s *Service) storeRegisterAuthorization(value string, proxy bool) {
+	if s == nil || strings.TrimSpace(value) == "" {
+		return
 	}
-	s.logREGISTERRequest(authCSeq, true, authReq)
-	startedAt = time.Now()
-	authRes, err := s.sipTx.Do(ctx, authReq)
-	if err != nil {
-		s.logREGISTERError(authCSeq, true, err, time.Since(startedAt))
-		return nil, err
+	s.registerAuthMu.Lock()
+	s.registerAuthorization = strings.TrimSpace(value)
+	s.registerAuthorizationProxy = proxy
+	s.registerAuthMu.Unlock()
+}
+
+func (s *Service) clearRegisterAuthorization() {
+	if s == nil {
+		return
 	}
-	if authRes == nil {
-		return nil, errors.New("IMS REGISTER(auth) empty response")
-	}
-	s.logREGISTERResponse(authCSeq, true, authRes, time.Since(startedAt))
-	if !authRes.IsSuccess() {
-		return authRes, fmt.Errorf("IMS REGISTER(auth) failed: %d %s", authRes.StatusCode, authRes.Reason)
-	}
-	s.logREGISTERSuccess(authRes)
-	return authRes, nil
+	s.registerAuthMu.Lock()
+	s.registerAuthorization = ""
+	s.registerAuthorizationProxy = false
+	s.registerAuthMu.Unlock()
 }
 
 func ProcessAKAChallenge(header string, in AKAChallengeInput) (AKAChallengeResult, error) {
@@ -258,11 +451,19 @@ func ProcessAKAChallenge(header string, in AKAChallengeInput) (AKAChallengeResul
 	return out, nil
 }
 
+// buildREGISTER builds the initial-registration shape used by focused request
+// construction tests. Runtime refresh and deregistration always go through
+// exchangeREGISTER so their cached AKA credentials cannot be bypassed.
 func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request, error) {
-	return s.buildREGISTERWithExpires(authorization, cseq, s.expiresSeconds)
+	proposal, err := s.newRegisterSecurityProposal(registerInitial)
+	if err != nil {
+		return nil, err
+	}
+	return s.buildREGISTERForOperationWithProposal(registerInitial, authorization, cseq, proposal, "")
 }
 
-func (s *Service) buildREGISTERWithExpires(authorization string, cseq uint32, expires int) (*sip.Request, error) {
+func (s *Service) buildREGISTERForOperationWithProposal(op registerOperation, authorization string, cseq uint32, proposal securityClientProposal, securityVerifyOverride string) (*sip.Request, error) {
+	expires := op.expires(s)
 	domain := s.registerRealm()
 	if domain == "" {
 		return nil, errors.New("IMS domain is empty")
@@ -274,9 +475,8 @@ func (s *Service) buildREGISTERWithExpires(authorization string, cseq uint32, ex
 	if localHost == "" {
 		localHost = "0.0.0.0"
 	}
-	s.ensureSecurityClientParameters()
 	contact := sipkit.SIPURI(contactUser, localHost)
-	contact.Port = s.registerContactPort()
+	contact.Port = s.registerContactPortForProposal(proposal)
 	contact.UriParams = registerContactURIParams(s.transport)
 	contactParams := s.registerContactParams()
 	if expires == 0 {
@@ -287,8 +487,8 @@ func (s *Service) buildREGISTERWithExpires(authorization string, cseq uint32, ex
 	// response and nonce, so the S-CSCF can locate the subscriber and issue the
 	// 401 challenge. Without it the network rejects the request with 403 Forbidden.
 	// After the challenge, buildREGISTER is called with the fully computed digest.
-	initial := strings.TrimSpace(authorization) == ""
-	if initial {
+	bootstrap := op == registerInitial && strings.TrimSpace(authorization) == ""
+	if bootstrap {
 		authorization = buildBootstrapAuthorizationAKAv1MD5(
 			requestURI.String(),
 			s.privateIdentityUser(),
@@ -312,7 +512,7 @@ func (s *Service) buildREGISTERWithExpires(authorization string, cseq uint32, ex
 	if s.allowHeader != "" {
 		headers = append(headers, sipkit.Header{Name: "Allow", Value: s.allowHeader})
 	}
-	includePANI := pani != "" && (!s.includePANIAuthenticated || !initial)
+	includePANI := pani != "" && (!s.includePANIAuthenticated || !bootstrap)
 	if includePANI && !s.usePlainDigestPlaceholder {
 		headers = append(headers, sipkit.Header{Name: "P-Access-Network-Info", Value: pani})
 	}
@@ -328,11 +528,15 @@ func (s *Service) buildREGISTERWithExpires(authorization string, cseq uint32, ex
 	if route := s.registerRouteHeaderValue(); route != "" {
 		headers = append(headers, sipkit.Header{Name: "Route", Value: route})
 	}
-	if securityClient := s.securityClientHeaderValue(); securityClient != "" {
+	if securityClient := strings.TrimSpace(proposal.Header); securityClient != "" {
 		headers = append(headers, sipkit.Header{Name: "Security-Client", Value: securityClient})
 	}
 	if s.secAgreeEnabled() {
-		if securityVerify := strings.TrimSpace(s.securityVerifyHeader); securityVerify != "" {
+		securityVerify := strings.TrimSpace(securityVerifyOverride)
+		if securityVerify == "" {
+			securityVerify = s.GetSecurityVerify()
+		}
+		if securityVerify != "" {
 			headers = append(headers, sipkit.Header{Name: "Security-Verify", Value: securityVerify})
 		}
 	}
@@ -431,6 +635,13 @@ func (s *Service) registerContactPort() int {
 	return registerContactPort(s.localPort)
 }
 
+func (s *Service) registerContactPortForProposal(proposal securityClientProposal) int {
+	if proposal.PortS > 0 {
+		return proposal.PortS
+	}
+	return s.registerContactPort()
+}
+
 func (s *Service) registerContactUser() string {
 	if s == nil {
 		return "anonymous"
@@ -468,7 +679,7 @@ func (s *Service) registerRouteHeaderValue() string {
 	if strings.EqualFold(strings.TrimSpace(s.registerRouteMode), "omit") {
 		return ""
 	}
-	for _, route := range s.routeSet {
+	for _, route := range s.registerRouteSetSnapshot() {
 		if route = strings.TrimSpace(route); route != "" {
 			return route
 		}
@@ -510,7 +721,10 @@ func (s *Service) acceptREGISTER200(ctx context.Context, res *sip.Response) {
 }
 
 func (s *Service) IsRegistered() bool {
-	return s != nil && s.registered.Load()
+	if s == nil || !s.registered.Load() {
+		return false
+	}
+	return !s.expireRegistrationIfNeeded(s.now())
 }
 
 func authenticationChallenge(res *sip.Response) (string, string) {
@@ -607,17 +821,17 @@ func (s *Service) registerRealm() string {
 	return defaultIMSDomain(s.mcc, s.mnc)
 }
 
-func (s *Service) logREGISTERRequest(cseq uint32, auth bool, req *sip.Request) {
+func (s *Service) logREGISTERRequest(op registerOperation, cseq uint32, auth bool, req *sip.Request) {
 	if s == nil || s.logger == nil {
 		return
 	}
-	fields := s.registerLogFields(cseq, auth,
+	fields := s.registerLogFields(op, cseq, auth,
 		zap.String("local", sipAddrForLog(s.localHost, s.localPort)),
-		zap.String("remote", s.remoteAddr),
+		zap.String("remote", s.currentRegistrar()),
 		zap.String("transport", s.transport),
 		zap.Bool("sec_agree", s.secAgreeEnabled()),
-		zap.Bool("security_client_present", strings.TrimSpace(s.securityClientHeader) != ""),
-		zap.Bool("security_verify_present", strings.TrimSpace(s.securityVerifyHeader) != ""),
+		zap.Bool("security_client_present", len(s.securityClient) > 0),
+		zap.Bool("security_verify_present", s.GetSecurityVerify() != ""),
 	)
 	if req != nil {
 		securityClient := registerHeaderValueForLog(req, "Security-Client")
@@ -682,11 +896,11 @@ func registerHeaderOrder(req *sip.Request) []string {
 	return out
 }
 
-func (s *Service) logREGISTERResponse(cseq uint32, auth bool, res *sip.Response, elapsed time.Duration) {
+func (s *Service) logREGISTERResponse(op registerOperation, cseq uint32, auth bool, res *sip.Response, elapsed time.Duration) {
 	if s == nil || s.logger == nil {
 		return
 	}
-	fields := s.registerLogFields(cseq, auth,
+	fields := s.registerLogFields(op, cseq, auth,
 		zap.Duration("elapsed", elapsed),
 		zap.Int64("elapsed_ms", elapsed.Milliseconds()),
 	)
@@ -702,6 +916,8 @@ func (s *Service) logREGISTERResponse(cseq uint32, auth bool, res *sip.Response,
 			zap.Bool("via_keep_present", viaKeepPresent),
 			zap.String("via_keep", strings.TrimSpace(viaKeep)),
 			zap.Bool("via_keep_negotiated", viaKeepPresent && strings.TrimSpace(viaKeep) != ""),
+			zap.Duration("retry_after", registerRetryAfter(res)),
+			zap.Int("min_expires", registerMinExpires(res)),
 		)
 		// On non-success, dump the full response (status line + headers + body) so the
 		// P-CSCF's actual rejection reason (e.g. Warning header, Security-Server offer, or
@@ -718,30 +934,30 @@ func (s *Service) logREGISTERResponse(cseq uint32, auth bool, res *sip.Response,
 	s.logger.Info("IMS REGISTER 响应", fields...)
 }
 
-func (s *Service) logREGISTERError(cseq uint32, auth bool, err error, elapsed time.Duration) {
+func (s *Service) logREGISTERError(op registerOperation, cseq uint32, auth bool, err error, elapsed time.Duration) {
 	if s == nil || s.logger == nil || err == nil {
 		return
 	}
 	s.logger.Warn("IMS REGISTER 传输失败",
-		append(s.registerLogFields(cseq, auth,
+		append(s.registerLogFields(op, cseq, auth,
 			zap.Duration("elapsed", elapsed),
 			zap.Int64("elapsed_ms", elapsed.Milliseconds()),
 		), zap.Error(err))...,
 	)
 }
 
-func (s *Service) logREGISTERChallenge(cseq uint32, headerName string, res *sip.Response) {
+func (s *Service) logREGISTERChallenge(op registerOperation, cseq uint32, headerName string, res *sip.Response) {
 	if s == nil || s.logger == nil {
 		return
 	}
-	fields := s.registerLogFields(cseq, false,
+	fields := s.registerLogFields(op, cseq, false,
 		zap.String("challenge_header", strings.TrimSpace(headerName)),
 		zap.Bool("security_server_present", res != nil && len(res.GetHeaders("Security-Server")) > 0),
 	)
 	s.logger.Info("IMS REGISTER 收到鉴权挑战", fields...)
 }
 
-func (s *Service) logREGISTERSuccess(res *sip.Response) {
+func (s *Service) logREGISTERSuccess(op registerOperation, res *sip.Response) {
 	if s == nil || s.logger == nil {
 		return
 	}
@@ -753,7 +969,8 @@ func (s *Service) logREGISTERSuccess(res *sip.Response) {
 		zap.Int("expires_seconds", expires),
 		zap.String("next_refresh_in", registerRefreshDuration(expires).String()),
 		zap.String("sip_security_mode", s.registerSecurityMode()),
-		zap.String("verify", strings.TrimSpace(s.securityVerifyHeader)),
+		zap.String("verify", s.GetSecurityVerify()),
+		zap.String("operation", op.String()),
 	}
 	if res != nil {
 		fields[2] = zap.Int("code", res.StatusCode)
@@ -761,12 +978,13 @@ func (s *Service) logREGISTERSuccess(res *sip.Response) {
 	s.logger.Info("IMS REGISTER 成功", fields...)
 }
 
-func (s *Service) registerLogFields(cseq uint32, auth bool, fields ...zap.Field) []zap.Field {
+func (s *Service) registerLogFields(op registerOperation, cseq uint32, auth bool, fields ...zap.Field) []zap.Field {
 	out := []zap.Field{
 		zap.String("trace_id", s.traceID),
 		zap.String("device_id", s.deviceID),
 		zap.Uint32("cseq", cseq),
 		zap.Bool("auth", auth),
+		zap.String("operation", op.String()),
 	}
 	return append(out, fields...)
 }
@@ -775,7 +993,7 @@ func (s *Service) registerSecurityMode() string {
 	if s == nil {
 		return "none"
 	}
-	if s.IPSec3GPPInstalled() || strings.TrimSpace(s.securityVerifyHeader) != "" {
+	if s.IPSec3GPPInstalled() || s.GetSecurityVerify() != "" {
 		return "ipsec3gpp"
 	}
 	return "none"
@@ -823,6 +1041,56 @@ func parseHeaderParamSeconds(raw, name string) (int, bool) {
 		return parseHeaderSeconds(strings.Trim(strings.TrimSpace(value), `"`))
 	}
 	return 0, false
+}
+
+func parseRegisterRetryHintsFromResponse(res *sip.Response) (time.Duration, int) {
+	return registerRetryAfter(res), registerMinExpires(res)
+}
+
+func registerRetryAfter(res *sip.Response) time.Duration {
+	if res == nil {
+		return 0
+	}
+	header := res.GetHeader("Retry-After")
+	if header == nil {
+		return 0
+	}
+	seconds, ok := parseLeadingDeltaSeconds(header.Value())
+	if !ok || seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func registerMinExpires(res *sip.Response) int {
+	if res == nil {
+		return 0
+	}
+	header := res.GetHeader("Min-Expires")
+	if header == nil {
+		return 0
+	}
+	seconds, ok := parseLeadingDeltaSeconds(header.Value())
+	if !ok || seconds <= 0 {
+		return 0
+	}
+	return seconds
+}
+
+func parseLeadingDeltaSeconds(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	end := 0
+	for end < len(raw) && raw[end] >= '0' && raw[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	value, err := strconv.Atoi(raw[:end])
+	if err != nil || value < 0 {
+		return 0, false
+	}
+	return value, true
 }
 
 func registerRefreshDuration(expiresSeconds int) time.Duration {

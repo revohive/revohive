@@ -238,9 +238,13 @@ func (s *Service) TriggerFastReconnect(reason string) {
 	}
 	s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
 	s.registered.Store(false)
+	s.contactRegistered.Store(false)
 	s.smsReady.Store(false)
+	s.clearRegisterAuthorization()
 	s.lifecycleMu.Lock()
 	s.registerRefreshAt = time.Time{}
+	s.registrationExpiresAt = time.Time{}
+	s.nextRegisterAttemptAt = time.Time{}
 	s.subscription = registrationEventSubscription{}
 	s.lifecycleMu.Unlock()
 	s.logger.Error("IMS 健康检查失败，触发快速重连",

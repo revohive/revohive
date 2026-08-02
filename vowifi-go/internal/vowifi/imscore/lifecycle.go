@@ -135,6 +135,13 @@ func (s *Service) shutdown(ctx context.Context) error {
 	s.registered.Store(false)
 	s.contactRegistered.Store(false)
 	s.smsReady.Store(false)
+	s.clearRegisterAuthorization()
+	s.lifecycleMu.Lock()
+	s.registerRefreshAt = time.Time{}
+	s.registrationExpiresAt = time.Time{}
+	s.nextRegisterAttemptAt = time.Time{}
+	s.subscription = registrationEventSubscription{}
+	s.lifecycleMu.Unlock()
 	s.smsSendMu.Unlock()
 
 	var cleanupErr error
@@ -173,13 +180,33 @@ func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Dur
 
 func (s *Service) registrationLoop(ctx context.Context, interval time.Duration) {
 	for {
-		if s.registrationDue(time.Now()) {
+		now := s.now()
+		s.expireRegistrationIfNeeded(now)
+		if s.registrationDue(now) {
 			if err := s.Register(ctx); err != nil && ctx.Err() == nil {
-				s.deferRegisterRetry(interval)
+				if errors.Is(err, ErrRegisterAuthorizationUnavailable) {
+					s.notifyRegisterError(err)
+					s.TriggerFastReconnect("register_authorization_unavailable")
+					continue
+				}
+				switched, switchErr := s.advanceRegistrarForNextRetry(ctx, err)
+				if switchErr != nil {
+					s.logger.Warn("IMS REGISTER P-CSCF 候选切换失败",
+						zap.String("trace_id", s.traceID),
+						zap.String("device_id", s.deviceID),
+						zap.Error(switchErr),
+					)
+					s.deferRegisterRetry(err, interval)
+					s.TriggerFastReconnect("register_registrar_switch_failed")
+				} else if switched {
+					s.deferRegisterRetry(nil, time.Millisecond)
+				} else {
+					s.deferRegisterRetry(err, interval)
+				}
 				s.notifyRegisterError(err)
 			}
 		}
-		if s.subscriptionDue(time.Now()) {
+		if s.subscriptionDue(s.now()) {
 			if err := s.SubscribeRegistration(ctx); err != nil && ctx.Err() == nil {
 				s.logger.Warn("IMS 注册事件订阅失败，将重试",
 					zap.String("trace_id", s.traceID),

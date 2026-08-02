@@ -110,7 +110,7 @@ func (s *Service) SubscribeRegistration(ctx context.Context) error {
 
 	expires := registerExpiresSeconds(res)
 	if expires <= 0 {
-		expires = s.expiresSeconds
+		expires = s.requestedRegisterExpires()
 	}
 	s.recordSubscriptionSuccess(res.StatusCode, expires)
 	s.logger.Info("IMS SUBSCRIBE(reg) 成功",
@@ -237,6 +237,8 @@ func (s *Service) handleInboundNOTIFYFromTransport(ctx context.Context, req *sip
 
 	if ownContactTerminated {
 		s.contactRegistered.Store(false)
+		s.smsReady.Store(false)
+		s.clearRegisterAuthorization()
 		s.logger.Warn("IMS 注册事件显示本机 Contact 已终止，将重新注册",
 			zap.String("trace_id", s.traceID),
 			zap.String("device_id", s.deviceID),
@@ -401,7 +403,7 @@ func (s *Service) subscriptionRouteHeaderValue() string {
 		route := sipkit.RouteURI(protected.RemoteIP, protected.RemotePortS, "")
 		return "<" + route.String() + ">"
 	}
-	for _, route := range s.routeSet {
+	for _, route := range s.registerRouteSetSnapshot() {
 		if route = strings.TrimSpace(route); route != "" {
 			return route
 		}
@@ -454,12 +456,19 @@ func (s *Service) nextSIPCSeq() uint32 {
 }
 
 func (s *Service) registrationDue(now time.Time) bool {
-	if s == nil || !s.IsRegistered() {
-		return true
+	if s == nil || s.closing.Load() || s.reconnectTriggering.Load() {
+		return false
 	}
 	s.lifecycleMu.RLock()
 	refreshAt := s.registerRefreshAt
+	nextAttemptAt := s.nextRegisterAttemptAt
 	s.lifecycleMu.RUnlock()
+	if !nextAttemptAt.IsZero() {
+		return !now.Before(nextAttemptAt)
+	}
+	if !s.IsRegistered() {
+		return !s.closing.Load() && !s.reconnectTriggering.Load()
+	}
 	return !refreshAt.IsZero() && !now.Before(refreshAt)
 }
 
@@ -477,16 +486,18 @@ func (s *Service) nextLifecycleWait(fallback time.Duration) time.Duration {
 	if fallback <= 0 {
 		fallback = defaultRegisterRetryInterval
 	}
-	if s == nil || !s.IsRegistered() {
+	if s == nil {
 		return fallback
 	}
-	now := time.Now()
+	now := s.now()
 	s.lifecycleMu.RLock()
 	registerRefreshAt := s.registerRefreshAt
+	registerExpiresAt := s.registrationExpiresAt
+	nextRegisterAttemptAt := s.nextRegisterAttemptAt
 	subscriptionRefreshAt := s.subscription.RefreshAt
 	s.lifecycleMu.RUnlock()
 	wait := fallback
-	for _, refreshAt := range []time.Time{registerRefreshAt, subscriptionRefreshAt} {
+	for _, refreshAt := range []time.Time{registerRefreshAt, registerExpiresAt, nextRegisterAttemptAt, subscriptionRefreshAt} {
 		if refreshAt.IsZero() {
 			continue
 		}
@@ -506,9 +517,12 @@ func (s *Service) recordRegisterSuccess(res *sip.Response) {
 	if expires <= 0 {
 		expires = s.expiresSeconds
 	}
-	refreshAt := time.Now().Add(registerRefreshDuration(expires))
+	now := s.now()
+	refreshAt := now.Add(registerRefreshDuration(expires))
 	s.lifecycleMu.Lock()
 	s.registerRefreshAt = refreshAt
+	s.registrationExpiresAt = now.Add(time.Duration(expires) * time.Second)
+	s.nextRegisterAttemptAt = time.Time{}
 	s.subscription.RefreshAt = time.Time{}
 	if aor := associatedPublicAOR(res, s.registerRealm()); aor != "" {
 		s.associatedPublicAOR = aor
@@ -516,20 +530,105 @@ func (s *Service) recordRegisterSuccess(res *sip.Response) {
 	s.lifecycleMu.Unlock()
 }
 
-func (s *Service) deferRegisterRetry(interval time.Duration) {
-	if interval <= 0 {
-		interval = defaultRegisterRetryInterval
+func (s *Service) deferRegisterRetry(err error, interval time.Duration) {
+	interval = s.registerRetryDelay(err, interval)
+	now := s.now()
+	s.lifecycleMu.Lock()
+	s.registerRefreshAt = time.Time{}
+	s.nextRegisterAttemptAt = now.Add(interval)
+	var responseErr *RegisterResponseError
+	if errors.As(err, &responseErr) && responseErr.StatusCode == statusIntervalTooBrief && responseErr.MinExpires > s.requestedRegisterExpires() {
+		s.registerMinExpires.Store(int64(responseErr.MinExpires))
+	}
+	s.lifecycleMu.Unlock()
+}
+
+func (s *Service) registerRetryDelay(err error, fallback time.Duration) time.Duration {
+	if fallback <= 0 {
+		fallback = defaultRegisterRetryInterval
+	}
+	var responseErr *RegisterResponseError
+	if !errors.As(err, &responseErr) {
+		return fallback
+	}
+	if responseErr.RetryAfter > 0 {
+		return responseErr.RetryAfter
+	}
+	if responseErr.StatusCode == statusIntervalTooBrief && responseErr.MinExpires > 0 {
+		return time.Millisecond
+	}
+	if s.isTemporaryRegisterStatus(responseErr.StatusCode) {
+		if seconds := s.registerPolicy.TemporaryRetrySeconds; seconds > 0 {
+			return time.Duration(seconds) * time.Second
+		}
+		if strings.TrimSpace(s.registerPolicy.ID) != "" {
+			return time.Second
+		}
+		return fallback
+	}
+	if intSliceContains(s.registerPolicy.ForbiddenStatusCodes, responseErr.StatusCode) {
+		return 5 * time.Minute
+	}
+	if responseErr.StatusCode >= 400 {
+		return 10 * time.Minute
+	}
+	return fallback
+}
+
+func (s *Service) isTemporaryRegisterStatus(status int) bool {
+	if intSliceContains(s.registerPolicy.TemporaryStatusCodes, status) {
+		return true
+	}
+	switch status {
+	case sip.StatusRequestTimeout, sip.StatusTemporarilyUnavailable, sip.StatusInternalServerError,
+		sip.StatusBadGateway, sip.StatusServiceUnavailable, sip.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) expireRegistrationIfNeeded(now time.Time) bool {
+	if s == nil {
+		return false
 	}
 	s.lifecycleMu.Lock()
-	s.registerRefreshAt = time.Now().Add(interval)
+	expiresAt := s.registrationExpiresAt
+	if expiresAt.IsZero() || now.Before(expiresAt) {
+		s.lifecycleMu.Unlock()
+		return false
+	}
+	s.registrationExpiresAt = time.Time{}
+	s.registerRefreshAt = time.Time{}
+	s.subscription = registrationEventSubscription{}
 	s.lifecycleMu.Unlock()
+	wasRegistered := s.registered.Swap(false)
+	s.contactRegistered.Store(false)
+	s.smsReady.Store(false)
+	s.clearRegisterAuthorization()
+	s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
+	if wasRegistered {
+		s.logger.Warn("IMS REGISTER 授权已到期，readiness 已撤销",
+			zap.String("trace_id", s.traceID),
+			zap.String("device_id", s.deviceID),
+			zap.Time("expired_at", expiresAt),
+		)
+		if s.reconnectHandler != nil && !s.closing.Load() {
+			s.TriggerFastReconnect("registration_expired")
+		} else if s.dispatch != nil {
+			s.dispatch.Dispatch(context.Background(), eventhost.IMSRecoveryNeeded{
+				DevID: s.deviceID, Reason: "registration_expired", Time: now,
+			})
+		}
+	}
+	return wasRegistered
 }
 
 func (s *Service) recordSubscriptionSuccess(code, expires int) {
 	if expires <= 0 {
 		expires = s.expiresSeconds
 	}
-	now := time.Now()
+	now := s.now()
 	refreshAfter := time.Duration(expires) * time.Second
 	if refreshAfter > registrationSubscriptionRefreshLeeway {
 		refreshAfter -= registrationSubscriptionRefreshLeeway
@@ -548,9 +647,10 @@ func (s *Service) recordSubscriptionFailure(err error) {
 	if interval <= 0 {
 		interval = defaultRegisterRetryInterval
 	}
+	now := s.now()
 	s.lifecycleMu.Lock()
-	s.subscription.SentAt = time.Now()
-	s.subscription.RefreshAt = time.Now().Add(interval)
+	s.subscription.SentAt = now
+	s.subscription.RefreshAt = now.Add(interval)
 	s.subscription.LastCode = 0
 	if err != nil {
 		s.subscription.LastError = err.Error()
@@ -596,10 +696,20 @@ func (s *Service) scheduleRegistrationRecovery() {
 		case <-timer.C:
 		}
 		s.registered.Store(false)
+		s.contactRegistered.Store(false)
+		s.smsReady.Store(false)
+		s.clearRegisterAuthorization()
 		s.lifecycleMu.Lock()
 		s.registerRefreshAt = time.Time{}
+		s.registrationExpiresAt = time.Time{}
+		s.nextRegisterAttemptAt = time.Time{}
 		s.subscription = registrationEventSubscription{}
 		s.lifecycleMu.Unlock()
+		if s.dispatch != nil {
+			s.dispatch.Dispatch(context.Background(), eventhost.IMSRecoveryNeeded{
+				DevID: s.deviceID, Reason: "registration_contact_terminated", Time: s.now(),
+			})
+		}
 		s.signalLifecycleWake()
 	}()
 }

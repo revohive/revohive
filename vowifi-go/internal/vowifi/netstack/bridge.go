@@ -36,14 +36,20 @@ type PacketBridge struct {
 	link     *channel.Endpoint
 	endpoint PacketEndpoint
 
-	transformMu sync.RWMutex
-	transform   PacketTransformer
-	wg          sync.WaitGroup
+	transformMu     sync.RWMutex
+	transforms      []installedTransformer
+	nextTransformID uint64
+	wg              sync.WaitGroup
 
 	outboundPackets atomic.Uint64
 	inboundPackets  atomic.Uint64
 	outboundErrors  atomic.Uint64
 	inboundErrors   atomic.Uint64
+}
+
+type installedTransformer struct {
+	id        uint64
+	transform PacketTransformer
 }
 
 func NewPacketBridge(ctx context.Context, link *channel.Endpoint, endpoint PacketEndpoint, transform PacketTransformer) (*PacketBridge, error) {
@@ -57,7 +63,11 @@ func NewPacketBridge(ctx context.Context, link *channel.Endpoint, endpoint Packe
 		ctx = context.Background()
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	b := &PacketBridge{ctx: runCtx, cancel: cancel, link: link, endpoint: endpoint, transform: transform}
+	b := &PacketBridge{ctx: runCtx, cancel: cancel, link: link, endpoint: endpoint}
+	if transform != nil {
+		b.nextTransformID = 1
+		b.transforms = append(b.transforms, installedTransformer{id: 1, transform: transform})
+	}
 	b.wg.Add(2)
 	go b.outboundLoop()
 	go b.inboundLoop()
@@ -73,17 +83,19 @@ func (b *PacketBridge) Close() error {
 	return nil
 }
 
-func (b *PacketBridge) InstallTransformer(transform PacketTransformer) error {
+func (b *PacketBridge) InstallTransformer(transform PacketTransformer) (func(), error) {
 	if b == nil || transform == nil {
-		return errors.New("netstack: packet transformer unavailable")
+		return nil, errors.New("netstack: packet transformer unavailable")
 	}
 	b.transformMu.Lock()
-	defer b.transformMu.Unlock()
-	if b.transform != nil {
-		return errors.New("netstack: packet transformer already installed")
-	}
-	b.transform = transform
-	return nil
+	b.nextTransformID++
+	id := b.nextTransformID
+	b.transforms = append(b.transforms, installedTransformer{id: id, transform: transform})
+	b.transformMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() { b.removeTransformer(id) })
+	}, nil
 }
 
 func (b *PacketBridge) RemoveTransformer() {
@@ -91,8 +103,24 @@ func (b *PacketBridge) RemoveTransformer() {
 		return
 	}
 	b.transformMu.Lock()
-	b.transform = nil
+	b.transforms = nil
 	b.transformMu.Unlock()
+}
+
+func (b *PacketBridge) removeTransformer(id uint64) {
+	if b == nil || id == 0 {
+		return
+	}
+	b.transformMu.Lock()
+	defer b.transformMu.Unlock()
+	for i := range b.transforms {
+		if b.transforms[i].id != id {
+			continue
+		}
+		copy(b.transforms[i:], b.transforms[i+1:])
+		b.transforms = b.transforms[:len(b.transforms)-1]
+		return
+	}
 }
 
 func (b *PacketBridge) Stats() BridgeStats {
@@ -120,13 +148,11 @@ func (b *PacketBridge) outboundLoop() {
 			b.outboundErrors.Add(1)
 			continue
 		}
-		if transform := b.currentTransformer(); transform != nil {
-			var err error
-			packet, _, err = transform.TransformOutbound(packet)
-			if err != nil {
-				b.outboundErrors.Add(1)
-				continue
-			}
+		var transformErr error
+		packet, transformErr = applyOutboundTransformers(b.currentTransformers(), packet)
+		if transformErr != nil {
+			b.outboundErrors.Add(1)
+			continue
 		}
 		if err := b.endpoint.WritePacket(b.ctx, packet); err != nil {
 			if b.ctx.Err() == nil {
@@ -148,12 +174,10 @@ func (b *PacketBridge) inboundLoop() {
 			}
 			return
 		}
-		if transform := b.currentTransformer(); transform != nil {
-			packet, _, err = transform.TransformInbound(packet)
-			if err != nil {
-				b.inboundErrors.Add(1)
-				continue
-			}
+		packet, err = applyInboundTransformers(b.currentTransformers(), packet)
+		if err != nil {
+			b.inboundErrors.Add(1)
+			continue
 		}
 		protocol, ok := networkProtocol(packet)
 		if !ok {
@@ -167,10 +191,52 @@ func (b *PacketBridge) inboundLoop() {
 	}
 }
 
-func (b *PacketBridge) currentTransformer() PacketTransformer {
+func (b *PacketBridge) currentTransformers() []PacketTransformer {
 	b.transformMu.RLock()
 	defer b.transformMu.RUnlock()
-	return b.transform
+	out := make([]PacketTransformer, 0, len(b.transforms))
+	// Prefer the newest SA generation. Outbound selectors and inbound SPIs are
+	// unique, but newest-first also makes replacement deterministic.
+	for i := len(b.transforms) - 1; i >= 0; i-- {
+		out = append(out, b.transforms[i].transform)
+	}
+	return out
+}
+
+func applyOutboundTransformers(transforms []PacketTransformer, packet []byte) ([]byte, error) {
+	for _, transform := range transforms {
+		out, matched, err := transform.TransformOutbound(packet)
+		if err != nil {
+			return nil, err
+		}
+		if matched {
+			return out, nil
+		}
+	}
+	return packet, nil
+}
+
+func applyInboundTransformers(transforms []PacketTransformer, packet []byte) ([]byte, error) {
+	var matchedErrors error
+	for _, transform := range transforms {
+		out, matched, err := transform.TransformInbound(packet)
+		if err != nil {
+			if matched {
+				// During SA overlap an ESP packet is in every generation's address
+				// domain, but only the generation owning its SPI can decode it.
+				matchedErrors = errors.Join(matchedErrors, err)
+				continue
+			}
+			return nil, err
+		}
+		if matched {
+			return out, nil
+		}
+	}
+	if matchedErrors != nil {
+		return nil, matchedErrors
+	}
+	return packet, nil
 }
 
 func packetBufferBytes(pkt *stack.PacketBuffer) []byte {

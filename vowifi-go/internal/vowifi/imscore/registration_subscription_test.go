@@ -183,12 +183,15 @@ func TestHandleInboundRegistrationNOTIFYLearnsAORAndSchedulesRecovery(t *testing
 		t.Fatalf("associatedPublicAOR=%q", aor)
 	}
 	events := dispatch.snapshot()
-	if len(events) != 1 {
+	if len(events) != 2 {
 		t.Fatalf("events=%+v", events)
 	}
 	notify, ok := events[0].(eventhost.Generic)
 	if !ok || notify.Kind != "ims_notify" || notify.Data["own_contact_terminated"] != true {
 		t.Fatalf("notify event=%+v", events[0])
+	}
+	if recovery, ok := events[1].(eventhost.IMSRecoveryNeeded); !ok || recovery.Reason != "registration_contact_terminated" {
+		t.Fatalf("recovery event=%+v", events[1])
 	}
 }
 

@@ -122,11 +122,13 @@ func TestServiceCloseDeregistersAuthenticatedContactBeforeTransportClose(t *test
 		SIM:               &fakeAKAProvider{res: swusim.AKAResult{RES: []byte{0x11, 0x22, 0x33, 0x44}}},
 		DeregisterTimeout: time.Second,
 		SIP: SIPMessageConfig{
-			Domain:       "ims.example",
-			LocalHost:    "192.0.2.10",
-			LocalPort:    5090,
-			Transport:    "tcp",
-			SecAgreeMode: "off",
+			Domain:                   "ims.example",
+			LocalHost:                "192.0.2.10",
+			LocalPort:                5090,
+			Transport:                "tcp",
+			SecAgreeMode:             "off",
+			PAccessNetworkInfo:       "IEEE-802.11;country=DE",
+			IncludePANIAuthenticated: true,
 		},
 	})
 	if err := svc.Register(context.Background()); err != nil {
@@ -167,6 +169,19 @@ func TestServiceCloseDeregistersAuthenticatedContactBeforeTransportClose(t *test
 	fields := ParseDigestChallenge(auth.Value())
 	if fields["nonce"] != deregisterNonce || fields["response"] == "" {
 		t.Fatalf("deregister Authorization fields=%v", fields)
+	}
+	firstDeregisterAuth := requests[2].GetHeader("Authorization")
+	if firstDeregisterAuth == nil {
+		t.Fatalf("deregister first leg missing last successful AKA authorization:\n%s", requests[2].String())
+	}
+	firstFields := ParseDigestChallenge(firstDeregisterAuth.Value())
+	if firstFields["nonce"] != registerNonce || firstFields["response"] == "" {
+		t.Fatalf("deregister first-leg Authorization fields=%v", firstFields)
+	}
+	for _, index := range []int{2, 3} {
+		if pani := requests[index].GetHeader("P-Access-Network-Info"); pani == nil {
+			t.Fatalf("deregister request %d missing PANI:\n%s", index+1, requests[index].String())
+		}
 	}
 	if svc.IsRegistered() || svc.contactRegistered.Load() {
 		t.Fatal("service remained registered after successful deregistration")
@@ -276,6 +291,7 @@ func TestUnnegotiatedRegistrationDoesNotProbeOrReconnect(t *testing.T) {
 	})
 	svc.registered.Store(true)
 	svc.contactRegistered.Store(true)
+	svc.storeRegisterAuthorization(`Digest username="001010123456789@ims.example",realm="ims.example",nonce="cached",uri="sip:ims.example",response="cached-response",algorithm=AKAv1-MD5`, false)
 	svc.lifecycleMu.Lock()
 	svc.registerRefreshAt = time.Now().Add(time.Hour)
 	svc.subscription.RefreshAt = time.Now().Add(time.Hour)

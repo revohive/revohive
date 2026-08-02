@@ -45,6 +45,10 @@ type Network struct {
 	ipv4   net.IP
 	ipv6   net.IP
 
+	ipsecMu       sync.Mutex
+	ipsecPolicies map[uint64]ipsec3gpp.Policy
+	nextIPSecID   uint64
+
 	closeOnce sync.Once
 }
 
@@ -182,14 +186,57 @@ func (n *Network) InstallIPSec3GPP(_ context.Context, policy ipsec3gpp.Policy) (
 	if err != nil {
 		return nil, err
 	}
-	if err := n.bridge.InstallTransformer(transform); err != nil {
+	n.ipsecMu.Lock()
+	for _, installed := range n.ipsecPolicies {
+		if err := validateConcurrentIPSecPolicies(installed, policy); err != nil {
+			n.ipsecMu.Unlock()
+			return nil, err
+		}
+	}
+	removeTransform, err := n.bridge.InstallTransformer(transform)
+	if err != nil {
+		n.ipsecMu.Unlock()
 		return nil, err
 	}
+	if n.ipsecPolicies == nil {
+		n.ipsecPolicies = make(map[uint64]ipsec3gpp.Policy)
+	}
+	n.nextIPSecID++
+	id := n.nextIPSecID
+	n.ipsecPolicies[id] = policy
+	n.ipsecMu.Unlock()
 	var cleanupOnce sync.Once
 	return func() error {
-		cleanupOnce.Do(n.bridge.RemoveTransformer)
+		cleanupOnce.Do(func() {
+			removeTransform()
+			n.ipsecMu.Lock()
+			delete(n.ipsecPolicies, id)
+			n.ipsecMu.Unlock()
+		})
 		return nil
 	}, nil
+}
+
+func validateConcurrentIPSecPolicies(installed, candidate ipsec3gpp.Policy) error {
+	if !installed.LocalIP.Equal(candidate.LocalIP) || !installed.RemoteIP.Equal(candidate.RemoteIP) {
+		return nil
+	}
+	installedFlows := []ipsec3gpp.FlowPolicy{installed.FlowC, installed.FlowS}
+	candidateFlows := []ipsec3gpp.FlowPolicy{candidate.FlowC, candidate.FlowS}
+	for _, left := range installedFlows {
+		for _, right := range candidateFlows {
+			if left.LocalPort == right.LocalPort && left.RemotePort == right.RemotePort {
+				return fmt.Errorf("netstack: IPsec3GPP outbound selector %d->%d already installed", right.LocalPort, right.RemotePort)
+			}
+			if left.InboundSPI == right.InboundSPI {
+				return fmt.Errorf("netstack: IPsec3GPP inbound SPI 0x%08x already installed", right.InboundSPI)
+			}
+			if left.OutboundSPI == right.OutboundSPI {
+				return fmt.Errorf("netstack: IPsec3GPP outbound SPI 0x%08x already installed", right.OutboundSPI)
+			}
+		}
+	}
+	return nil
 }
 
 func (n *Network) Stats() BridgeStats {

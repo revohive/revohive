@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 
+	"github.com/emiago/sipgo/sip"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/ipsec3gpp"
 	"go.uber.org/zap"
 )
@@ -24,7 +25,49 @@ type IPSec3GPPInstaller interface {
 	InstallIPSec3GPP(context.Context, ipsec3gpp.Policy) (func() error, error)
 }
 
+// IPSec3GPPRekey is a staged authenticated re-registration path. REGISTER
+// challenge responses use the new SAs through Do, while ordinary SIP traffic
+// remains on the old active SAs until Commit.
+type IPSec3GPPRekey interface {
+	SIPTransport
+	Commit() error
+	Abort() error
+}
+
+type IPSec3GPPRekeyer interface {
+	BeginIPSec3GPPRekey(context.Context, ipsec3gpp.Policy) (IPSec3GPPRekey, error)
+}
+
+type pendingIPSec3GPPRekey struct {
+	handle IPSec3GPPRekey
+	policy ipsec3gpp.Policy
+	verify string
+	client securityClientProposal
+}
+
+func (p *pendingIPSec3GPPRekey) Do(ctx context.Context, req *sip.Request) (*sip.Response, error) {
+	if p == nil || p.handle == nil {
+		return nil, ErrNoSIPTransport
+	}
+	return p.handle.Do(ctx, req)
+}
+
+func (p *pendingIPSec3GPPRekey) Abort() error {
+	if p == nil || p.handle == nil {
+		return nil
+	}
+	return p.handle.Abort()
+}
+
 func (s *Service) installIPSec3GPP(ctx context.Context, auth AKAChallengeResult, securityServerHeader string) error {
+	proposal, err := s.newRegisterSecurityProposal(registerInitial)
+	if err != nil {
+		return err
+	}
+	return s.installIPSec3GPPForProposal(ctx, auth, securityServerHeader, proposal)
+}
+
+func (s *Service) installIPSec3GPPForProposal(ctx context.Context, auth AKAChallengeResult, securityServerHeader string, proposal securityClientProposal) error {
 	if s == nil || !s.secAgreeEnabled() {
 		return nil
 	}
@@ -34,48 +77,10 @@ func (s *Service) installIPSec3GPP(ctx context.Context, auth AKAChallengeResult,
 	if s.ipsec3gppInstalled {
 		return nil
 	}
-	if securityServerHeader == "" {
-		return errors.New("ipsec3gpp: Security-Server unavailable")
-	}
 	if s.ipsec3gppInstaller == nil {
 		return ErrIPSec3GPPInstallerUnavailable
 	}
-	if len(auth.CK) == 0 || len(auth.IK) == 0 {
-		return errors.New("ipsec3gpp: AKA CK/IK unavailable")
-	}
-	clientHeader := s.securityClientHeaderValue()
-	clientOffers, err := ipsec3gpp.ParseSecurityMechanisms(clientHeader)
-	if err != nil {
-		return err
-	}
-	if len(clientOffers) == 0 {
-		return errors.New("ipsec3gpp: Security-Client unavailable")
-	}
-	serverOffers, err := ipsec3gpp.ParseSecurityMechanisms(securityServerHeader)
-	if err != nil {
-		return err
-	}
-	client, server, err := ipsec3gpp.SelectSecurityMechanismPair(clientOffers, serverOffers)
-	if err != nil {
-		return err
-	}
-	localIP, err := parseIPFromAddr(s.localHost)
-	if err != nil {
-		return err
-	}
-	remoteIP, err := parseIPFromAddr(s.ipsec3gppRemoteAddr())
-	if err != nil {
-		return err
-	}
-	policy, err := ipsec3gpp.NewPolicy(ipsec3gpp.PolicyConfig{
-		LocalIP:     localIP,
-		RemoteIP:    remoteIP,
-		ClientOffer: client,
-		ServerOffer: server,
-		CK:          auth.CK,
-		IK:          auth.IK,
-		Replay:      32,
-	})
+	policy, err := s.buildIPSec3GPPPolicy(auth, securityServerHeader, proposal)
 	if err != nil {
 		return err
 	}
@@ -94,9 +99,105 @@ func (s *Service) installIPSec3GPP(ctx context.Context, auth AKAChallengeResult,
 		LocalPortS:  policy.LocalPortS,
 		RemotePortS: policy.RemotePortS,
 	}
+	s.activeSecurityClient = proposal
 	s.logIPSec3GPPPolicy("IMS IPSec3GPP 策略已安装", policy)
 	s.logIPSec3GPPReceiverReady(policy)
 	return nil
+}
+
+func (s *Service) beginIPSec3GPPRekey(ctx context.Context, auth AKAChallengeResult, securityServerHeader string, proposal securityClientProposal) (*pendingIPSec3GPPRekey, error) {
+	if s == nil || !s.secAgreeEnabled() {
+		return nil, errors.New("ipsec3gpp: security agreement unavailable")
+	}
+	rekeyer, ok := s.ipsec3gppInstaller.(IPSec3GPPRekeyer)
+	if !ok {
+		return nil, errors.New("ipsec3gpp: installer does not support authenticated re-registration")
+	}
+	policy, err := s.buildIPSec3GPPPolicy(auth, securityServerHeader, proposal)
+	if err != nil {
+		return nil, err
+	}
+	active, installed := s.protectedSIPRoute()
+	if !installed {
+		return nil, errors.New("ipsec3gpp: active security association unavailable")
+	}
+	if policy.LocalPortS != active.LocalPortS {
+		return nil, fmt.Errorf("ipsec3gpp: re-registration changed protected server port from %d to %d", active.LocalPortS, policy.LocalPortS)
+	}
+	if policy.LocalPortC == active.LocalPortC {
+		return nil, fmt.Errorf("ipsec3gpp: re-registration reused protected client port %d", policy.LocalPortC)
+	}
+	s.logIPSec3GPPPolicy("IMS IPSec3GPP 准备认证重注册策略", policy)
+	handle, err := rekeyer.BeginIPSec3GPPRekey(ctx, policy)
+	if err != nil {
+		return nil, err
+	}
+	return &pendingIPSec3GPPRekey{handle: handle, policy: policy, verify: strings.TrimSpace(securityServerHeader), client: proposal}, nil
+}
+
+func (s *Service) commitIPSec3GPPRekey(pending *pendingIPSec3GPPRekey) error {
+	if s == nil || pending == nil || pending.handle == nil {
+		return errors.New("ipsec3gpp: pending re-registration unavailable")
+	}
+	if err := pending.handle.Commit(); err != nil {
+		return err
+	}
+	s.securityInstallMu.Lock()
+	s.securityVerifyHeader = pending.verify
+	s.protectedRoute = protectedSIPRoute{
+		RemoteIP:    pending.policy.RemoteIP.String(),
+		LocalPortC:  pending.policy.LocalPortC,
+		LocalPortS:  pending.policy.LocalPortS,
+		RemotePortS: pending.policy.RemotePortS,
+	}
+	s.activeSecurityClient = pending.client
+	s.ipsec3gppInstalled = true
+	s.securityInstallMu.Unlock()
+	s.transport = "tcp"
+	s.logIPSec3GPPPolicy("IMS IPSec3GPP 认证重注册策略已启用", pending.policy)
+	return nil
+}
+
+func (s *Service) buildIPSec3GPPPolicy(auth AKAChallengeResult, securityServerHeader string, proposal securityClientProposal) (ipsec3gpp.Policy, error) {
+	securityServerHeader = strings.TrimSpace(securityServerHeader)
+	if securityServerHeader == "" {
+		return ipsec3gpp.Policy{}, errors.New("ipsec3gpp: Security-Server unavailable")
+	}
+	if len(auth.CK) == 0 || len(auth.IK) == 0 {
+		return ipsec3gpp.Policy{}, errors.New("ipsec3gpp: AKA CK/IK unavailable")
+	}
+	clientOffers, err := ipsec3gpp.ParseSecurityMechanisms(proposal.Header)
+	if err != nil {
+		return ipsec3gpp.Policy{}, err
+	}
+	if len(clientOffers) == 0 {
+		return ipsec3gpp.Policy{}, errors.New("ipsec3gpp: Security-Client unavailable")
+	}
+	serverOffers, err := ipsec3gpp.ParseSecurityMechanisms(securityServerHeader)
+	if err != nil {
+		return ipsec3gpp.Policy{}, err
+	}
+	client, server, err := ipsec3gpp.SelectSecurityMechanismPair(clientOffers, serverOffers)
+	if err != nil {
+		return ipsec3gpp.Policy{}, err
+	}
+	localIP, err := parseIPFromAddr(s.localHost)
+	if err != nil {
+		return ipsec3gpp.Policy{}, err
+	}
+	remoteIP, err := parseIPFromAddr(s.ipsec3gppRemoteAddr())
+	if err != nil {
+		return ipsec3gpp.Policy{}, err
+	}
+	return ipsec3gpp.NewPolicy(ipsec3gpp.PolicyConfig{
+		LocalIP:     localIP,
+		RemoteIP:    remoteIP,
+		ClientOffer: client,
+		ServerOffer: server,
+		CK:          auth.CK,
+		IK:          auth.IK,
+		Replay:      32,
+	})
 }
 
 func (s *Service) closeIPSec3GPP() error {
@@ -109,6 +210,7 @@ func (s *Service) closeIPSec3GPP() error {
 	s.ipsec3gppInstalled = false
 	s.securityVerifyHeader = ""
 	s.protectedRoute = protectedSIPRoute{}
+	s.activeSecurityClient = securityClientProposal{}
 	s.securityInstallMu.Unlock()
 	if cleanup != nil {
 		return cleanup()
@@ -125,6 +227,15 @@ func (s *Service) protectedSIPRoute() (protectedSIPRoute, bool) {
 	return s.protectedRoute, s.ipsec3gppInstalled
 }
 
+func (s *Service) activeIPSec3GPPState() (protectedSIPRoute, securityClientProposal, bool) {
+	if s == nil {
+		return protectedSIPRoute{}, securityClientProposal{}, false
+	}
+	s.securityInstallMu.Lock()
+	defer s.securityInstallMu.Unlock()
+	return s.protectedRoute, s.activeSecurityClient, s.ipsec3gppInstalled
+}
+
 func (s *Service) IPSec3GPPInstalled() bool {
 	if s == nil {
 		return false
@@ -138,6 +249,8 @@ func (s *Service) GetSecurityVerify() string {
 	if s == nil {
 		return ""
 	}
+	s.securityInstallMu.Lock()
+	defer s.securityInstallMu.Unlock()
 	return strings.TrimSpace(s.securityVerifyHeader)
 }
 
@@ -145,7 +258,7 @@ func (s *Service) ipsec3gppRemoteAddr() string {
 	if s == nil {
 		return ""
 	}
-	if addr := strings.TrimSpace(s.remoteAddr); addr != "" {
+	if addr := s.currentRegistrar(); addr != "" {
 		return addr
 	}
 	if tx, ok := s.sipTx.(interface{ RemoteAddr() string }); ok {
