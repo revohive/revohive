@@ -1,0 +1,55 @@
+# Build artifacts
+/dist/
+/apps/web/dist/
+/apps/web/node_modules/
+/apps/vohive/internal/web/dist/
+/vo-hive
+/mbimprobe
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Runtime data and local configuration
+/data/
+/logs/
+*.db
+*.db-journal
+*.log
+/config/config.yaml
+/config/*.yaml
+!/config/config.example.yaml
+
+# Test and tool caches
+coverage.out
+*.cover
+*.coverprofile
+*.tmp
+*.temp
+.cache/
+
+# Editors and local agents
+.idea/
+.vscode/
+.claude/
+.agent/
+.shared/
+.codex/
+.ace-tool/
+.superpowers/
+.worktrees/
+*.swp
+*.swo
+*~
+vohive.code-workspace
+
+# Local notes and reference material
+/notes/
+/docs/
+/AGENTS.md
+*.pdf
+
+# OS metadata
+.DS_Store
+Thumbs.db
+**/._*

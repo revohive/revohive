@@ -59,7 +59,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.github
+          file: Dockerfile
           platforms: ${{ inputs.platforms }}
           push: ${{ inputs.push == 'true' }}
           tags: ghcr.io/${{ github.repository }}/vohive:dev

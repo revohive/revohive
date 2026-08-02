@@ -1,65 +1,57 @@
-# 构建阶段 1: 前端构建 (Frontend)
-FROM node:20-alpine AS frontend-builder
-WORKDIR /app/web
-COPY go-4gproxy/web/package*.json ./
-RUN npm ci
-COPY go-4gproxy/web/ .
+# syntax=docker/dockerfile:1.7
+
+FROM --platform=$BUILDPLATFORM node:20-alpine AS frontend-builder
+WORKDIR /src/apps/web
+COPY apps/web/package*.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY apps/web/ ./
 RUN npm run build
 
-# 构建阶段 2: 后端构建 (Backend)
-FROM golang:1.24-alpine AS backend-builder
-WORKDIR /app
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS backend-builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG TARGETVARIANT
+ARG VERSION=unknown
+ARG BUILDTIME=unknown
+ARG ENABLE_UPX=0
 
-# 启用 Go 工具链自动下载
 ENV GOTOOLCHAIN=auto
-
-# 安装构建依赖
+WORKDIR /src
 RUN apk add --no-cache git
 
-# 复制 go mod 文件；本地 replace 模块的 go.mod 必须在下载依赖前存在
-COPY go-4gproxy/go.mod go-4gproxy/go.sum ./
-COPY go-4gproxy/qqbot/go.mod go-4gproxy/qqbot/go.sum ./qqbot/
-COPY go-4gproxy/quectel-qmi-go/go.mod go-4gproxy/quectel-qmi-go/go.sum ./quectel-qmi-go/
-COPY go-4gproxy/vowifi-go/go.mod go-4gproxy/vowifi-go/go.sum ./vowifi-go/
+COPY go.work ./
+COPY apps/vohive/go.mod apps/vohive/go.sum ./apps/vohive/
+COPY packages/qqbot/go.mod packages/qqbot/go.sum ./packages/qqbot/
+COPY packages/quectel-qmi-go/go.mod packages/quectel-qmi-go/go.sum ./packages/quectel-qmi-go/
+COPY packages/vowifi-go/go.mod packages/vowifi-go/go.sum ./packages/vowifi-go/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    cd apps/vohive && go mod download
 
-RUN go mod download
+COPY . .
+COPY --from=frontend-builder /src/apps/web/dist ./apps/vohive/internal/web/dist/
 
-# 复制源代码 (不包含 internal/web/dist，这将在下一步从前端构建阶段复制)
-COPY go-4gproxy/ .
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    mkdir -p /out && \
+    cd apps/vohive && \
+    GOARM="${TARGETVARIANT#v}" CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+    go build -trimpath -buildvcs=false -tags "with_utls nomsgpack" \
+      -ldflags "-s -w -X 'github.com/iniwex5/vohive/internal/global.Version=${VERSION}' -X 'github.com/iniwex5/vohive/internal/global.BuildTime=${BUILDTIME}'" \
+      -o /out/vo-hive ./cmd/vohive && \
+    if [ "${ENABLE_UPX}" = "1" ] || [ "${ENABLE_UPX}" = "true" ]; then \
+      (apk add --no-cache upx || apk add --no-cache upx-ucl || true); \
+      if command -v upx >/dev/null 2>&1; then upx --best --lzma /out/vo-hive; fi; \
+    fi
 
-# 复制构建好的前端资源到 internal/web/dist 以便嵌入
-# 必须在 go build 之前完成
-COPY --from=frontend-builder /app/web/dist ./internal/web/dist/
-
-# 验证前端资源已复制
-RUN ls -la internal/web/dist/ && echo "Frontend assets copied successfully"
-
-# 整理依赖并编译二进制
-RUN go mod tidy
-RUN VERSION=$(git describe --tags --always --dirty || echo "unknown") && \
-    BUILD_TIME=$(date "+%Y-%m-%d %H:%M:%S") && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -buildvcs=false -tags "with_utls nomsgpack" -ldflags "-s -w -X 'github.com/iniwex5/vohive/internal/global.Version=${VERSION}' -X 'github.com/iniwex5/vohive/internal/global.BuildTime=${BUILD_TIME}'" -o vo-hive ./cmd/vohive
-
-# 运行阶段 (Runtime)
-FROM alpine:latest
+FROM alpine:3.23
+ARG REVISION=unknown
 WORKDIR /app
+LABEL org.opencontainers.image.revision=${REVISION}
 
-# 安装运行时依赖
-# - ca-certificates / tzdata: 基础 HTTPS 与时区支持
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata && mkdir -p config data logs
+COPY --from=backend-builder /out/vo-hive ./vo-hive
 
-# 复制二进制文件
-COPY --from=backend-builder /app/vo-hive .
-
-# 创建配置和数据目录
-RUN mkdir -p config data logs
-
-# 暴露端口 (API)
 EXPOSE 7575
-
-# 默认配置路径环境变量
 ENV CONFIG_PATH=/app/config/config.yaml
-
-# 入口点
 ENTRYPOINT ["./vo-hive"]
 CMD ["-c", "/app/config/config.yaml"]

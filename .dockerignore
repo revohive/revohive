@@ -1,21 +1,19 @@
 .git
 .github
 .gitignore
-go.work
 
 **/*.log
 **/*.db
 **/*.sqlite
 **/*.sqlite3
+**/.DS_Store
 
-logs
 data
+logs
 tmp
 dist
+notes
 
-web/node_modules
-web/dist
-
-internal/web/dist
-
-**/.DS_Store
+apps/web/node_modules
+apps/web/dist
+apps/vohive/internal/web/dist

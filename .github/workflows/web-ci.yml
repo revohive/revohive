@@ -3,13 +3,13 @@ name: Web CI
 on:
   pull_request:
     paths:
-      - 'web/**'
+      - 'apps/web/**'
       - '.github/workflows/web-ci.yml'
   push:
     branches:
       - main
     paths:
-      - 'web/**'
+      - 'apps/web/**'
       - '.github/workflows/web-ci.yml'
   workflow_dispatch:
 
@@ -25,16 +25,19 @@ jobs:
         with:
           node-version: '20'
           cache: 'npm'
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: apps/web/package-lock.json
 
       - name: Install dependencies
-        run: npm ci --prefix web
+        run: npm ci --prefix apps/web
 
       - name: Lint
-        run: npm run lint --prefix web
+        run: npm run lint --prefix apps/web
 
       - name: Typecheck
-        run: npm run typecheck --prefix web
+        run: npm run typecheck --prefix apps/web
+
+      - name: Test
+        run: npm test --prefix apps/web
 
       - name: Build
-        run: npm run build --prefix web
+        run: npm run build --prefix apps/web

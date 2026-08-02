@@ -1,8 +1,8 @@
 # VoHive
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm--Noncommercial--1.0.0-blue.svg)](https://polyformproject.org/licenses/noncommercial/1.0.0)
-[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](go.mod)
-[![Vue 3](https://img.shields.io/badge/Vue-3-42b883?logo=vue.js)](web/package.json)
+[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](apps/vohive/go.mod)
+[![Vue 3](https://img.shields.io/badge/Vue-3-42b883?logo=vue.js)](apps/web/package.json)
 
 > 面向高通 4G/LTE/5G 模组（Quectel EC20/EC25/EC21/EG25/EM20 等）的综合管理与代理服务平台。
 
@@ -32,6 +32,39 @@ VoHive 把模组热插拔管理、SOCKS5/HTTP 代理编排、短信收发、VoWi
 - **Database**:SQLite(`vohive.db`)
 - **CI/CD**:GitHub Actions 自动化多架构 Docker 镜像构建与发布
 
+## Monorepo 结构
+
+```text
+.
+├── apps/
+│   ├── vohive/              # 主 Go 服务与嵌入式 Web 资源
+│   └── web/                 # Vue 管理端
+├── packages/
+│   ├── qqbot/               # QQ Bot Go 库
+│   ├── quectel-qmi-go/      # QMI 协议栈与连接管理器
+│   └── vowifi-go/           # VoWiFi/IMS 引擎
+├── go.work                  # Go 多模块工作区
+├── Makefile                 # 全仓测试与构建入口
+└── Dockerfile               # 本地与 CI 共用的镜像构建入口
+```
+
+各 Go module 保留独立模块路径和依赖清单，由根目录 `go.work` 统一组织；主服务同时显式引用仓库内 package，确保在远端模块不可用时仍可离线构建。
+
+## 开发与构建
+
+```bash
+# 全仓 Go 测试、前端 lint 和类型检查
+make test
+
+# 构建前端并生成 linux/amd64 后端二进制
+make build
+
+# 构建全部支持的 Linux 架构
+make build-all
+
+# 构建容器镜像
+docker compose build
+```
 
 ## 免责声明
 

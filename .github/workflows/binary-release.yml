@@ -35,19 +35,19 @@ jobs:
         with:
           node-version: '20'
           cache: 'npm'
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: apps/web/package-lock.json
 
       - name: Build frontend assets
         shell: bash
         run: |
-          npm ci --prefix web
-          npm run build --prefix web
+          npm ci --prefix apps/web
+          npm run build --prefix apps/web
 
       - name: Upload frontend dist
         uses: actions/upload-artifact@v4
         with:
           name: web-dist
-          path: web/dist
+          path: apps/web/dist
           if-no-files-found: error
           retention-days: 1
 
@@ -76,7 +76,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: apps/vohive/go.mod
           cache: true
 
       - name: Prepare build vars
@@ -111,22 +111,23 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: web-dist
-          path: web/dist
+          path: apps/web/dist
 
       - name: Sync frontend dist for embed
         shell: bash
         run: |
-          rm -rf internal/web/dist
-          cp -R web/dist internal/web/dist
+          rm -rf apps/vohive/internal/web/dist
+          cp -R apps/web/dist apps/vohive/internal/web/dist
 
       - name: Build binary
         shell: bash
         run: |
           mkdir -p dist
+          cd apps/vohive
           CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} \
-            go build -trimpath -buildvcs=false -tags "with_utls" \
+            go build -trimpath -buildvcs=false -tags "with_utls nomsgpack" \
             -ldflags "-s -w -X 'github.com/iniwex5/vohive/internal/global.Version=${{ steps.vars.outputs.version }}' -X 'github.com/iniwex5/vohive/internal/global.BuildTime=${{ steps.vars.outputs.buildtime }}'" \
-            -o dist/vo-hive ./cmd/vohive
+            -o ../../dist/vo-hive ./cmd/vohive
 
       - name: Install UPX
         if: ${{ steps.vars.outputs.enable_upx == '1' }}
