@@ -1,0 +1,282 @@
+# Carrier preset registry extracted from vowifi-go v1.1.2 binary
+# Source: vohive_v1.5.5_linux_amd64 rodata (IDA), addresses 0x25c05cf–0x25c34e6
+# These are the operator-specific VoWiFi parameters the closed-source library ships.
+# Schema matches vowifi-go internal/vowifi/policy carrier-plan YAML.
+
+presets:
+
+  - mcc: "310"
+    mnc: "280"
+    id: att_310280
+    e911:
+      enabled: true
+      provider: att_entitlement
+      entitlement_url: https://sentitlement2.mobile.att.net/
+      websheet_host_policy: public_https
+    custom_epdg: epdg.epc.att.net
+    apn: ims
+    dpd_interval_seconds: 600
+    ims_identity_source: isim
+    ike_proposals:
+      - aes128-sha256-modp2048
+    esp_proposals:
+      - aes128-sha256
+    ims_register_template:
+      id: att_310280
+      supported_header: path,sec-agree,gruu
+      include_pani_authenticated: true
+      strict_security_server_offer: true
+      enable_initial_reject_fallback: true
+      security_client_mechanisms:
+        - alg: hmac-sha-1-96
+          ealg: aes-cbc
+          prot: esp
+          mode: trans
+      register_policy:
+        id: att_main
+        temporary_status_codes: [403, 480, 500, 503, 504]
+        forbidden_status_codes: []
+        initial_reject_fallback_status_codes: [400, 403, 480, 500]
+        temporary_retry_seconds: 0
+
+  - mcc: "310"
+    mnc: "410"
+    id: LycaMobile_310410
+    e911:
+      enabled: true
+      provider: att_entitlement
+      entitlement_url: https://sentitlement2.mobile.att.net/
+      websheet_host_policy: public_https
+    custom_epdg: epdg.epc.att.net
+    apn: ims
+    dpd_interval_seconds: 600
+    ims_identity_source: isim
+    ike_proposals:
+      - aes128-sha256-modp2048
+    esp_proposals:
+      - aes128-sha256
+    ims_register_template:
+      id: att_310280
+      supported_header: path,sec-agree,gruu
+      include_pani_authenticated: true
+      strict_security_server_offer: true
+      enable_initial_reject_fallback: true
+      security_client_mechanisms:
+        - alg: hmac-sha-1-96
+          ealg: aes-cbc
+          prot: esp
+          mode: trans
+      register_policy:
+        id: att_main
+        temporary_status_codes: [403, 480, 500, 503, 504]
+        forbidden_status_codes: []
+        initial_reject_fallback_status_codes: [400, 403, 480, 500]
+        temporary_retry_seconds: 0
+
+  - mcc: "310"
+    mnc: "240"
+    id: T-Mobile_240
+    esp_proposals:
+      - aes128-sha256
+      - aes128-sha1
+    e911:
+      enabled: true
+      provider: T-Mobile_entitlement
+      entitlement_url: https://eas3.msg.t-mobile.com/
+      websheet_host_policy: public_https
+
+  - mcc: "310"
+    mnc: "260"
+    id: T-Mobile_260
+    esp_proposals:
+      - aes128-sha256
+      - aes128-sha1
+    e911:
+      enabled: true
+      provider: T-Mobile_entitlement
+      entitlement_url: https://eas3.msg.t-mobile.com/
+      websheet_host_policy: public_https
+
+  - mcc: "234"
+    mnc: "020"
+    id: three_uk_234020
+    dpd_interval_seconds: 600
+    device_model: rmx3366
+    ike_proposals:
+      - aes256-sha256-modp2048
+    esp_proposals:
+      - aes128-sha256
+    ims_register_template:
+      id: three_uk_234020
+      allow_header: INVITE,BYE,CANCEL,ACK,NOTIFY,UPDATE,PRACK,INFO,MESSAGE,OPTIONS
+      icsi_ref: urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel
+      security_client_mechanisms:
+        - alg: hmac-sha-1-96
+          ealg: "null"
+          prot: esp
+          mode: trans
+      contact_param_order:
+        - access_type
+        - audio
+        - smsip
+        - icsi_ref
+        - sip_instance
+      include_pani_authenticated: true
+      strict_security_server_offer: true
+      enable_initial_reject_fallback: false
+
+  - mcc: "454"
+    mnc: "003"
+    id: three_hk_454003
+    custom_epdg: wlan.three.com.hk
+    ip_stack: ipv4
+    aka_challenge_mode: checkcode
+    ike_proposals:
+      - aes256-sha256-modp2048
+    esp_proposals:
+      - aes256-sha256
+      - aes128-sha256
+    ims_register_template:
+      id: three_hk_454003
+      sec_agree_mode: auto
+
+  - mcc: "454"
+    mnc: "000"
+    id: csl_454000
+    ip_stack: ipv4
+    aka_challenge_mode: omit
+    ike_proposals:
+      - aes256-sha256-modp2048
+    esp_proposals:
+      - aes256-sha256
+      - aes128-sha256
+    ims_register_template:
+      id: csl_454000
+      sec_agree_mode: auto
+
+  - mcc: "234"
+    mnc: "10"
+    id: giffgaff_23410
+    device_model: rmx3366
+    ike_proposals:
+      - aes256-sha512-prfsha512-modp2048
+    esp_proposals:
+      - aes256-sha512
+    reauth_interval_seconds: 180
+    ims_register_template:
+      id: giffgaff
+      include_pani_authenticated: true
+      strict_security_server_offer: true
+      enable_initial_reject_fallback: false
+      contact_param_order:
+        - access_type
+        - sip_instance
+        - audio
+        - smsip
+        - icsi_ref
+        - mid_call
+        - srvcc_alerting
+        - ps2cs_srvcc_orig_pre_alerting
+
+  - mcc: "234"
+    mnc: "33"
+    id: CTEUK_23433
+    device_model: rmx3366
+    ims_register_template:
+      id: CTEUK_23433
+      enable_initial_reject_fallback: false
+      include_pani_authenticated: true
+      use_plain_digest_placeholder: false
+
+  - mcc: "262"
+    mnc: "03"
+    id: O2_de_26203
+    custom_epdg: epdg.epc.mnc003.mcc262.pub.3gppnetwork.org
+    nat_keepalive_seconds: 20
+    dpd_interval_seconds: 600
+    device_model: iphone15,4
+    ike_proposals:
+      - aes256-sha256-prfsha1-modp2048
+    esp_proposals:
+      - aes256-sha256
+    ims_register_template:
+      id: O2_de_26203_ios
+      include_pani_authenticated: true
+      strict_security_server_offer: true
+      enable_initial_reject_fallback: true
+
+  - mcc: "262"
+    mnc: "07"
+    id: O2_de_26207_alias
+    custom_epdg: epdg.epc.mnc007.mcc262.pub.3gppnetwork.org
+    nat_keepalive_seconds: 20
+    dpd_interval_seconds: 600
+    device_model: iphone15,4
+    ike_proposals:
+      - aes256-sha256-prfsha1-modp2048
+    esp_proposals:
+      - aes256-sha256
+    ims_register_template:
+      id: O2_de_26203
+      include_pani_authenticated: true
+      strict_security_server_offer: true
+      enable_initial_reject_fallback: true
+
+  - mcc: "204"
+    mnc: "04"
+    id: vodafone_nl_20404
+    custom_epdg: epdg.epc.mnc004.mcc204.pub.3gppnetwork.org
+    apn: ims
+    dpd_interval_seconds: 600
+    ike_proposals:
+      - aes256-sha256-prfsha512-modp2048
+    esp_proposals:
+      - aes256-sha256
+    ims_register_template:
+      id: vodafone_nl_20404_ios
+      enable_initial_reject_fallback: false
+      include_pani_authenticated: true
+      strict_security_server_offer: true
+      use_plain_digest_placeholder: false
+
+  - mcc: "530"
+    mnc: "05"
+    id: spark_nz_53005
+    custom_epdg: epdg.epc.mnc005.mcc530.pub.3gppnetwork.spark.co.nz
+    device_model: iphone15,4
+    dpd_interval_seconds: 600
+    ike_proposals:
+      - aes256-sha256-prfsha256-modp2048
+    esp_proposals:
+      - aes256-sha256
+    ims_domain: ims.mnc005.mcc530.3gppnetwork.org
+    ims_realm: ims.mnc005.mcc530.3gppnetwork.org
+    ims_register_template:
+      id: spark_nz_53005_ios
+
+  - mcc: "530"
+    mnc: "24"
+    id: 2degrees_nz_53024
+    custom_epdg: epdg.ims.2degrees.net.nz
+    ip_stack: ipv4
+    dpd_interval_seconds: 300
+    ike_proposals:
+      - aes256-sha512-prfsha512-modp1024
+    esp_proposals:
+      - aes256-sha512
+    ims_register_template:
+      id: 2degrees_nz_53024_ios
+
+# Default (standard 3GPP) ePDG FQDN when no custom_epdg:
+#   epdg.epc.mnc{MNC:0>3}.mcc{MCC:0>3}.pub.3gppnetwork.org
+# IMS domain default:
+#   ims.mnc{MNC:0>3}.mcc{MCC:0>3}.3gppnetwork.org
+# Permanent NAI (EAP-AKA identity):
+#   {rand}@nai.epc.mnc{MNC:0>3}.mcc{MCC:0>3}.3gppnetwork.org
+
+# Known device_model → TAC (Type Allocation Code) table is embedded in imscore
+# (resolveKnownModelTAC / resolveModelTAC) and used to synthesize a valid IMEI
+# (Luhn-checked) for P-Access-Network-Info and device identification:
+#   iphone15,4   -> (Apple TAC, lookup table)
+#   rmx3366      -> (OPPO/Realme TAC, lookup table)
+# Re-extract exact TAC values by reading imscore.resolveKnownModelTAC (0x2d9dcca).
