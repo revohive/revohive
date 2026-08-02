@@ -126,6 +126,9 @@ func (n *Network) DialContextKeepalive(ctx context.Context, network string, loca
 	if period < 0 {
 		return nil, errors.New("netstack: TCP keepalive period must not be negative")
 	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(network)), "tcp") {
+		return nil, fmt.Errorf("netstack: keepalive requires TCP, got %q", network)
+	}
 	return n.dialContext(ctx, network, localAddr, remoteAddr, period)
 }
 
@@ -137,19 +140,36 @@ func (n *Network) dialContext(ctx context.Context, network string, localAddr, re
 		ctx = context.Background()
 	}
 	network = strings.ToLower(strings.TrimSpace(network))
-	if network != "tcp" && network != "tcp4" && network != "tcp6" {
+	if network != "tcp" && network != "tcp4" && network != "tcp6" &&
+		network != "udp" && network != "udp4" && network != "udp6" {
 		return nil, fmt.Errorf("netstack: unsupported dial network %q", network)
 	}
-	local, proto, err := n.fullAddress(localAddr, network)
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
 	}
 	remote, remoteProto, err := n.fullAddress(remoteAddr, network)
 	if err != nil {
 		return nil, err
 	}
-	if proto != remoteProto {
-		return nil, errors.New("netstack: local and remote address families differ")
+	local := tcpip.FullAddress{}
+	proto := remoteProto
+	if localAddr != nil {
+		local, proto, err = n.fullAddress(localAddr, network)
+		if err != nil {
+			return nil, err
+		}
+		if proto != remoteProto {
+			return nil, errors.New("netstack: local and remote address families differ")
+		}
+	}
+	if strings.HasPrefix(network, "udp") {
+		var localPtr *tcpip.FullAddress
+		if localAddr != nil {
+			localPtr = &local
+		}
+		return gonet.DialUDP(n.stack, localPtr, &remote, proto)
 	}
 	return dialTCPWithKeepalive(ctx, n.stack, local, remote, proto, keepalivePeriod)
 }

@@ -8,6 +8,7 @@ require (
 	github.com/songgao/water v0.0.0-20200317203138-2b4b6d7c09d8
 	github.com/warthog618/sms v0.3.0
 	go.uber.org/zap v1.27.1
+	golang.org/x/net v0.52.0
 	gopkg.in/yaml.v3 v3.0.1
 	gvisor.dev/gvisor v0.0.0-20260527191743-a81fd9dd382e
 )

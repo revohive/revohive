@@ -33,6 +33,15 @@ func (runtimeHostSIPTransportStub) Do(context.Context, *sip.Request) (*sip.Respo
 	return nil, errors.New("unused test SIP transport")
 }
 
+type runtimeHostRegistrarTransportStub struct {
+	runtimeHostSIPTransportStub
+	candidates []string
+}
+
+func (s runtimeHostRegistrarTransportStub) RegistrarCandidates() []string {
+	return append([]string(nil), s.candidates...)
+}
+
 func (runtimeHostSIPTransportStub) InstallIPSec3GPP(context.Context, ipsec3gpp.Policy) (func() error, error) {
 	return func() error { return nil }, nil
 }
@@ -257,6 +266,20 @@ func TestSelectIMSSIPNetworkHonorsFamilyAndKeepsCandidates(t *testing.T) {
 	if local != "10.0.0.10" || !reflect.DeepEqual(registrars, []string{"198.51.100.20:5060"}) {
 		t.Fatalf("IPv4 selection local=%q registrars=%v", local, registrars)
 	}
+	cp.Raw = nil
+	local, registrars = selectIMSSIPNetwork(cp, "ipv6")
+	if local != "2001:db8::10" || len(registrars) != 0 {
+		t.Fatalf("DNS fallback selection local=%q registrars=%v", local, registrars)
+	}
+}
+
+func TestApplyRegistrarCandidatesFromTransportUsesDiscoveredSet(t *testing.T) {
+	cfg := imscore.SIPMessageConfig{RemoteAddr: "198.51.100.10:5060"}
+	want := []string{"198.51.100.20:5060", "198.51.100.30:5060"}
+	applyRegistrarCandidatesFromTransport(&cfg, runtimeHostRegistrarTransportStub{candidates: want})
+	if cfg.RemoteAddr != want[0] || !reflect.DeepEqual(cfg.RegistrarCandidates, want) {
+		t.Fatalf("SIP registrar config=%+v want candidates %v", cfg, want)
+	}
 }
 
 func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
@@ -341,11 +364,15 @@ func TestSIPNetworkTransportConfigForStartDefaultsDiagnosticsOffAndPropagatesExp
 	session := swu.NewSession(&swu.Config{}, zap.NewNop())
 	sipConfig := imscore.SIPMessageConfig{
 		UserAgent: "vowifi-test", LocalHost: "2001:db8::10", LocalPort: 53520,
-		RemoteAddr: "[2001:db8::20]:5060",
+		RemoteAddr: "[2001:db8::20]:5060", Domain: "ims.example",
+		RegistrarCandidates: []string{"[2001:db8::20]:5060", "[2001:db8::30]:5060"},
 	}
 	config := sipNetworkTransportConfigForStart(StartRequest{}, session, sipConfig)
 	if config.Diagnostics.Mode != "" {
 		t.Fatalf("default SIP diagnostics = %+v, want disabled", config.Diagnostics)
+	}
+	if config.RegistrarDomain != "ims.example" || !reflect.DeepEqual(config.RegistrarCandidates, sipConfig.RegistrarCandidates) {
+		t.Fatalf("registrar discovery config not propagated: %+v", config)
 	}
 
 	request := StartRequest{SIPDiagnostics: SIPDiagnostics{

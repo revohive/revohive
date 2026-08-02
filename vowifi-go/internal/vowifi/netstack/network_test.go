@@ -126,6 +126,61 @@ func TestNetworkUDPAndTCPSharePacketBridge(t *testing.T) {
 	}
 }
 
+func TestNetworkDialContextSupportsConnectedUDP(t *testing.T) {
+	clientEndpoint, serverEndpoint := newMemoryEndpointPair()
+	clientIP := net.ParseIP("192.0.2.10")
+	serverIP := net.ParseIP("198.51.100.53")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	clientNetwork, err := NewNetwork(ctx, Config{Endpoint: clientEndpoint, LocalIPv4: clientIP})
+	if err != nil {
+		t.Fatalf("NewNetwork client: %v", err)
+	}
+	defer clientNetwork.Close()
+	serverNetwork, err := NewNetwork(ctx, Config{Endpoint: serverEndpoint, LocalIPv4: serverIP})
+	if err != nil {
+		t.Fatalf("NewNetwork server: %v", err)
+	}
+	defer serverNetwork.Close()
+
+	server, err := serverNetwork.ListenPacket(ctx, "udp4", &net.UDPAddr{IP: serverIP, Port: 53})
+	if err != nil {
+		t.Fatalf("server ListenPacket: %v", err)
+	}
+	defer server.Close()
+	client, err := clientNetwork.DialContext(ctx, "udp4", nil, &net.UDPAddr{IP: serverIP, Port: 53})
+	if err != nil {
+		t.Fatalf("client DialContext: %v", err)
+	}
+	defer client.Close()
+
+	if _, err := client.Write([]byte("dns query")); err != nil {
+		t.Fatalf("client Write: %v", err)
+	}
+	buf := make([]byte, 64)
+	n, source, err := server.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("server ReadFrom: %v", err)
+	}
+	if string(buf[:n]) != "dns query" {
+		t.Fatalf("server payload=%q", buf[:n])
+	}
+	if _, err := server.WriteTo([]byte("dns answer"), source); err != nil {
+		t.Fatalf("server WriteTo: %v", err)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("client SetReadDeadline: %v", err)
+	}
+	n, err = client.Read(buf)
+	if err != nil {
+		t.Fatalf("client Read: %v", err)
+	}
+	if string(buf[:n]) != "dns answer" {
+		t.Fatalf("client payload=%q", buf[:n])
+	}
+}
+
 func TestNetworkIPv6LargeUDPUses1400ByteLinkFragments(t *testing.T) {
 	clientEndpoint, serverEndpoint := newMemoryEndpointPair()
 	clientIP := net.ParseIP("2001:db8::10")

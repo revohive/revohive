@@ -341,11 +341,23 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 	if sipCfg.Transport == "" {
 		sipCfg.Transport = "udp"
 	}
+	logger := currentLogger()
+	var akaProvider swusim.AKAProvider
+	if req.SIM != nil {
+		akaProvider = req.SIM.runtimeSIMAdapter()
+	}
+	if newSIPTransportForStart == nil {
+		return nil, errors.New("IMS SIP transport factory unavailable")
+	}
+	sipTx, err := newSIPTransportForStart(req, prepared, swuCfg, session, sipCfg)
+	if err != nil {
+		return nil, err
+	}
+	applyRegistrarCandidatesFromTransport(&sipCfg, sipTx)
 	registerRoute := imscore.DefaultRegisterRoute(sipCfg.RemoteAddr, sipCfg.Transport)
 	if strings.EqualFold(strings.TrimSpace(sipCfg.RegisterRouteMode), "omit") {
 		registerRoute = ""
 	}
-	logger := currentLogger()
 	logger.Info("IMS Core 正在启动",
 		zap.String("trace_id", req.TraceID),
 		zap.String("device_id", req.DeviceID),
@@ -360,17 +372,6 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 		zap.String("register_policy_source", registerPolicySourceForLog(sipCfg)),
 		zap.Strings("registrar_candidates", sipCfg.RegistrarCandidates),
 	)
-	var akaProvider swusim.AKAProvider
-	if req.SIM != nil {
-		akaProvider = req.SIM.runtimeSIMAdapter()
-	}
-	if newSIPTransportForStart == nil {
-		return nil, errors.New("IMS SIP transport factory unavailable")
-	}
-	sipTx, err := newSIPTransportForStart(req, prepared, swuCfg, session, sipCfg)
-	if err != nil {
-		return nil, err
-	}
 	ipsecInstaller, ok := sipTx.(imscore.IPSec3GPPInstaller)
 	if !ok {
 		return nil, errors.New("IMS SIP transport does not implement IPsec3GPP installation")
@@ -480,13 +481,14 @@ func defaultSIPTransportForStart(req StartRequest, _ *identity.PreparedSession, 
 }
 
 func sipNetworkTransportConfigForStart(req StartRequest, session *swu.Session, sipCfg imscore.SIPMessageConfig) imscore.SIPNetworkTransportConfig {
-	return imscore.SIPNetworkTransportConfig{
+	cfg := imscore.SIPNetworkTransportConfig{
 		UserAgent:           firstNonEmpty(sipCfg.UserAgent, imscore.ResolveUserAgentForModel(sipCfg.DeviceModel)),
 		LocalHost:           sipCfg.LocalHost,
 		LocalPort:           sipCfg.LocalPort,
 		RemoteAddr:          firstNonEmpty(sipCfg.RemoteAddr, firstRegistrarForStart(session)),
+		RegistrarCandidates: append([]string(nil), sipCfg.RegistrarCandidates...),
+		RegistrarDomain:     sipCfg.Domain,
 		Timeout:             30 * time.Second,
-		InnerPacketEndpoint: session.InnerPacketEndpoint(),
 		Diagnostics: imscore.SIPDiagnosticConfig{
 			Mode:         imscore.SIPDiagnosticMode(req.SIPDiagnostics.Mode),
 			Path:         req.SIPDiagnostics.Path,
@@ -498,6 +500,31 @@ func sipNetworkTransportConfigForStart(req StartRequest, session *swu.Session, s
 			zap.String("device_id", req.DeviceID),
 		),
 	}
+	if session != nil {
+		cfg.InnerPacketEndpoint = session.InnerPacketEndpoint()
+		cfg.DNSServers = append([]net.IP(nil), session.CPConfig().DNS...)
+	}
+	return cfg
+}
+
+type sipRegistrarCandidateProvider interface {
+	RegistrarCandidates() []string
+}
+
+func applyRegistrarCandidatesFromTransport(cfg *imscore.SIPMessageConfig, transport imscore.SIPTransport) {
+	if cfg == nil || transport == nil {
+		return
+	}
+	provider, ok := transport.(sipRegistrarCandidateProvider)
+	if !ok {
+		return
+	}
+	candidates := provider.RegistrarCandidates()
+	if len(candidates) == 0 {
+		return
+	}
+	cfg.RegistrarCandidates = append([]string(nil), candidates...)
+	cfg.RemoteAddr = candidates[0]
 }
 
 func securityMechanismsForStart(in []carrier.IPSec3GPPSecurityMechanism) []imscore.SecurityMechanism {
@@ -610,20 +637,31 @@ func selectIMSSIPNetwork(cp ikev2.CPConfig, preferredStack string) (string, []st
 	if strings.EqualFold(strings.TrimSpace(preferredStack), "ipv6") {
 		families = []int{6, 4}
 	}
-	for _, family := range families {
-		if len(registrarsByFamily[family]) == 0 {
-			continue
-		}
+	localForFamily := func(family int) string {
 		for _, ip := range localByFamily[family] {
 			if family == 4 {
 				if ip4 := ip.To4(); ip4 != nil {
-					return ip4.String(), registrarsByFamily[family]
+					return ip4.String()
 				}
 				continue
 			}
 			if ip.To4() == nil && ip.To16() != nil {
-				return ip.String(), registrarsByFamily[family]
+				return ip.String()
 			}
+		}
+		return ""
+	}
+	for _, family := range families {
+		if len(registrarsByFamily[family]) == 0 {
+			continue
+		}
+		if local := localForFamily(family); local != "" {
+			return local, registrarsByFamily[family]
+		}
+	}
+	for _, family := range families {
+		if local := localForFamily(family); local != "" {
+			return local, nil
 		}
 	}
 	return "", nil

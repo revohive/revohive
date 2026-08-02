@@ -21,6 +21,7 @@ const (
 	sipTransportReadyTimeout       = time.Second
 	sipTCPKeepalivePeriod          = 30 * time.Second
 	securityAssociationRetireDelay = 32 * time.Second
+	registrarDiscoveryTimeout      = 5 * time.Second
 )
 
 type SIPNetworkTransportConfig struct {
@@ -28,6 +29,9 @@ type SIPNetworkTransportConfig struct {
 	LocalHost           string
 	LocalPort           int
 	RemoteAddr          string
+	RegistrarCandidates []string
+	RegistrarDomain     string
+	DNSServers          []net.IP
 	Timeout             time.Duration
 	InnerPacketEndpoint imsnet.PacketEndpoint
 	Diagnostics         SIPDiagnosticConfig
@@ -46,6 +50,8 @@ type SIPNetworkTransport struct {
 	localIP             net.IP
 	remoteIP            net.IP
 	bootstrapRemoteAddr string
+	// Immutable discovery output; Service owns candidate health and selection.
+	registrarCandidates []string
 	bootstrapConn       net.PacketConn
 	bootstrapClient     *sipgo.Client
 	timeout             time.Duration
@@ -103,12 +109,12 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 	if cfg.LocalPort <= 0 || cfg.LocalPort > 65535 {
 		return nil, fmt.Errorf("IMS SIP invalid bootstrap local port %d", cfg.LocalPort)
 	}
-	remoteIP, remotePort, err := parseRequiredSIPAddr(cfg.RemoteAddr)
-	if err != nil {
-		return nil, err
-	}
-	if (localIP.To4() == nil) != (remoteIP.To4() == nil) {
-		return nil, errors.New("IMS SIP local and remote address families differ")
+	registrarCandidates := normalizedRegistrarCandidates(cfg.RemoteAddr, cfg.RegistrarCandidates)
+	if len(registrarCandidates) > 0 {
+		registrarCandidates, err = validateRegistrarCandidates(localIP, registrarCandidates)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	logger := cfg.Logger
@@ -138,6 +144,30 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 	}
 	network, err := imsnet.NewNetwork(context.Background(), networkCfg)
 	if err != nil {
+		_ = closeSIPDiagnosticLogger(sipDump)
+		return nil, err
+	}
+	if len(registrarCandidates) == 0 {
+		discoveryCtx, cancelDiscovery := context.WithTimeout(context.Background(), registrarDiscoveryTimeout)
+		discovery, discoveryErr := discoverRegistrarViaSWuDNS(
+			discoveryCtx, network, localIP, cfg.DNSServers, cfg.RegistrarDomain,
+		)
+		cancelDiscovery()
+		if discoveryErr != nil {
+			_ = network.Close()
+			_ = closeSIPDiagnosticLogger(sipDump)
+			return nil, discoveryErr
+		}
+		registrarCandidates = discovery.Candidates
+		logger.Info("IMS SIP registrar discovered through SWu DNS",
+			zap.String("domain", strings.TrimSpace(cfg.RegistrarDomain)),
+			zap.String("source", discovery.Source),
+			zap.Strings("candidates", registrarCandidates),
+		)
+	}
+	remoteIP, remotePort, err := parseRequiredSIPAddr(registrarCandidates[0])
+	if err != nil {
+		_ = network.Close()
 		_ = closeSIPDiagnosticLogger(sipDump)
 		return nil, err
 	}
@@ -192,6 +222,7 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		localIP:             append(net.IP(nil), localIP...),
 		remoteIP:            append(net.IP(nil), remoteIP...),
 		bootstrapRemoteAddr: remoteAddr,
+		registrarCandidates: append([]string(nil), registrarCandidates...),
 		bootstrapConn:       bootstrapConn,
 		bootstrapClient:     bootstrapClient,
 		activeClient:        bootstrapClient,
@@ -326,6 +357,13 @@ func (t *SIPNetworkTransport) RemoteAddr() string {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.bootstrapRemoteAddr
+}
+
+func (t *SIPNetworkTransport) RegistrarCandidates() []string {
+	if t == nil {
+		return nil
+	}
+	return append([]string(nil), t.registrarCandidates...)
 }
 
 // SelectRegistrar returns the transport to its bootstrap UDP path for a new
