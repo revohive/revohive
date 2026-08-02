@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/emiago/sipgo/sip"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
@@ -15,9 +16,14 @@ type sipSMSTransport struct {
 	svc *Service
 }
 
+const outboundSMSTransactionTimeout = 1200 * time.Millisecond
+
 func (t sipSMSTransport) SendSMSRPData(ctx context.Context, msg OutboundSMSMessage) (SMSPartResult, error) {
 	if t.svc == nil || t.svc.sipTx == nil {
 		return SMSPartResult{}, ErrNoSIPTransport
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	req := msg.SIPRequest
 	if req == nil {
@@ -27,7 +33,9 @@ func (t sipSMSTransport) SendSMSRPData(ctx context.Context, msg OutboundSMSMessa
 			return SMSPartResult{}, err
 		}
 	}
-	res, err := t.svc.sipTx.Do(ctx, req)
+	txCtx, cancel := context.WithTimeout(ctx, outboundSMSTransactionTimeout)
+	defer cancel()
+	res, err := t.svc.sipTx.Do(txCtx, req)
 	if err != nil {
 		return SMSPartResult{}, err
 	}

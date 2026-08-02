@@ -9,8 +9,6 @@ import (
 
 	"github.com/emiago/sipgo/sip"
 	"github.com/iniwex5/vowifi-go/internal/smscodec"
-	"github.com/iniwex5/vowifi-go/internal/vowifi/imsheaders"
-	"github.com/iniwex5/vowifi-go/internal/vowifi/sipkit"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
 )
@@ -269,72 +267,26 @@ func (s *Service) buildRPAckMESSAGE(inReplyTo *sip.Request, messageRef byte) (*s
 	if s == nil {
 		return nil, ErrNotRegistered
 	}
-	domain := s.domain
-	if domain == "" {
-		domain = defaultIMSDomain(s.mcc, s.mnc)
-	}
-	if domain == "" {
-		return nil, fmt.Errorf("IMS domain is empty")
-	}
-	recipient := inboundReplyRecipient(inReplyTo, domain)
+	recipient := inboundReplyRecipient(inReplyTo)
 	if strings.TrimSpace(recipient.Host) == "" {
 		return nil, fmt.Errorf("IMS inbound sender is empty")
 	}
-	fromUser := s.publicIdentityUser()
-	if fromUser == "" {
-		fromUser = s.imsi
-	}
-	if fromUser == "" {
-		fromUser = "anonymous"
-	}
-	localHost := s.localHost
-	if localHost == "" {
-		localHost = "0.0.0.0"
-	}
-	contact := sipkit.SIPURI(fromUser, localHost)
-	contactParams := sip.NewParams()
-	if imei := s.imeiForSIPInstance(); imei != "" {
-		contactParams.Add("+sip.instance", imsheaders.NormalizeSipInstance(imei))
-	}
-	contactParams.Add("+g.3gpp.smsip", "")
-
-	headers := []sipkit.Header{
-		{Name: "Content-Type", Value: smsContentType},
-		{Name: "Accept-Contact", Value: "*;+g.3gpp.smsip;explicit;require"},
-	}
-	if callID := firstHeaderValue(inReplyTo, "Call-ID"); callID != "" {
-		headers = append(headers, sipkit.Header{Name: "In-Reply-To", Value: callID})
-	}
-	if s.icsiRef != "" {
-		headers = append(headers, sipkit.Header{Name: "P-Preferred-Service", Value: s.icsiRef})
-	}
-	if pani := s.pAccessNetworkInfo(); pani != "" {
-		headers = append(headers, sipkit.Header{Name: "P-Access-Network-Info", Value: pani})
-	}
-	return sipkit.BuildIMSRequest(sipkit.IMSRequestConfig{
-		Method:        sip.MESSAGE,
-		RequestURI:    recipient,
-		From:          sipkit.SIPURI(fromUser, domain),
-		To:            recipient,
-		Contact:       contact,
-		ContactParams: contactParams,
-		CallID:        "rp-ack-" + strings.TrimPrefix(newMessageID(), "sms-"),
-		CSeq:          1,
-		LocalHost:     localHost,
-		LocalPort:     s.localPort,
-		Transport:     s.transport,
-		Headers:       headers,
-		Body:          smscodec.BuildRPAck(messageRef),
-	})
+	return s.buildSMSMESSAGE(
+		recipient,
+		smscodec.BuildRPAck(messageRef),
+		newSMSCallID(),
+		s.nextSIPCSeq(),
+		firstHeaderValue(inReplyTo, "Call-ID"),
+	)
 }
 
-func inboundReplyRecipient(req *sip.Request, fallbackDomain string) sip.Uri {
+func inboundReplyRecipient(req *sip.Request) sip.Uri {
 	if req != nil {
 		if h := req.From(); h != nil && strings.TrimSpace(h.Address.Host) != "" {
 			return h.Address
 		}
 	}
-	return sipkit.SIPURI("", fallbackDomain)
+	return sip.Uri{}
 }
 
 func headerContains(req *sip.Request, name, value string) bool {

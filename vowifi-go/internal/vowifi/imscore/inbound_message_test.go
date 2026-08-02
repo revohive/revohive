@@ -68,6 +68,9 @@ func TestServiceHandleInboundMESSAGEReceivesSMSAndSendsRPACK(t *testing.T) {
 	if inReplyTo := out.AckRequest.GetHeader("In-Reply-To"); inReplyTo == nil || inReplyTo.Value() != "in-call-1" {
 		t.Fatalf("ack In-Reply-To=%v", inReplyTo)
 	}
+	if service := out.AckRequest.GetHeader("P-Preferred-Service"); service == nil || service.Value() != defaultSMSPPreferredService {
+		t.Fatalf("ack P-Preferred-Service=%v", service)
+	}
 }
 
 func TestServiceHandleInboundMESSAGERetriesRPACKUntilAccepted(t *testing.T) {
@@ -211,6 +214,7 @@ func TestServiceHandleInboundMESSAGEMapsStatusReportTPStatus(t *testing.T) {
 			}
 			svc := NewService(Config{
 				DeviceID:      "dev-1",
+				IMSI:          "001010123456789",
 				DeliveryStore: store,
 				SIP: SIPMessageConfig{
 					Domain:    "ims.example",

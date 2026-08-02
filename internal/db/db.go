@@ -142,6 +142,9 @@ func Init(dbPath string) error {
 	if err := applySQLitePragmas(DB); err != nil {
 		return err
 	}
+	if err := MigrateSMSDeliveryPartUniqueKey(DB); err != nil {
+		return err
+	}
 
 	// 自动迁移
 	if err := DB.AutoMigrate(
@@ -163,6 +166,9 @@ func Init(dbPath string) error {
 		&TrafficWeek{},
 		&TrafficMonth{},
 	); err != nil {
+		return err
+	}
+	if err := MigrateSMSDeliveryPartUniqueKey(DB); err != nil {
 		return err
 	}
 	if err := RunICCIDReKeyMigration(DB); err != nil {

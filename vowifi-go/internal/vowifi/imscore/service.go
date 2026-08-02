@@ -24,6 +24,7 @@ var (
 	ErrNoTransport         = errors.New("IMS SMS transport unavailable")
 	ErrNoSIPTransport      = errors.New("IMS SIP transport unavailable")
 	ErrNoAKAProvider       = errors.New("IMS AKA provider unavailable")
+	ErrSMSCUnavailable     = errors.New("SMSC is not configured")
 	ErrSubmitReportTimeout = errors.New("submit-report timeout")
 )
 
@@ -55,6 +56,7 @@ type OutboundSMSMessage struct {
 	TPDU       []byte
 	RPDU       []byte
 	SIPRequest *sip.Request
+	CSeq       uint32
 }
 
 type SMSPartResult struct {
@@ -109,6 +111,8 @@ type Service struct {
 	routeSet                    []string
 	pani                        string
 	icsiRef                     string
+	smsRoutingMethod            string
+	smsRoutingGW                string
 	supportedHeader             string
 	allowHeader                 string
 	contactAccessType           string
@@ -139,11 +143,11 @@ type Service struct {
 	registerErrorHandler        func(error)
 	now                         func() time.Time
 	newID                       func() string
-	rpMR                        atomic.Uint32
 	sipCSeq                     atomic.Uint32
 	registered                  atomic.Bool
 	smsReady                    atomic.Bool
 	registrationRecoveryPending atomic.Bool
+	smsSendMu                   sync.Mutex
 	registerMu                  sync.Mutex
 	lifecycleMu                 sync.RWMutex
 	associatedPublicAOR         string
@@ -229,6 +233,8 @@ func NewService(cfg Config) *Service {
 		routeSet:                  routeSet,
 		pani:                      strings.TrimSpace(sipCfg.PAccessNetworkInfo),
 		icsiRef:                   strings.TrimSpace(sipCfg.ICSIRef),
+		smsRoutingMethod:          sipCfg.SMSRoutingMethod,
+		smsRoutingGW:              sipCfg.SMSRoutingGW,
 		supportedHeader:           strings.TrimSpace(sipCfg.SupportedHeader),
 		allowHeader:               strings.TrimSpace(sipCfg.AllowHeader),
 		contactAccessType:         strings.TrimSpace(sipCfg.ContactAccessType),
@@ -260,12 +266,22 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 	if s == nil {
 		return messaging.SendOutcome{}, ErrNotRegistered
 	}
+	s.smsSendMu.Lock()
+	defer s.smsSendMu.Unlock()
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	to = strings.TrimSpace(to)
 	if to == "" {
 		return messaging.SendOutcome{}, errors.New("SMS target is empty")
+	}
+	var err error
+	to, err = normalizeSMSRecipient(to, s.mcc)
+	if err != nil {
+		return messaging.SendOutcome{}, err
+	}
+	if strings.TrimSpace(text) == "" {
+		return messaging.SendOutcome{}, errors.New("SMS text is empty")
 	}
 	tx := s.smsTx
 	usingSIPTransport := false
@@ -278,6 +294,10 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 		}
 		tx = sipSMSTransport{svc: s}
 		usingSIPTransport = true
+	}
+	smsc := normalizeE164(s.smsc)
+	if smsc == "" {
+		return messaging.SendOutcome{}, ErrSMSCUnavailable
 	}
 
 	tpdus, _, err := smscodec.BuildSubmitTPDUsWithOptions(to, text, smscodec.SubmitOptions{
@@ -300,13 +320,18 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 	acked := 0
 	for idx, tpdu := range tpdus {
 		partNo := idx + 1
-		rpMR := int(s.nextRPMR())
-		rpdu, err := smscodec.BuildRPData(byte(rpMR), tpdu, to)
+		rpMRByte, err := newRPMR()
 		if err != nil {
 			_ = s.markDeliveryFailed(messageID, err)
 			return messaging.SendOutcome{}, err
 		}
-		callID := fmt.Sprintf("%s-%d", messageID, partNo)
+		rpMR := int(rpMRByte)
+		rpdu, err := smscodec.BuildRPData(byte(rpMR), tpdu, smsc)
+		if err != nil {
+			_ = s.markDeliveryFailed(messageID, err)
+			return messaging.SendOutcome{}, err
+		}
+		callID := newSMSCallID()
 		if s.store != nil {
 			if err := s.store.UpsertSMSDeliveryPart(messageID, partNo, callID, rpMR, "pending", now); err != nil {
 				return messaging.SendOutcome{}, err
@@ -324,6 +349,7 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 			CallID:     callID,
 			TPDU:       append([]byte(nil), tpdu...),
 			RPDU:       rpdu,
+			CSeq:       s.nextSIPCSeq(),
 		}
 		if req, err := s.buildOutboundMESSAGE(msg); err == nil {
 			msg.SIPRequest = req
@@ -385,7 +411,12 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 			}
 			if len(result.RPDU) > 0 {
 				s.unregisterPendingSMSReport(pending)
-				class := smscodec.ClassifyRPDU(result.RPDU)
+				rpdu, err := smscodec.DecodeBodyMaybeHex(result.RPDU)
+				if err != nil {
+					_ = s.markDeliveryFailed(messageID, err)
+					return messaging.SendOutcome{}, err
+				}
+				class := smscodec.ClassifyRPDU(rpdu)
 				switch class.Name {
 				case "rp-ack":
 					acked++
@@ -453,10 +484,6 @@ func (s *Service) GetSMSDeliveryStatus(messageID string) (*messaging.DeliverySta
 	return s.store.GetSMSDeliveryStatus(messageID)
 }
 
-func (s *Service) nextRPMR() byte {
-	return byte(s.rpMR.Add(1) - 1)
-}
-
 func (s *Service) markDeliveryFailed(messageID string, err error) error {
 	if s == nil || s.store == nil {
 		return nil
@@ -478,6 +505,14 @@ func newMessageID() string {
 		return "sms-" + hex.EncodeToString(b[:])
 	}
 	return fmt.Sprintf("sms-%d", time.Now().UnixNano())
+}
+
+func newRPMR() (byte, error) {
+	var b [1]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, err
+	}
+	return b[0], nil
 }
 
 func newContactUUID() string {

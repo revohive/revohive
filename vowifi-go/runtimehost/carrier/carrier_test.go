@@ -57,6 +57,9 @@ carrier_overrides:
     dpd_interval_seconds: 42
     esp_proposals:
       - aes256-sha512
+    ims_register_template:
+      sms_routing_method: ip_sm_gw
+      sms_routing_gw: sip:sms-gw.example.net
 `)
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatalf("write override: %v", err)
@@ -80,5 +83,8 @@ carrier_overrides:
 	}
 	if cfg.E911.Provider != "att_entitlement" {
 		t.Fatalf("base E911 provider was not preserved: %+v", cfg.E911)
+	}
+	if cfg.IMSRegisterTemplate.SMSRoutingMethod != "ip_sm_gw" || cfg.IMSRegisterTemplate.SMSRoutingGW != "sip:sms-gw.example.net" {
+		t.Fatalf("SMS routing override not merged: %+v", cfg.IMSRegisterTemplate)
 	}
 }

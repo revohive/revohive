@@ -34,6 +34,8 @@ func normalizeRegisterSIPConfig(cfg SIPMessageConfig) SIPMessageConfig {
 	}
 	out.ContactUserMode = strings.ToLower(strings.TrimSpace(out.ContactUserMode))
 	out.RegisterRouteMode = strings.ToLower(strings.TrimSpace(out.RegisterRouteMode))
+	out.SMSRoutingMethod = normalizeSMSRoutingMethod(out.SMSRoutingMethod)
+	out.SMSRoutingGW = strings.TrimSpace(out.SMSRoutingGW)
 	out.ICSIRef = registerICSIRefValue(out.ICSIRef)
 	out.ContactAccessType = strings.TrimSpace(out.ContactAccessType)
 	if out.ContactAccessType == "" {

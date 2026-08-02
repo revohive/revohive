@@ -308,20 +308,8 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 		tpl := prepared.EffectiveCarrier.IMSRegisterTemplate
 		if strings.TrimSpace(tpl.ID) == "" {
 			applyDefaultIMSRegisterProfile(&sipCfg, imsi)
-		} else {
-			sipCfg.ICSIRef = tpl.ICSIRef
-			sipCfg.SupportedHeader = tpl.SupportedHeader
-			sipCfg.AllowHeader = tpl.AllowHeader
-			sipCfg.ContactAccessType = tpl.ContactAccessType
-			sipCfg.ContactUserMode = tpl.ContactUserMode
-			sipCfg.ContactParamOrder = append([]string(nil), tpl.ContactParamOrder...)
-			sipCfg.ExpiresSeconds = tpl.ExpiresSeconds
-			sipCfg.RegisterRouteMode = tpl.RegisterRouteMode
-			sipCfg.IncludePANIAuthenticated = tpl.IncludePANIAuthenticated
-			sipCfg.SecAgreeMode = tpl.SecAgreeMode
-			sipCfg.UsePlainDigestPlaceholder = tpl.UsePlainDigestPlaceholder
-			sipCfg.SecurityClientMechanisms = securityMechanismsForStart(tpl.SecurityClientMechanisms)
 		}
+		applyIMSRegisterTemplate(&sipCfg, tpl)
 	}
 	if prepared == nil {
 		applyDefaultIMSRegisterProfile(&sipCfg, imsi)
@@ -407,6 +395,54 @@ func applyDefaultIMSRegisterProfile(cfg *imscore.SIPMessageConfig, imsi string) 
 	cfg.UsePlainDigestPlaceholder = true
 	if imei := imscore.GenerateStableIMEI(imsi, cfg.IMEI, cfg.DeviceModel); imei != "" {
 		cfg.IMEI = imei
+	}
+}
+
+func applyIMSRegisterTemplate(cfg *imscore.SIPMessageConfig, tpl carrier.IMSRegisterTemplate) {
+	if cfg == nil {
+		return
+	}
+	if v := strings.TrimSpace(tpl.ICSIRef); v != "" {
+		cfg.ICSIRef = v
+	}
+	if v := strings.TrimSpace(tpl.SupportedHeader); v != "" {
+		cfg.SupportedHeader = v
+	}
+	if v := strings.TrimSpace(tpl.AllowHeader); v != "" {
+		cfg.AllowHeader = v
+	}
+	if v := strings.TrimSpace(tpl.SMSRoutingMethod); v != "" {
+		cfg.SMSRoutingMethod = v
+	}
+	if v := strings.TrimSpace(tpl.SMSRoutingGW); v != "" {
+		cfg.SMSRoutingGW = v
+	}
+	if v := strings.TrimSpace(tpl.ContactAccessType); v != "" {
+		cfg.ContactAccessType = v
+	}
+	if v := strings.TrimSpace(tpl.ContactUserMode); v != "" {
+		cfg.ContactUserMode = v
+	}
+	if len(tpl.ContactParamOrder) > 0 {
+		cfg.ContactParamOrder = append([]string(nil), tpl.ContactParamOrder...)
+	}
+	if tpl.ExpiresSeconds > 0 {
+		cfg.ExpiresSeconds = tpl.ExpiresSeconds
+	}
+	if v := strings.TrimSpace(tpl.RegisterRouteMode); v != "" {
+		cfg.RegisterRouteMode = v
+	}
+	if tpl.IncludePANIAuthenticated {
+		cfg.IncludePANIAuthenticated = true
+	}
+	if v := strings.TrimSpace(tpl.SecAgreeMode); v != "" {
+		cfg.SecAgreeMode = v
+	}
+	if tpl.UsePlainDigestPlaceholder {
+		cfg.UsePlainDigestPlaceholder = true
+	}
+	if len(tpl.SecurityClientMechanisms) > 0 {
+		cfg.SecurityClientMechanisms = securityMechanismsForStart(tpl.SecurityClientMechanisms)
 	}
 }
 

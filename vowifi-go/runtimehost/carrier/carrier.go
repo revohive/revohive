@@ -48,6 +48,8 @@ type IMSRegisterTemplate struct {
 	SupportedHeader             string                       `yaml:"supported_header"`
 	AllowHeader                 string                       `yaml:"allow_header"`
 	ICSIRef                     string                       `yaml:"icsi_ref"`
+	SMSRoutingMethod            string                       `yaml:"sms_routing_method"`
+	SMSRoutingGW                string                       `yaml:"sms_routing_gw"`
 	ContactAccessType           string                       `yaml:"contact_access_type"`
 	ContactUserMode             string                       `yaml:"contact_user_mode"`
 	ExpiresSeconds              int                          `yaml:"expires_seconds"`
@@ -394,6 +396,12 @@ func mergeIMSRegisterTemplate(dst *IMSRegisterTemplate, src IMSRegisterTemplate)
 	}
 	if src.ICSIRef != "" {
 		dst.ICSIRef = src.ICSIRef
+	}
+	if src.SMSRoutingMethod != "" {
+		dst.SMSRoutingMethod = src.SMSRoutingMethod
+	}
+	if src.SMSRoutingGW != "" {
+		dst.SMSRoutingGW = src.SMSRoutingGW
 	}
 	if src.ContactAccessType != "" {
 		dst.ContactAccessType = src.ContactAccessType

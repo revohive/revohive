@@ -11,6 +11,12 @@ import (
 
 const smsContentType = "application/vnd.3gpp.sms"
 
+const (
+	defaultSMSMESSAGESupportedHeader = "path, 100rel, replaces, gruu"
+	defaultSMSMESSAGEAllowHeader     = "ACK, BYE, CANCEL, INFO, INVITE, MESSAGE, NOTIFY, OPTIONS, PRACK, REFER, UPDATE"
+	defaultSMSPPreferredService      = "urn:urn-7:3gpp-service.ims.icsi.mmtel"
+)
+
 type SIPMessageConfig struct {
 	Domain                    string
 	PrivateIdentity           string
@@ -27,6 +33,8 @@ type SIPMessageConfig struct {
 	RouteSet                  []string
 	PAccessNetworkInfo        string
 	ICSIRef                   string
+	SMSRoutingMethod          string
+	SMSRoutingGW              string
 	SupportedHeader           string
 	AllowHeader               string
 	ContactAccessType         string
@@ -48,13 +56,6 @@ func (s *Service) buildOutboundMESSAGE(msg OutboundSMSMessage) (*sip.Request, er
 	if s == nil {
 		return nil, ErrNotRegistered
 	}
-	domain := s.domain
-	if domain == "" {
-		domain = defaultIMSDomain(s.mcc, s.mnc)
-	}
-	if domain == "" {
-		return nil, fmt.Errorf("IMS domain is empty")
-	}
 	to := strings.TrimSpace(msg.To)
 	if to == "" {
 		return nil, fmt.Errorf("SMS target is empty")
@@ -63,58 +64,118 @@ func (s *Service) buildOutboundMESSAGE(msg OutboundSMSMessage) (*sip.Request, er
 	if len(body) == 0 {
 		return nil, fmt.Errorf("SMS RPDU is empty")
 	}
-
-	fromUser := s.imsi
-	if fromUser == "" {
-		fromUser = "anonymous"
+	target, err := s.outboundSMSRequestURI()
+	if err != nil {
+		return nil, err
 	}
-	localHost := s.localHost
+	return s.buildSMSMESSAGE(target, body, msg.CallID, msg.CSeq, "")
+}
+
+func (s *Service) buildSMSMESSAGE(target sip.Uri, body []byte, callID string, cseq uint32, inReplyTo string) (*sip.Request, error) {
+	if s == nil {
+		return nil, ErrNotRegistered
+	}
+	if strings.TrimSpace(target.Host) == "" {
+		return nil, fmt.Errorf("IMS SMS request URI host is empty")
+	}
+	if len(body) == 0 {
+		return nil, fmt.Errorf("SMS RPDU is empty")
+	}
+
+	from, err := s.registrationPublicAOR()
+	if err != nil {
+		return nil, err
+	}
+	localHost := strings.Trim(strings.TrimSpace(s.localHost), "[]")
 	if localHost == "" {
 		localHost = "0.0.0.0"
 	}
-	contact := sipkit.SIPURI(fromUser, localHost)
+	localPort := s.localPort
+	contactPort := registerContactPort(s.localPort)
+	transport := strings.TrimSpace(s.transport)
+	protectedMode := false
+	if protected, ok := s.protectedSIPRoute(); ok {
+		localPort = protected.LocalPortC
+		contactPort = protected.LocalPortS
+		transport = "tcp"
+		protectedMode = true
+	}
+	if transport == "" {
+		transport = "udp"
+	}
+
+	contact := sipkit.SIPURI(s.registerContactUser(), localHost)
+	contact.Port = contactPort
 	contactParams := sip.NewParams()
 	if imei := s.imeiForSIPInstance(); imei != "" {
-		contactParams.Add("+sip.instance", imsheaders.NormalizeSipInstance(imei))
+		contactParams.Add("+sip.instance", quoteContactParamValue(imsheaders.NormalizeSipInstance(imei)))
 	}
 	contactParams.Add("+g.3gpp.smsip", "")
 
-	recipient := sipkit.SIPURI(to, domain)
-	if strings.HasPrefix(to, "+") {
-		params := sip.NewParams()
-		params.Add("user", "phone")
-		recipient.UriParams = params
+	headers := make([]sipkit.Header, 0, 14)
+	if route := s.subscriptionRouteHeaderValue(); route != "" {
+		headers = append(headers, sipkit.Header{Name: "Route", Value: route})
 	}
-	headers := []sipkit.Header{
-		{Name: "Content-Type", Value: smsContentType},
-		{Name: "Accept-Contact", Value: "*;+g.3gpp.smsip;explicit;require"},
+	if protectedMode {
+		headers = append(headers,
+			sipkit.Header{Name: "Require", Value: "sec-agree"},
+			sipkit.Header{Name: "Proxy-Require", Value: "sec-agree"},
+		)
 	}
-	if s.icsiRef != "" {
-		headers = append(headers, sipkit.Header{Name: "P-Preferred-Service", Value: s.icsiRef})
+	headers = append(headers,
+		sipkit.Header{Name: "Content-Type", Value: smsContentType},
+		sipkit.Header{Name: "Accept-Contact", Value: "*;+g.3gpp.smsip;explicit;require"},
+		sipkit.Header{Name: "Request-Disposition", Value: "no-fork"},
+	)
+	if inReplyTo = strings.TrimSpace(inReplyTo); inReplyTo != "" {
+		headers = append(headers, sipkit.Header{Name: "In-Reply-To", Value: inReplyTo})
 	}
+	headers = append(headers, sipkit.Header{Name: "P-Preferred-Service", Value: defaultSMSPPreferredService})
 	if pani := s.pAccessNetworkInfo(); pani != "" {
 		headers = append(headers, sipkit.Header{Name: "P-Access-Network-Info", Value: pani})
 	}
+	headers = append(headers, sipkit.Header{Name: "P-Preferred-Identity", Value: "<" + from.String() + ">"})
+	if verify := strings.TrimSpace(s.securityVerifyHeader); protectedMode && verify != "" {
+		headers = append(headers, sipkit.Header{Name: "Security-Verify", Value: verify})
+	}
+	if userAgent := strings.TrimSpace(s.userAgent); userAgent != "" {
+		headers = append(headers, sipkit.Header{Name: "User-Agent", Value: userAgent})
+	}
+	supported := defaultSMSMESSAGESupportedHeader
+	if protectedMode {
+		supported += ", sec-agree"
+	}
+	headers = append(headers,
+		sipkit.Header{Name: "Supported", Value: supported},
+		sipkit.Header{Name: "Allow", Value: defaultSMSMESSAGEAllowHeader},
+	)
 
-	callID := strings.TrimSpace(msg.CallID)
+	callID = strings.TrimSpace(callID)
 	if callID == "" {
-		callID = fmt.Sprintf("%s-%d", msg.MessageID, msg.PartNo)
+		callID = newSMSCallID()
+	}
+	if cseq == 0 {
+		cseq = s.nextSIPCSeq()
 	}
 	return sipkit.BuildIMSRequest(sipkit.IMSRequestConfig{
 		Method:        sip.MESSAGE,
-		RequestURI:    recipient,
-		From:          sipkit.SIPURI(fromUser, domain),
-		To:            recipient,
+		RequestURI:    target,
+		From:          from,
+		To:            target,
 		Contact:       contact,
 		ContactParams: contactParams,
 		CallID:        callID,
-		CSeq:          uint32(msg.PartNo),
+		CSeq:          cseq,
 		LocalHost:     localHost,
-		LocalPort:     s.localPort,
-		Transport:     s.transport,
+		LocalPort:     localPort,
+		Transport:     transport,
 		Headers:       headers,
 		Body:          body,
 	})
+}
+
+func newSMSCallID() string {
+	return newContactUUID()
 }
 
 func (s *Service) imeiForSIPInstance() string {

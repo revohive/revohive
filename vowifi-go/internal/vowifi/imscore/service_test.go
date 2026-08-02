@@ -3,6 +3,7 @@ package imscore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/iniwex5/vowifi-go/internal/smscodec"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
+	smspdu "github.com/warthog618/sms"
 )
 
 type fakeSMSTransport struct {
@@ -143,6 +145,7 @@ func TestServiceSendSMSWithOptionsBuildsRPDataAndUpdatesStore(t *testing.T) {
 	svc := NewService(Config{
 		DeviceID:      "dev-1",
 		IMSI:          "001010123456789",
+		SMSC:          "+15550009999",
 		DeliveryStore: store,
 		Dispatch:      dispatch,
 		SMSTransport:  tx,
@@ -172,8 +175,18 @@ func TestServiceSendSMSWithOptionsBuildsRPDataAndUpdatesStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseRPDataWithAddresses: %v", err)
 	}
-	if parsed.Destination != "+12345" || len(parsed.UserData) == 0 {
+	if parsed.Destination != "+15550009999" || len(parsed.UserData) == 0 {
 		t.Fatalf("parsed RPDU=%+v", parsed)
+	}
+	submit, err := smspdu.Unmarshal(parsed.UserData, smspdu.AsMO)
+	if err != nil {
+		t.Fatalf("Unmarshal submit TPDU: %v", err)
+	}
+	if got := submit.DA.Number(); got != "+12345" {
+		t.Fatalf("TPDU destination=%q want final recipient", got)
+	}
+	if got := tx.sent[0].SIPRequest.Recipient.String(); got != "sip:+15550009999@ims.example;user=phone" {
+		t.Fatalf("SIP request URI=%q want SMSC route", got)
 	}
 	if store.createdID != "msg-1" || len(store.parts) != 1 || store.parts[0].State != "pending" {
 		t.Fatalf("store=%+v parts=%+v", store, store.parts)
@@ -183,11 +196,51 @@ func TestServiceSendSMSWithOptionsBuildsRPDataAndUpdatesStore(t *testing.T) {
 	}
 }
 
+func TestServiceSendSMSNormalizesNationalRecipientBeforeBuildingTPDU(t *testing.T) {
+	tx := &fakeSMSTransport{}
+	svc := NewService(Config{
+		IMSI:         "262021234567890",
+		SMSC:         "+491722270333",
+		SMSTransport: tx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.mnc002.mcc262.3gppnetwork.org",
+			MCC:       "262",
+			MNC:       "02",
+			LocalHost: "192.0.2.10",
+		},
+	})
+
+	if _, err := svc.SendSMSWithOptions(context.Background(), "+01791630341", "hello", messaging.SendOptions{}); err != nil {
+		t.Fatalf("SendSMSWithOptions: %v", err)
+	}
+	if len(tx.sent) != 1 {
+		t.Fatalf("sent parts=%d", len(tx.sent))
+	}
+	submit, err := smspdu.Unmarshal(tx.sent[0].TPDU, smspdu.AsMO)
+	if err != nil {
+		t.Fatalf("Unmarshal submit TPDU: %v", err)
+	}
+	if got := submit.DA.Number(); got != "+491791630341" {
+		t.Fatalf("TPDU destination=%q want +491791630341", got)
+	}
+	if got := tx.sent[0].To; got != "+491791630341" {
+		t.Fatalf("outbound message target=%q want +491791630341", got)
+	}
+	parsed, err := smscodec.ParseRPDataWithAddresses(tx.sent[0].RPDU)
+	if err != nil {
+		t.Fatalf("ParseRPDataWithAddresses: %v", err)
+	}
+	if parsed.Destination != "+491722270333" {
+		t.Fatalf("RP-DATA destination=%q want SMSC", parsed.Destination)
+	}
+}
+
 func TestServiceSendSMSRequiresTransportAndMarksFailure(t *testing.T) {
 	store := &fakeDeliveryStore{}
 	svc := NewService(Config{
 		DeliveryStore: store,
 		SMSTransport:  &fakeSMSTransport{err: errors.New("sip failed")},
+		SMSC:          "+15550009999",
 		NewMessageID:  func() string { return "msg-fail" },
 	})
 	_, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
@@ -209,13 +262,15 @@ func TestServiceSendSMSWithSIPTransportHandlesRPACK(t *testing.T) {
 	dispatch := &fakeDispatcher{}
 	tx := &smsSIPTransport{
 		handler: func(req *sip.Request) (*sip.Response, error) {
-			res := sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", smscodec.BuildRPAck(0))
+			class := smscodec.ClassifyRPDU(req.Body())
+			res := sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", []byte(fmt.Sprintf("03%02x", class.MessageRef)))
 			return res, nil
 		},
 	}
 	svc := NewService(Config{
 		DeviceID:      "dev-1",
 		IMSI:          "001010123456789",
+		SMSC:          "+15550009999",
 		DeliveryStore: store,
 		Dispatch:      dispatch,
 		SIPTransport:  tx,
@@ -278,6 +333,7 @@ func TestServiceSendSMSWithSIPTransportWaitsForIndependentRPACK(t *testing.T) {
 	svc = NewService(Config{
 		DeviceID:            "dev-1",
 		IMSI:                "001010123456789",
+		SMSC:                "+15550009999",
 		DeliveryStore:       store,
 		Dispatch:            dispatch,
 		SIPTransport:        tx,
@@ -301,7 +357,7 @@ func TestServiceSendSMSWithSIPTransportWaitsForIndependentRPACK(t *testing.T) {
 	if out.MessageID != "msg-independent-ack" || out.DeliveryState != "acked" {
 		t.Fatalf("outcome=%+v", out)
 	}
-	if store.state != "acked" || len(store.reports) != 1 || store.reports[0].State != "acked" || store.reports[0].InReplyTo != "msg-independent-ack-1" {
+	if store.state != "acked" || len(store.reports) != 1 || store.reports[0].State != "acked" || store.reports[0].InReplyTo != store.parts[0].CallID {
 		t.Fatalf("store state=%q reports=%+v", store.state, store.reports)
 	}
 	if len(dispatch.events) != 2 || dispatch.events[0].Type() != eventhost.EventTypeSMSReady || dispatch.events[1].Type() != eventhost.EventTypeSMSSent {
@@ -327,6 +383,7 @@ func TestServiceSendSMSWithSIPTransportWaitsForIndependentRPError(t *testing.T) 
 	svc = NewService(Config{
 		DeviceID:            "dev-1",
 		IMSI:                "001010123456789",
+		SMSC:                "+15550009999",
 		DeliveryStore:       store,
 		SIPTransport:        tx,
 		SubmitReportTimeout: time.Second,
@@ -361,6 +418,7 @@ func TestServiceSendSMSWithSIPTransportTimesOutWaitingForSubmitReport(t *testing
 	svc := NewService(Config{
 		DeviceID:            "dev-1",
 		IMSI:                "001010123456789",
+		SMSC:                "+15550009999",
 		DeliveryStore:       store,
 		Dispatch:            dispatch,
 		SIPTransport:        tx,
@@ -398,6 +456,7 @@ func TestServiceSendSMSWithSIPTransportHandlesRPError(t *testing.T) {
 	svc := NewService(Config{
 		DeviceID:      "dev-1",
 		IMSI:          "001010123456789",
+		SMSC:          "+15550009999",
 		DeliveryStore: store,
 		SIPTransport:  tx,
 		SIP: SIPMessageConfig{
@@ -430,6 +489,24 @@ func TestServiceSendSMSWithSIPTransportRequiresRegistration(t *testing.T) {
 		},
 	})
 	if _, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{}); !errors.Is(err, ErrNotRegistered) {
+		t.Fatalf("err=%v", err)
+	}
+	if len(tx.requests) != 0 {
+		t.Fatalf("unexpected requests=%d", len(tx.requests))
+	}
+}
+
+func TestServiceSendSMSWithSIPTransportRequiresSMSC(t *testing.T) {
+	tx := &smsSIPTransport{}
+	svc := NewService(Config{
+		SIPTransport: tx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+	})
+	svc.registered.Store(true)
+	if _, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{}); !errors.Is(err, ErrSMSCUnavailable) {
 		t.Fatalf("err=%v", err)
 	}
 	if len(tx.requests) != 0 {

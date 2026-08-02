@@ -281,6 +281,12 @@ func BuildSubmitTPDUsWithOptions(to, text string, opts SubmitOptions) ([][]byte,
 }
 
 func DecodeDeliverTPDU(tpduBytes []byte) (sender string, text string, ts time.Time, concat ConcatInfo, err error) {
+	if trimmed, ok := TrimDeliverTPDUToDeclaredLength(tpduBytes); ok {
+		tpduBytes = trimmed
+	}
+	if normalized, ok := normalizeDeliverTPDUGSM7SpareBits(tpduBytes); ok {
+		tpduBytes = normalized
+	}
 	t, err := smspdu.Unmarshal(tpduBytes)
 	if err != nil {
 		return "", "", time.Time{}, ConcatInfo{}, err

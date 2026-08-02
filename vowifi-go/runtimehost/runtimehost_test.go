@@ -167,6 +167,8 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 				SupportedHeader:           "path",
 				AllowHeader:               "REGISTER, MESSAGE",
 				ICSIRef:                   "urn%3Acustom",
+				SMSRoutingMethod:          "ip_sm_gw",
+				SMSRoutingGW:              "sip:sms-gw.example.net",
 				ContactAccessType:         "wlan1",
 				ContactUserMode:           "uuid",
 				ExpiresSeconds:            600000,
@@ -195,6 +197,9 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 	}
 	if got.SupportedHeader != "path" || got.AllowHeader != "REGISTER, MESSAGE" || got.ICSIRef != "urn%3Acustom" || got.SecAgreeMode != "off" {
 		t.Fatalf("register template not propagated: %#v", got)
+	}
+	if got.SMSRoutingMethod != "ip_sm_gw" || got.SMSRoutingGW != "sip:sms-gw.example.net" {
+		t.Fatalf("SMS routing policy not propagated: %#v", got)
 	}
 	if !got.UsePlainDigestPlaceholder {
 		t.Fatalf("UsePlainDigestPlaceholder not propagated: %#v", got)
@@ -238,6 +243,12 @@ func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
 			IMPI:   "262022617582708@ims.mnc002.mcc262.3gppnetwork.org",
 			IMPU:   "sip:262022617582708@ims.mnc002.mcc262.3gppnetwork.org",
 		},
+		EffectiveCarrier: carrier.EffectiveCarrierConfig{
+			IMSRegisterTemplate: carrier.IMSRegisterTemplate{
+				SMSRoutingMethod: "ip_sm_gw",
+				SMSRoutingGW:     "sip:sms-gw.example.net",
+			},
+		},
 	}
 	session := swu.NewSession(&swu.Config{}, zap.NewNop())
 	_, err := defaultIMSServiceForStart(StartRequest{
@@ -256,6 +267,9 @@ func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
 	}
 	if !got.IncludePANIAuthenticated || !got.UsePlainDigestPlaceholder {
 		t.Fatalf("unpreset REGISTER phase/security flags = %#v", got)
+	}
+	if got.SMSRoutingMethod != "ip_sm_gw" || got.SMSRoutingGW != "sip:sms-gw.example.net" {
+		t.Fatalf("unpreset SMS routing override = %#v", got)
 	}
 	wantIMEI := imscore.GenerateStableIMEI("262022617582708", "867435051081768", "")
 	if got.IMEI != wantIMEI || got.IMEI[:8] != "86743505" {
