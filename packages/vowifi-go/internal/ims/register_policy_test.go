@@ -93,7 +93,7 @@ func TestCarrierTemporaryRegisterPolicyControlsFallbackDelay(t *testing.T) {
 	svc := NewService(Config{
 		SIP: SIPMessageConfig{
 			Domain: "ims.example", LocalHost: "192.0.2.10", SecAgreeMode: "off",
-			RegisterPolicy: RegisterPolicy{ID: "carrier", TemporaryStatusCodes: []int{503}, TemporaryRetrySeconds: 17},
+			RegisterPolicy: RegisterPolicy{TemporaryStatusCodes: []int{503}, TemporaryRetrySeconds: 17},
 		},
 	})
 	err := newRegisterResponseError(registerInitial, sip.NewResponse(sip.StatusServiceUnavailable, "Service Unavailable"), "")
@@ -101,8 +101,8 @@ func TestCarrierTemporaryRegisterPolicyControlsFallbackDelay(t *testing.T) {
 		t.Fatalf("carrier retry delay=%v want 17s", delay)
 	}
 	svc.registerPolicy.TemporaryRetrySeconds = 0
-	if delay := svc.registerRetryDelay(err, 30*time.Second); delay != time.Second {
-		t.Fatalf("zero carrier retry delay=%v want normalized 1s", delay)
+	if delay := svc.registerRetryDelay(err, 30*time.Second); delay != 30*time.Second {
+		t.Fatalf("zero carrier retry delay=%v want common fallback", delay)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -95,6 +96,26 @@ func (t *healthTestSIPTransport) keepaliveCount() int {
 	return t.keepaliveCalls
 }
 
+func newRegisteredDeregisterTestService(tx SIPTransport, timeout time.Duration, logger *zap.Logger) *Service {
+	svc := NewService(Config{
+		DeviceID:          "dev-deregister-test",
+		IMSI:              "001010123456789",
+		SIPTransport:      tx,
+		DeregisterTimeout: timeout,
+		Logger:            logger,
+		SIP: SIPMessageConfig{
+			Domain:       "ims.example",
+			LocalHost:    "192.0.2.10",
+			LocalPort:    5090,
+			Transport:    "tcp",
+			SecAgreeMode: "off",
+		},
+	})
+	setRegistrationStateForTest(svc, true, true, false)
+	svc.storeRegisterAuthorization(`Digest username="001010123456789@ims.example",realm="ims.example",nonce="cached",uri="sip:ims.example",response="cached-response",algorithm=AKAv1-MD5`, false)
+	return svc
+}
+
 func TestServiceCloseDeregistersAuthenticatedContactBeforeTransportClose(t *testing.T) {
 	registerNonce := lifecycleAKANonce(0x10)
 	deregisterNonce := lifecycleAKANonce(0x40)
@@ -122,13 +143,12 @@ func TestServiceCloseDeregistersAuthenticatedContactBeforeTransportClose(t *test
 		SIM:               &fakeAKAProvider{res: swusim.AKAResult{RES: []byte{0x11, 0x22, 0x33, 0x44}}},
 		DeregisterTimeout: time.Second,
 		SIP: SIPMessageConfig{
-			Domain:                   "ims.example",
-			LocalHost:                "192.0.2.10",
-			LocalPort:                5090,
-			Transport:                "tcp",
-			SecAgreeMode:             "off",
-			PAccessNetworkInfo:       "IEEE-802.11;country=DE",
-			IncludePANIAuthenticated: true,
+			Domain:             "ims.example",
+			LocalHost:          "192.0.2.10",
+			LocalPort:          5090,
+			Transport:          "tcp",
+			SecAgreeMode:       "off",
+			PAccessNetworkInfo: "IEEE-802.11;country=DE",
 		},
 	})
 	if err := svc.Register(context.Background()); err != nil {
@@ -307,6 +327,123 @@ func TestServiceCloseTearsDownAfterDeregisterTimeoutAndWarns(t *testing.T) {
 	}
 	if logs.FilterMessage("IMS 主动去注册失败，网络注册可能残留").Len() != 1 {
 		t.Fatalf("missing residual-registration warning: %+v", logs.All())
+	}
+}
+
+func TestServiceCloseRetriesDeregisterWhenRequestWasNotSent(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	tx := &healthTestSIPTransport{}
+	tx.handle = func(_ context.Context, index int, req *sip.Request) (*sip.Response, error) {
+		switch index {
+		case 1:
+			return nil, sipRequestNotSent(context.DeadlineExceeded)
+		case 2:
+			return sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil), nil
+		default:
+			return nil, errors.New("unexpected SIP transaction")
+		}
+	}
+	svc := newRegisteredDeregisterTestService(tx, 2*time.Second, zap.New(core))
+
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	requests, closed := tx.snapshot()
+	if !closed {
+		t.Fatal("transport was not closed after successful retry")
+	}
+	if len(requests) != 2 {
+		t.Fatalf("deregister requests=%d want 2", len(requests))
+	}
+	firstCallID, secondCallID := requests[0].CallID(), requests[1].CallID()
+	if firstCallID == nil || secondCallID == nil || firstCallID.Value() != secondCallID.Value() {
+		t.Fatalf("deregister retry changed Call-ID: first=%v second=%v", firstCallID, secondCallID)
+	}
+	firstCSeq, secondCSeq := requests[0].CSeq(), requests[1].CSeq()
+	if firstCSeq == nil || secondCSeq == nil || secondCSeq.SeqNo <= firstCSeq.SeqNo {
+		t.Fatalf("deregister retry CSeq did not increase: first=%v second=%v", firstCSeq, secondCSeq)
+	}
+	if logs.FilterMessage("IMS 主动去注册请求未发送，将重试").Len() != 1 {
+		t.Fatalf("missing deregistration retry log: %+v", logs.All())
+	}
+	if logs.FilterMessage("IMS 主动去注册重试成功").Len() != 1 {
+		t.Fatalf("missing deregistration retry success log: %+v", logs.All())
+	}
+}
+
+func TestServiceCloseDoesNotRetryUnknownDeregisterOutcome(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	tx := &healthTestSIPTransport{
+		handle: func(context.Context, int, *sip.Request) (*sip.Response, error) {
+			return nil, context.DeadlineExceeded
+		},
+	}
+	svc := newRegisteredDeregisterTestService(tx, time.Second, zap.New(core))
+
+	err := svc.Close()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close error=%v want unknown transaction deadline", err)
+	}
+	requests, _ := tx.snapshot()
+	if len(requests) != 1 {
+		t.Fatalf("deregister requests=%d want 1 for unknown outcome", len(requests))
+	}
+	if logs.FilterMessage("IMS 主动去注册请求未发送，将重试").Len() != 0 {
+		t.Fatalf("unknown deregistration outcome was retried: %+v", logs.All())
+	}
+	warnings := logs.FilterMessage("IMS 主动去注册失败，网络注册可能残留").All()
+	if len(warnings) != 1 || warnings[0].ContextMap()["outcome"] != "outcome_unknown" {
+		t.Fatalf("unexpected deregistration outcome log: %+v", warnings)
+	}
+}
+
+func TestServiceCloseDeregisterRetryHonorsTotalBudget(t *testing.T) {
+	tx := &healthTestSIPTransport{
+		handle: func(context.Context, int, *sip.Request) (*sip.Response, error) {
+			return nil, sipRequestNotSent(errors.New("protected flow unavailable"))
+		},
+	}
+	svc := newRegisteredDeregisterTestService(tx, 20*time.Millisecond, nil)
+
+	startedAt := time.Now()
+	err := svc.Close()
+	if !errors.Is(err, ErrSIPRequestNotSent) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close error=%v want not-sent and total deadline", err)
+	}
+	if elapsed := time.Since(startedAt); elapsed > 200*time.Millisecond {
+		t.Fatalf("Close exceeded bounded retry budget: %s", elapsed)
+	}
+	requests, _ := tx.snapshot()
+	if len(requests) != 1 {
+		t.Fatalf("deregister requests=%d want 1 before budget expired", len(requests))
+	}
+}
+
+func TestShouldRetryDeregister(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "request not sent", err: sipRequestNotSent(errors.New("temporary flow failure")), want: true},
+		{name: "first attempt deadline", err: sipRequestNotSent(context.DeadlineExceeded), want: true},
+		{name: "outcome unknown", err: context.DeadlineExceeded},
+		{name: "operation canceled", err: sipRequestNotSent(context.Canceled)},
+		{name: "transport closed", err: sipRequestNotSent(net.ErrClosed)},
+		{name: "transport unavailable", err: sipRequestNotSent(ErrNoSIPTransport)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldRetryDeregister(context.Background(), tc.err); got != tc.want {
+				t.Fatalf("shouldRetryDeregister=%v want %v for %v", got, tc.want, tc.err)
+			}
+		})
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if shouldRetryDeregister(canceled, sipRequestNotSent(errors.New("temporary flow failure"))) {
+		t.Fatal("canceled parent context permitted deregistration retry")
 	}
 }
 

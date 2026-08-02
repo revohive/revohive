@@ -71,7 +71,7 @@ func (s *Service) buildREGISTERForOperationWithProposal(op registerOperation, au
 	if s.allowHeader != "" {
 		headers = append(headers, sipkit.Header{Name: "Allow", Value: s.allowHeader})
 	}
-	includePANI := pani != "" && (!s.includePANIAuthenticated || !bootstrap)
+	includePANI := pani != "" && (s.includePANIOnBootstrap || !bootstrap)
 	if includePANI && !s.usePlainDigestPlaceholder {
 		headers = append(headers, sipkit.Header{Name: "P-Access-Network-Info", Value: pani})
 	}

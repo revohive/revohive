@@ -6,87 +6,103 @@ import (
 	"testing"
 )
 
-func TestResolveEffectiveCarrierConfigFromEmbeddedPresets(t *testing.T) {
+func TestResolveEffectiveCarrierConfigContainsOnlyCarrierDifferences(t *testing.T) {
 	ClearCarrierOverrides()
-	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "310", MNC: "280"})
-	if cfg.PresetID != "att_310280" {
-		t.Fatalf("PresetID = %q, want att_310280", cfg.PresetID)
+	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "262", MNC: "03"})
+	if cfg.PresetID != "O2_de_26203" {
+		t.Fatalf("PresetID = %q, want O2_de_26203", cfg.PresetID)
 	}
-	if cfg.CustomEPDG != "epdg.epc.att.net" || cfg.APN != "ims" {
-		t.Fatalf("unexpected AT&T transport fields: %+v", cfg)
+	if cfg.CustomEPDG != "" || cfg.DeviceModel != "" {
+		t.Fatalf("standard ePDG or default device profile leaked into O2 differences: %+v", cfg)
 	}
-	if cfg.IMSIdentitySource != "isim" {
-		t.Fatalf("IMSIdentitySource = %q, want isim", cfg.IMSIdentitySource)
+	if cfg.NATKeepaliveSeconds != 0 || cfg.DPDIntervalSeconds != 0 {
+		t.Fatalf("unproven O2 maintenance values leaked into the preset: %+v", cfg)
 	}
-	if !cfg.E911.Enabled || cfg.E911.Provider != "att_entitlement" {
-		t.Fatalf("unexpected E911 policy: %+v", cfg.E911)
-	}
-	if len(cfg.IKEProposals) != 1 || cfg.IKEProposals[0] != "aes128-sha256-modp2048" {
+	if len(cfg.IKEProposals) != 1 || cfg.IKEProposals[0] != "aes256-sha256-prfsha1-modp2048" {
 		t.Fatalf("unexpected IKE proposals: %#v", cfg.IKEProposals)
 	}
-	if cfg.IMSRegisterTemplate.StrictSecurityServerOffer == nil || !*cfg.IMSRegisterTemplate.StrictSecurityServerOffer {
-		t.Fatalf("StrictSecurityServerOffer = %v, want explicit true", cfg.IMSRegisterTemplate.StrictSecurityServerOffer)
+	if cfg.IMSRegister.EnableInitialRejectFallback == nil || !*cfg.IMSRegister.EnableInitialRejectFallback {
+		t.Fatalf("EnableInitialRejectFallback = %v, want explicit true", cfg.IMSRegister.EnableInitialRejectFallback)
 	}
-	*cfg.IMSRegisterTemplate.StrictSecurityServerOffer = false
-	fresh := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "310", MNC: "280"})
-	if fresh.IMSRegisterTemplate.StrictSecurityServerOffer == nil || !*fresh.IMSRegisterTemplate.StrictSecurityServerOffer {
-		t.Fatal("mutating a resolved strict-offer setting changed the embedded preset")
+	if cfg.IMSRegister.StrictSecurityServerOffer != nil || cfg.IMSRegister.IncludePANIOnBootstrap != nil {
+		t.Fatalf("common IMS defaults leaked into O2 differences: %+v", cfg.IMSRegister)
 	}
 }
 
-func TestEmbeddedStrictSecurityServerOfferPresetsMatchExtractedRegistry(t *testing.T) {
+func TestEmbeddedPresetsOnlyContainEvidenceBackedProfiles(t *testing.T) {
 	ClearCarrierOverrides()
 	t.Cleanup(ClearCarrierOverrides)
 
-	strictPLMNs := []EffectiveCarrierConfigInput{
-		{MCC: "310", MNC: "280"},
-		{MCC: "310", MNC: "410"},
-		{MCC: "234", MNC: "020"},
-		{MCC: "234", MNC: "10"},
-		{MCC: "262", MNC: "03"},
-		{MCC: "262", MNC: "07"},
-		{MCC: "204", MNC: "04"},
+	presets, err := loadBuiltinPresets()
+	if err != nil {
+		t.Fatalf("loadBuiltinPresets: %v", err)
 	}
-	for _, plmn := range strictPLMNs {
-		cfg := ResolveEffectiveCarrierConfig(plmn)
-		if cfg.IMSRegisterTemplate.StrictSecurityServerOffer == nil || !*cfg.IMSRegisterTemplate.StrictSecurityServerOffer {
-			t.Errorf("%s/%s StrictSecurityServerOffer = %v, want explicit true", plmn.MCC, plmn.MNC, cfg.IMSRegisterTemplate.StrictSecurityServerOffer)
+	want := map[string]string{
+		"234/010": "giffgaff_23410",
+		"262/003": "O2_de_26203",
+	}
+	if len(presets) != len(want) {
+		t.Fatalf("embedded preset count = %d, want %d: %#v", len(presets), len(want), presets)
+	}
+	for key, wantID := range want {
+		preset, ok := presets[key]
+		if !ok {
+			t.Errorf("promoted preset %s is missing", key)
+			continue
+		}
+		if preset.ID == nil || *preset.ID != wantID {
+			t.Errorf("%s ID = %v, want %q", key, preset.ID, wantID)
+		}
+		if preset.IMSRegister != nil && (preset.IMSRegister.StrictSecurityServerOffer != nil || preset.IMSRegister.IncludePANIOnBootstrap != nil) {
+			t.Errorf("%s duplicates common IMS defaults: %+v", key, preset.IMSRegister)
 		}
 	}
+}
 
-	unsetPLMNs := []EffectiveCarrierConfigInput{
-		{MCC: "310", MNC: "240"},
-		{MCC: "310", MNC: "260"},
-		{MCC: "454", MNC: "003"},
-		{MCC: "454", MNC: "000"},
-		{MCC: "234", MNC: "33"},
-		{MCC: "530", MNC: "05"},
-		{MCC: "530", MNC: "24"},
+func TestEmbeddedPresetRequiresAnActualDifference(t *testing.T) {
+	id := "metadata_only"
+	tests := []carrierPreset{
+		{MCC: "001", MNC: "01", ID: &id, E911: &e911PolicyPatch{}},
+		{MCC: "001", MNC: "01", ID: &id, IMSRegister: &IMSRegisterOverrides{}},
+		{MCC: "001", MNC: "01", ID: &id, IMSRegister: &IMSRegisterOverrides{RegisterPolicy: &IMSRegisterPolicyOverrides{}}},
 	}
-	for _, plmn := range unsetPLMNs {
-		cfg := ResolveEffectiveCarrierConfig(plmn)
-		if cfg.IMSRegisterTemplate.StrictSecurityServerOffer != nil {
-			t.Errorf("%s/%s StrictSecurityServerOffer = %v, want unset", plmn.MCC, plmn.MNC, *cfg.IMSRegisterTemplate.StrictSecurityServerOffer)
+	for _, preset := range tests {
+		if err := addPreset(make(map[string]carrierPreset), preset, true); err == nil {
+			t.Fatalf("no-op preset was accepted: %+v", preset)
 		}
 	}
 }
 
 func TestResolveEffectiveCarrierConfigNormalizesMNCToThreeDigits(t *testing.T) {
 	ClearCarrierOverrides()
-	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "234", MNC: "20"})
-	if cfg.PresetID != "three_uk_234020" {
-		t.Fatalf("PresetID = %q, want three_uk_234020", cfg.PresetID)
+	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "262", MNC: "3"})
+	if cfg.PresetID != "O2_de_26203" {
+		t.Fatalf("PresetID = %q, want O2_de_26203", cfg.PresetID)
 	}
-	if cfg.MNC != "020" {
-		t.Fatalf("MNC = %q, want 020", cfg.MNC)
+	if cfg.MNC != "003" {
+		t.Fatalf("MNC = %q, want 003", cfg.MNC)
+	}
+}
+
+func TestGiffgaffUsesDefaultReauthenticationPolicy(t *testing.T) {
+	ClearCarrierOverrides()
+	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "234", MNC: "10"})
+	if cfg.PresetID != "giffgaff_23410" {
+		t.Fatalf("PresetID = %q, want giffgaff_23410", cfg.PresetID)
+	}
+	if cfg.ReauthIntervalSeconds != 0 {
+		t.Fatalf("ReauthIntervalSeconds = %d, want default policy", cfg.ReauthIntervalSeconds)
+	}
+	if cfg.DeviceModel != "" || cfg.IMSRegister.HasOverrides() {
+		t.Fatalf("unproven giffgaff IMS/device values leaked into the preset: %+v", cfg)
 	}
 }
 
 func TestResolveVodafoneDEHasNoBuiltinPreset(t *testing.T) {
 	ClearCarrierOverrides()
 	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "262", MNC: "02"})
-	if cfg.PresetID != "" || cfg.IMSRegisterTemplate.ID != "" {
-		t.Fatalf("Vodafone DE must use the unpreset defaults: %+v", cfg)
+	if cfg.PresetID != "" || cfg.IMSRegister.HasOverrides() {
+		t.Fatalf("Vodafone DE must start from the common defaults: %+v", cfg)
 	}
 }
 
@@ -97,12 +113,12 @@ func TestLoadCarrierOverridesMergesWithEmbeddedPreset(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "carrier_overrides.yaml")
 	body := []byte(`
 carrier_overrides:
-  "310/280":
+  "262/03":
     custom_epdg: override.example.net
     dpd_interval_seconds: 42
     esp_proposals:
       - aes256-sha512
-    ims_register_template:
+    ims_register:
       sms_routing_method: ip_sm_gw
       sms_routing_gw: sip:sms-gw.example.net
 `)
@@ -116,34 +132,37 @@ carrier_overrides:
 	if result.Missing || result.Count != 1 {
 		t.Fatalf("LoadResult = %+v, want count=1 missing=false", result)
 	}
-	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "310", MNC: "280"})
-	if cfg.CustomEPDG != "override.example.net" {
-		t.Fatalf("CustomEPDG = %q, want override", cfg.CustomEPDG)
+	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "262", MNC: "03"})
+	if cfg.CustomEPDG != "override.example.net" || cfg.DPDIntervalSeconds != 42 {
+		t.Fatalf("top-level override not applied: %+v", cfg)
 	}
-	if cfg.DPDIntervalSeconds != 42 {
-		t.Fatalf("DPDIntervalSeconds = %d, want 42", cfg.DPDIntervalSeconds)
+	if len(cfg.IKEProposals) != 1 || cfg.IKEProposals[0] != "aes256-sha256-prfsha1-modp2048" {
+		t.Fatalf("base O2 crypto difference was not preserved: %+v", cfg)
 	}
 	if len(cfg.ESPProposals) != 1 || cfg.ESPProposals[0] != "aes256-sha512" {
 		t.Fatalf("ESPProposals = %#v, want override", cfg.ESPProposals)
 	}
-	if cfg.E911.Provider != "att_entitlement" {
-		t.Fatalf("base E911 provider was not preserved: %+v", cfg.E911)
-	}
-	if cfg.IMSRegisterTemplate.SMSRoutingMethod != "ip_sm_gw" || cfg.IMSRegisterTemplate.SMSRoutingGW != "sip:sms-gw.example.net" {
-		t.Fatalf("SMS routing override not merged: %+v", cfg.IMSRegisterTemplate)
+	if stringValue(cfg.IMSRegister.SMSRoutingMethod) != "ip_sm_gw" || stringValue(cfg.IMSRegister.SMSRoutingGW) != "sip:sms-gw.example.net" {
+		t.Fatalf("SMS routing override not merged: %+v", cfg.IMSRegister)
 	}
 }
 
-func TestCarrierOverrideCanDisableStrictSecurityServerOffer(t *testing.T) {
+func TestCarrierOverrideCanClearEarlierValues(t *testing.T) {
 	ClearCarrierOverrides()
 	t.Cleanup(ClearCarrierOverrides)
 
 	path := filepath.Join(t.TempDir(), "carrier_overrides.yaml")
 	body := []byte(`
 carrier_overrides:
-  "310/280":
-    ims_register_template:
+  "262/03":
+    dpd_interval_seconds: 0
+    ike_proposals: []
+    ims_register:
+      enable_initial_reject_fallback: false
       strict_security_server_offer: false
+      contact_param_order: []
+      register_policy:
+        temporary_retry_seconds: 0
 `)
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatalf("write override: %v", err)
@@ -151,8 +170,58 @@ carrier_overrides:
 	if _, err := LoadCarrierOverrides(path); err != nil {
 		t.Fatalf("LoadCarrierOverrides: %v", err)
 	}
-	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "310", MNC: "280"})
-	if cfg.IMSRegisterTemplate.StrictSecurityServerOffer == nil || *cfg.IMSRegisterTemplate.StrictSecurityServerOffer {
-		t.Fatalf("StrictSecurityServerOffer = %v, want explicit false", cfg.IMSRegisterTemplate.StrictSecurityServerOffer)
+	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "262", MNC: "03"})
+	if cfg.DPDIntervalSeconds != 0 || len(cfg.IKEProposals) != 0 {
+		t.Fatalf("zero/empty override did not clear base values: %+v", cfg)
 	}
+	if cfg.IMSRegister.EnableInitialRejectFallback == nil || *cfg.IMSRegister.EnableInitialRejectFallback {
+		t.Fatalf("EnableInitialRejectFallback = %v, want explicit false", cfg.IMSRegister.EnableInitialRejectFallback)
+	}
+	if cfg.IMSRegister.StrictSecurityServerOffer == nil || *cfg.IMSRegister.StrictSecurityServerOffer {
+		t.Fatalf("StrictSecurityServerOffer = %v, want explicit false", cfg.IMSRegister.StrictSecurityServerOffer)
+	}
+	if cfg.IMSRegister.ContactParamOrder == nil || len(cfg.IMSRegister.ContactParamOrder) != 0 {
+		t.Fatalf("ContactParamOrder = %#v, want explicit empty", cfg.IMSRegister.ContactParamOrder)
+	}
+	if cfg.IMSRegister.RegisterPolicy == nil || cfg.IMSRegister.RegisterPolicy.TemporaryRetrySeconds == nil || *cfg.IMSRegister.RegisterPolicy.TemporaryRetrySeconds != 0 {
+		t.Fatalf("TemporaryRetrySeconds was not explicitly cleared: %+v", cfg.IMSRegister.RegisterPolicy)
+	}
+}
+
+func TestCarrierOverrideRejectsUnknownField(t *testing.T) {
+	_, _, err := parseOverridePresets([]byte(`
+carrier_overrides:
+  "262/03":
+    dpd_interval_second: 42
+`))
+	if err == nil {
+		t.Fatal("unknown YAML field was silently accepted")
+	}
+}
+
+func TestCarrierOverrideRejectsEmbeddedRegistryShape(t *testing.T) {
+	_, _, err := parseOverridePresets([]byte(`
+presets:
+  - mcc: "262"
+    mnc: "03"
+    id: invalid_override
+    dpd_interval_seconds: 42
+`))
+	if err == nil {
+		t.Fatal("presets root was accepted in an override file")
+	}
+}
+
+func TestCarrierOverrideRejectsEmptyEmbeddedRegistryShape(t *testing.T) {
+	_, _, err := parseOverridePresets([]byte("presets: []\n"))
+	if err == nil {
+		t.Fatal("empty presets root was accepted in an override file")
+	}
+}
+
+func stringValue(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }

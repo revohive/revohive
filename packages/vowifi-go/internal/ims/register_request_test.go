@@ -9,7 +9,7 @@ import (
 	"github.com/iniwex5/vowifi-go/internal/ipsec3gpp"
 )
 
-func TestBuildREGISTERUsesDefaultBinaryTemplate(t *testing.T) {
+func TestBuildREGISTERUsesCarrierNeutralDefaultProfile(t *testing.T) {
 	svc := NewService(Config{
 		DeviceID: "dev-1",
 		IMSI:     "262022617582708",
@@ -44,7 +44,6 @@ func TestBuildREGISTERUsesDefaultBinaryTemplate(t *testing.T) {
 		"Allow: " + defaultRegisterAllowHeader + "\r\n",
 		"Security-Client: ipsec-3gpp; alg=hmac-md5-96; ealg=des-ede3-cbc; spi-c=",
 		"ipsec-3gpp; alg=hmac-sha-1-96; ealg=null; spi-c=",
-		"P-Access-Network-Info: IEEE-802.11;country=DE\r\n",
 		"User-Agent: iOS/18.2.1 iPhone (iPhone15,4)\r\n",
 		"Route: <sip:[2a01:8f0:400:524::5]:5060;lr;transport=udp>\r\n",
 	} {
@@ -78,6 +77,9 @@ func TestBuildREGISTERUsesDefaultBinaryTemplate(t *testing.T) {
 	if cni := req.GetHeader("Cellular-Network-Info"); cni != nil {
 		t.Fatalf("initial REGISTER must not carry Cellular-Network-Info: %s", cni.Value())
 	}
+	if pani := req.GetHeader("P-Access-Network-Info"); pani != nil {
+		t.Fatalf("neutral bootstrap REGISTER must defer PANI until authentication: %s", pani.Value())
+	}
 	if route := req.GetHeader("Route"); route == nil || route.Value() != "<sip:[2a01:8f0:400:524::5]:5060;lr;transport=udp>" {
 		t.Fatalf("Route=%v", route)
 	}
@@ -106,7 +108,7 @@ func TestBuildREGISTERUsesDefaultBinaryTemplate(t *testing.T) {
 	}
 }
 
-func TestBuildREGISTERUsesUnpresetReferenceTemplate(t *testing.T) {
+func TestBuildREGISTERSupportsExplicitProfileOverrides(t *testing.T) {
 	svc := NewService(Config{
 		IMSI: "262022617582708",
 		SIP: SIPMessageConfig{
@@ -124,7 +126,6 @@ func TestBuildREGISTERUsesUnpresetReferenceTemplate(t *testing.T) {
 			ContactUserMode:           "uuid",
 			ExpiresSeconds:            600000,
 			RegisterRouteMode:         "omit",
-			IncludePANIAuthenticated:  true,
 			UsePlainDigestPlaceholder: true,
 			SecurityClientSPI:         2598682164,
 			SecurityClientSPIs:        4014258191,
@@ -153,7 +154,7 @@ func TestBuildREGISTERUsesUnpresetReferenceTemplate(t *testing.T) {
 	}
 	contact := registerHeaderValueForLog(req, "Contact")
 	if !regexp.MustCompile(`^<sip:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}@\[2a00:20:80f5:1::10\]:50366;transport=udp>`).MatchString(contact) {
-		t.Fatalf("Contact does not use the official UUID/port shape: %s", contact)
+		t.Fatalf("Contact does not use the requested UUID/port shape: %s", contact)
 	}
 	auth := registerHeaderValueForLog(req, "Authorization")
 	wantAuth := `Digest uri="sip:ims.mnc002.mcc262.3gppnetwork.org",username="262022617582708@ims.mnc002.mcc262.3gppnetwork.org",response="",realm="ims.mnc002.mcc262.3gppnetwork.org",nonce=""`

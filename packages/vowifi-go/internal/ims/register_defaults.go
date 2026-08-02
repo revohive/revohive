@@ -27,6 +27,12 @@ var defaultRegisterSecurityMechanisms = []SecurityMechanism{
 	{Alg: "hmac-sha-1-96", EAlg: "null", Prot: "esp", Mode: "trans"},
 }
 
+// DefaultSIPMessageConfig returns the single carrier-neutral IMS profile used
+// before any evidence-backed carrier overrides are applied.
+func DefaultSIPMessageConfig() SIPMessageConfig {
+	return normalizeRegisterSIPConfig(SIPMessageConfig{})
+}
+
 func normalizeRegisterSIPConfig(cfg SIPMessageConfig) SIPMessageConfig {
 	out := cfg
 	if out.ExpiresSeconds <= 0 {
@@ -48,7 +54,14 @@ func normalizeRegisterSIPConfig(cfg SIPMessageConfig) SIPMessageConfig {
 	}
 
 	secAgreeDisabled := registerSecAgreeExplicitlyDisabled(out.SecAgreeMode)
-	if len(out.SecurityClientMechanisms) == 0 && !secAgreeDisabled {
+	if secAgreeDisabled {
+		out.SecurityClientMechanisms = nil
+		if strings.EqualFold(strings.TrimSpace(out.SupportedHeader), defaultRegisterSupportedHeader) {
+			out.SupportedHeader = ""
+		} else {
+			out.SupportedHeader = removeCSVToken(out.SupportedHeader, "sec-agree")
+		}
+	} else if len(out.SecurityClientMechanisms) == 0 {
 		out.SecurityClientMechanisms = append([]SecurityMechanism(nil), defaultRegisterSecurityMechanisms...)
 	} else {
 		out.SecurityClientMechanisms = append([]SecurityMechanism(nil), out.SecurityClientMechanisms...)
@@ -68,6 +81,10 @@ func normalizeRegisterSIPConfig(cfg SIPMessageConfig) SIPMessageConfig {
 		out.AllowHeader = defaultRegisterAllowHeader
 	} else {
 		out.AllowHeader = strings.TrimSpace(out.AllowHeader)
+	}
+	if out.StrictSecurityServerOffer == nil {
+		strict := true
+		out.StrictSecurityServerOffer = &strict
 	}
 	out.SecAgreeMode = strings.TrimSpace(out.SecAgreeMode)
 	return out
@@ -123,6 +140,19 @@ func ensureCSVToken(raw, token string) string {
 		return token
 	}
 	return base + "," + token
+}
+
+func removeCSVToken(raw, token string) string {
+	token = strings.TrimSpace(token)
+	parts := strings.Split(raw, ",")
+	out := parts[:0]
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" && !strings.EqualFold(part, token) {
+			out = append(out, part)
+		}
+	}
+	return strings.Join(out, ",")
 }
 
 func normalizeContactParamOrderToken(raw string) string {

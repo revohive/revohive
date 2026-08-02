@@ -151,7 +151,7 @@ type sipProfile struct {
 	contactParamOrder         []string
 	expiresSeconds            int
 	registerRouteMode         string
-	includePANIAuthenticated  bool
+	includePANIOnBootstrap    bool
 	secAgreeMode              string
 	usePlainDigestPlaceholder bool
 	strictSecurityServerOffer bool
@@ -325,7 +325,7 @@ func NewService(cfg Config) *Service {
 			contactParamOrder:         append([]string(nil), sipCfg.ContactParamOrder...),
 			expiresSeconds:            sipCfg.ExpiresSeconds,
 			registerRouteMode:         strings.TrimSpace(sipCfg.RegisterRouteMode),
-			includePANIAuthenticated:  sipCfg.IncludePANIAuthenticated,
+			includePANIOnBootstrap:    sipCfg.IncludePANIOnBootstrap,
 			secAgreeMode:              strings.TrimSpace(sipCfg.SecAgreeMode),
 			usePlainDigestPlaceholder: sipCfg.UsePlainDigestPlaceholder,
 			strictSecurityServerOffer: sipCfg.StrictSecurityServerOffer != nil && *sipCfg.StrictSecurityServerOffer,

@@ -132,16 +132,12 @@ func buildSWUConfig(req StartRequest) (*swu.Config, error) {
 		return nil, errors.New("SWu AKA provider unavailable")
 	}
 	carrierCfg := prepared.EffectiveCarrier
-	ikeProposals := append([]string(nil), carrierCfg.IKEProposals...)
-	if len(ikeProposals) == 0 {
-		// No carrier preset: use the engine's 4-proposal default (offers DH group 2
-		// so carriers like Telekom that mandate modp1024 can match). Mirrors the
-		// binary's engine_swu.buildIKEProposals empty-branch.
-		ikeProposals = append([]string(nil), swu.DefaultIKEProposals...)
+	cfg := swu.DefaultConfig()
+	if len(carrierCfg.IKEProposals) > 0 {
+		cfg.IKEProposals = append([]string(nil), carrierCfg.IKEProposals...)
 	}
-	espProposals := append([]string(nil), carrierCfg.ESPProposals...)
-	if len(espProposals) == 0 {
-		espProposals = append([]string(nil), swu.DefaultESPProposals...)
+	if len(carrierCfg.ESPProposals) > 0 {
+		cfg.ESPProposals = append([]string(nil), carrierCfg.ESPProposals...)
 	}
 	var onSessionDown func()
 	if reconnectHandler := req.ReconnectHandler; reconnectHandler != nil {
@@ -173,27 +169,23 @@ func buildSWUConfig(req StartRequest) (*swu.Config, error) {
 			},
 		}
 	}
-	return &swu.Config{
-		SessionID:             req.TraceID,
-		DeviceID:              req.DeviceID,
-		LocalAddr:             "0.0.0.0:0",
-		RemoteAddr:            remoteAddr,
-		Transport:             transport,
-		IMSI:                  profile.IMSI,
-		MCC:                   profile.MCC,
-		MNC:                   profile.MNC,
-		APN:                   firstNonEmpty(carrierCfg.APN, "ims"),
-		IKEProposals:          ikeProposals,
-		ESPProposals:          espProposals,
-		IPStack:               carrierCfg.IPStack,
-		AKAChallengeMode:      carrierCfg.AKAChallengeMode,
-		AllowEncryption:       true,
-		AKAProvider:           akaProvider,
-		DPDIntervalSeconds:    carrierCfg.DPDIntervalSeconds,
-		NATKeepaliveSeconds:   carrierCfg.NATKeepaliveSeconds,
-		ReauthIntervalSeconds: carrierCfg.ReauthIntervalSeconds,
-		OnSessionDown:         onSessionDown,
-	}, nil
+	cfg.SessionID = req.TraceID
+	cfg.DeviceID = req.DeviceID
+	cfg.LocalAddr = "0.0.0.0:0"
+	cfg.RemoteAddr = remoteAddr
+	cfg.Transport = transport
+	cfg.IMSI = profile.IMSI
+	cfg.MCC = profile.MCC
+	cfg.MNC = profile.MNC
+	cfg.APN = firstNonEmpty(carrierCfg.APN, cfg.APN)
+	cfg.IPStack = firstNonEmpty(carrierCfg.IPStack, cfg.IPStack)
+	cfg.AKAChallengeMode = firstNonEmpty(carrierCfg.AKAChallengeMode, cfg.AKAChallengeMode)
+	cfg.AKAProvider = akaProvider
+	cfg.DPDIntervalSeconds = carrierCfg.DPDIntervalSeconds
+	cfg.NATKeepaliveSeconds = carrierCfg.NATKeepaliveSeconds
+	cfg.ReauthIntervalSeconds = carrierCfg.ReauthIntervalSeconds
+	cfg.OnSessionDown = onSessionDown
+	return &cfg, nil
 }
 
 func normalizeEPDGUDPAddr(epdg string) string {

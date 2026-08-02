@@ -1,11 +1,14 @@
 package device
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/iniwex5/vowifi-go/runtimehost"
+	"github.com/iniwex5/vowifi-go/runtimehost/carrier"
 	"github.com/iniwex5/vowifi-go/runtimehost/identity"
 )
 
@@ -38,7 +41,27 @@ func (m vowifiIdentityTestModem) GetISIMIdentity() (identity.Identity, error) {
 	}, nil
 }
 
+func useISIMCarrierOverride(t *testing.T) {
+	t.Helper()
+	carrier.ClearCarrierOverrides()
+	t.Cleanup(carrier.ClearCarrierOverrides)
+
+	path := filepath.Join(t.TempDir(), "carrier_overrides.yaml")
+	body := []byte(`
+carrier_overrides:
+  "310/280":
+    ims_identity_source: isim
+`)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatalf("write carrier override: %v", err)
+	}
+	if _, err := carrier.LoadCarrierOverrides(path); err != nil {
+		t.Fatalf("load carrier override: %v", err)
+	}
+}
+
 func TestVoWiFiMainStartupPrepareRejectsPartialISIMBeforeDataplaneDisconnect(t *testing.T) {
+	useISIMCarrierOverride(t)
 	_, err := identity.PrepareStart(identity.PrepareStartInput{
 		DeviceID: "wwan0",
 		Profile: identity.Profile{
@@ -60,6 +83,7 @@ func TestVoWiFiMainStartupPrepareRejectsPartialISIMBeforeDataplaneDisconnect(t *
 }
 
 func TestVoWiFiMainStartupUsesPreparedSessionIdentity(t *testing.T) {
+	useISIMCarrierOverride(t)
 	prepared, err := identity.PrepareStart(identity.PrepareStartInput{
 		DeviceID: "wwan0",
 		Profile: identity.Profile{
@@ -99,6 +123,7 @@ func TestVoWiFiMainStartupUsesPreparedSessionIdentity(t *testing.T) {
 }
 
 func TestVoWiFiMainStartupPreparedSessionAppliesRuntimeEPDGOverride(t *testing.T) {
+	useISIMCarrierOverride(t)
 	prepared, err := identity.PrepareStart(identity.PrepareStartInput{
 		DeviceID:            "wwan0",
 		RuntimeEPDGOverride: "redirect.epdg.example",
@@ -125,6 +150,7 @@ func TestVoWiFiMainStartupPreparedSessionAppliesRuntimeEPDGOverride(t *testing.T
 }
 
 func TestVoWiFiMainStartupPrepareUsesISIMIdentity(t *testing.T) {
+	useISIMCarrierOverride(t)
 	prepared, err := identity.PrepareStart(identity.PrepareStartInput{
 		DeviceID: "wwan0",
 		Profile: identity.Profile{

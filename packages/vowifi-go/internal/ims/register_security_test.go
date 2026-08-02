@@ -145,18 +145,17 @@ func TestServiceRegisterAcceptsO2SecurityServerWithoutEAlg(t *testing.T) {
 			IK:  bytes.Repeat([]byte{0xb2}, 16),
 		}},
 		SIP: SIPMessageConfig{
-			Domain:                   "ims.mnc003.mcc262.3gppnetwork.org",
-			MCC:                      "262",
-			PrivateIdentity:          "262036015762730@ims.mnc003.mcc262.3gppnetwork.org",
-			LocalHost:                "2001:db8::10",
-			LocalPort:                50667,
-			RemoteAddr:               "[2001:db8::20]:5060",
-			SecAgreeMode:             "required",
-			IncludePANIAuthenticated: true,
-			SecurityClientSPI:        4016352514,
-			SecurityClientSPIs:       3228772543,
-			SecurityClientPort:       61664,
-			SecurityClientPortS:      56991,
+			Domain:              "ims.mnc003.mcc262.3gppnetwork.org",
+			MCC:                 "262",
+			PrivateIdentity:     "262036015762730@ims.mnc003.mcc262.3gppnetwork.org",
+			LocalHost:           "2001:db8::10",
+			LocalPort:           50667,
+			RemoteAddr:          "[2001:db8::20]:5060",
+			SecAgreeMode:        "required",
+			SecurityClientSPI:   4016352514,
+			SecurityClientSPIs:  3228772543,
+			SecurityClientPort:  61664,
+			SecurityClientPortS: 56991,
 		},
 	})
 
@@ -292,7 +291,7 @@ func TestServiceRefreshHandlesFreshAKAChallengeWithoutBootstrapDigest(t *testing
 		SIM:          &fakeAKAProvider{res: swusim.AKAResult{RES: []byte{0x11, 0x22, 0x33, 0x44}}},
 		SIP: SIPMessageConfig{
 			Domain: "ims.example", MCC: "262", LocalHost: "192.0.2.10", Transport: "tcp",
-			SecAgreeMode: "off", IncludePANIAuthenticated: true,
+			SecAgreeMode: "off",
 		},
 	})
 	if err := svc.Register(context.Background()); err != nil {

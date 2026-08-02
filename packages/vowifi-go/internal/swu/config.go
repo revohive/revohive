@@ -44,11 +44,9 @@ func (e *NegotiationError) Error() string {
 	return "swu negotiation failed: " + e.Reason
 }
 
-// DefaultIKEProposals is the IKE SA proposal set used when Config.IKEProposals is
-// empty (no carrier preset matched). It mirrors the binary's hardcoded default
-// (engine_swu.buildIKEProposals empty-branch → engine_ikev2.CreateMultiProposalIKE,
-// rodata 0x2547293 + 0x254208d) and offers DH group 2 (modp1024) so a Telekom-class
-// ePDG that mandates group 2 finds a match instead of silently dropping the INIT.
+// DefaultIKEProposals is the carrier-neutral IKE SA compatibility set. It offers
+// both modern and legacy transform combinations in a stable preference order;
+// an evidence-backed carrier preset may narrow the set when required.
 var DefaultIKEProposals = []string{
 	"aes128-sha256-modp2048", // AES-128 / SHA2_256 / PRF_SHA2_256 / DH 14
 	"aes128-sha256-modp1024", // AES-128 / SHA2_256 / PRF_SHA2_256 / DH 2
@@ -56,9 +54,8 @@ var DefaultIKEProposals = []string{
 	"aes256-sha1-modp1024",   // AES-256 / SHA1     / PRF_SHA1     / DH 2
 }
 
-// DefaultESPProposals is the Child SA proposal set used when Config.ESPProposals
-// is empty. It mirrors the binary's CreateMultiProposalESP default branch
-// (0x12ee760): GCM first, then CBC fallbacks used by Telekom-class ePDGs.
+// DefaultESPProposals is the carrier-neutral Child SA compatibility set. It
+// prefers GCM and retains CBC fallbacks for broadly deployed ePDGs.
 var DefaultESPProposals = []string{
 	"aes256gcm16",
 	"aes128gcm16",
@@ -109,6 +106,20 @@ type Config struct {
 	// RetransmitTick overrides the TaskManager's retransmission ticker interval
 	// (default 500 ms). A shorter tick lets tests drive retransmission quickly.
 	RetransmitTick time.Duration
+}
+
+// DefaultConfig returns the single carrier-neutral SWu profile. Runtime identity,
+// transport and SIM dependencies are filled by runtimehost; a carrier preset may
+// override only values backed by A/B evidence.
+func DefaultConfig() Config {
+	return Config{
+		APN:              "ims",
+		IKEProposals:     append([]string(nil), DefaultIKEProposals...),
+		ESPProposals:     append([]string(nil), DefaultESPProposals...),
+		IPStack:          "dual",
+		AKAChallengeMode: "minimal",
+		AllowEncryption:  true,
+	}
 }
 
 type InnerNetworkChange struct {

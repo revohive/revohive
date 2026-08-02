@@ -15,7 +15,11 @@ import (
 	"go.uber.org/zap"
 )
 
-func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
+func testPtr[T any](value T) *T {
+	return &value
+}
+
+func TestDefaultIMSServiceForStartPropagatesCarrierRegisterOverrides(t *testing.T) {
 	oldFactory := newSIPTransportForStart
 	t.Cleanup(func() { newSIPTransportForStart = oldFactory })
 
@@ -35,29 +39,27 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 		},
 		EffectiveCarrier: carrier.EffectiveCarrierConfig{
 			DeviceModel: "iphone15,4",
-			IMSRegisterTemplate: carrier.IMSRegisterTemplate{
-				ID:                          "custom",
-				SupportedHeader:             "path",
-				AllowHeader:                 "REGISTER, MESSAGE",
-				ICSIRef:                     "urn%3Acustom",
-				SMSRoutingMethod:            "ip_sm_gw",
-				SMSRoutingGW:                "sip:sms-gw.example.net",
-				ContactAccessType:           "wlan1",
-				ContactUserMode:             "uuid",
-				ExpiresSeconds:              600000,
-				RegisterRouteMode:           "omit",
+			IMSRegister: carrier.IMSRegisterOverrides{
+				SupportedHeader:             testPtr("path"),
+				AllowHeader:                 testPtr("REGISTER, MESSAGE"),
+				ICSIRef:                     testPtr("urn%3Acustom"),
+				SMSRoutingMethod:            testPtr("ip_sm_gw"),
+				SMSRoutingGW:                testPtr("sip:sms-gw.example.net"),
+				ContactAccessType:           testPtr("wlan1"),
+				ContactUserMode:             testPtr("uuid"),
+				ExpiresSeconds:              testPtr(600000),
+				RegisterRouteMode:           testPtr("omit"),
 				ContactParamOrder:           []string{"audio", "smsip"},
-				IncludePANIAuthenticated:    true,
-				SecAgreeMode:                "off",
-				UsePlainDigestPlaceholder:   true,
+				IncludePANIOnBootstrap:      testPtr(true),
+				SecAgreeMode:                testPtr("off"),
+				UsePlainDigestPlaceholder:   testPtr(true),
 				StrictSecurityServerOffer:   &strictSecurityServerOffer,
-				EnableInitialRejectFallback: true,
-				RegisterPolicy: carrier.IMSRegisterPolicy{
-					ID:                               "custom-policy",
+				EnableInitialRejectFallback: testPtr(true),
+				RegisterPolicy: &carrier.IMSRegisterPolicyOverrides{
 					TemporaryStatusCodes:             []int{480, 503},
 					ForbiddenStatusCodes:             []int{403},
 					InitialRejectFallbackStatusCodes: []int{400, 403},
-					TemporaryRetrySeconds:            17,
+					TemporaryRetrySeconds:            testPtr(17),
 				},
 			},
 		},
@@ -89,7 +91,7 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 	if got.StrictSecurityServerOffer == nil || *got.StrictSecurityServerOffer {
 		t.Fatalf("StrictSecurityServerOffer = %v, want explicit false", got.StrictSecurityServerOffer)
 	}
-	if !got.EnableInitialRejectFallback || got.RegisterPolicy.ID != "custom-policy" ||
+	if !got.EnableInitialRejectFallback ||
 		!reflect.DeepEqual(got.RegisterPolicy.TemporaryStatusCodes, []int{480, 503}) ||
 		!reflect.DeepEqual(got.RegisterPolicy.ForbiddenStatusCodes, []int{403}) ||
 		!reflect.DeepEqual(got.RegisterPolicy.InitialRejectFallbackStatusCodes, []int{400, 403}) ||
@@ -97,10 +99,10 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 		t.Fatalf("REGISTER failure policy not propagated: %#v", got)
 	}
 	if got.ContactAccessType != "wlan1" || got.ContactUserMode != "uuid" || got.ExpiresSeconds != 600000 || got.RegisterRouteMode != "omit" {
-		t.Fatalf("Vodafone register shape not propagated: %#v", got)
+		t.Fatalf("carrier register shape not propagated: %#v", got)
 	}
-	if !got.IncludePANIAuthenticated {
-		t.Fatalf("Vodafone register phase/security flags not propagated: %#v", got)
+	if !got.IncludePANIOnBootstrap {
+		t.Fatalf("carrier register phase/security flags not propagated: %#v", got)
 	}
 	if got.LocalPort < 49152 || got.LocalPort > 65535 {
 		t.Fatalf("initial SIP local port = %d", got.LocalPort)
@@ -148,7 +150,7 @@ func TestApplyRegistrarCandidatesFromTransportUsesDiscoveredSet(t *testing.T) {
 	}
 }
 
-func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
+func TestDefaultIMSServiceForStartUsesCarrierNeutralRegisterProfile(t *testing.T) {
 	oldFactory := newSIPTransportForStart
 	t.Cleanup(func() { newSIPTransportForStart = oldFactory })
 
@@ -171,9 +173,9 @@ func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
 			IMPU:   "sip:262022617582708@ims.mnc002.mcc262.3gppnetwork.org",
 		},
 		EffectiveCarrier: carrier.EffectiveCarrierConfig{
-			IMSRegisterTemplate: carrier.IMSRegisterTemplate{
-				SMSRoutingMethod: "ip_sm_gw",
-				SMSRoutingGW:     "sip:sms-gw.example.net",
+			IMSRegister: carrier.IMSRegisterOverrides{
+				SMSRoutingMethod: testPtr("ip_sm_gw"),
+				SMSRoutingGW:     testPtr("sip:sms-gw.example.net"),
 			},
 		},
 	}
@@ -186,24 +188,23 @@ func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
 		t.Fatalf("defaultIMSServiceForStart: %v", err)
 	}
 
-	if got.SupportedHeader != "path, sec-agree" || got.ContactAccessType != "wlan1" || got.ContactUserMode != "uuid" {
-		t.Fatalf("unpreset REGISTER identity shape = %#v", got)
+	if got.SupportedHeader != "protected,sec-agree" || got.ContactAccessType != "IEEE-802.11" || got.ContactUserMode != "" {
+		t.Fatalf("neutral REGISTER identity shape = %#v", got)
 	}
-	if got.ExpiresSeconds != 600000 || got.RegisterRouteMode != "omit" {
-		t.Fatalf("unpreset REGISTER transaction shape = %#v", got)
+	if got.ExpiresSeconds != 3600 || got.RegisterRouteMode != "" {
+		t.Fatalf("neutral REGISTER transaction shape = %#v", got)
 	}
-	if !got.IncludePANIAuthenticated || !got.UsePlainDigestPlaceholder {
-		t.Fatalf("unpreset REGISTER phase/security flags = %#v", got)
+	if got.IncludePANIOnBootstrap || got.UsePlainDigestPlaceholder || got.StrictSecurityServerOffer == nil || !*got.StrictSecurityServerOffer {
+		t.Fatalf("neutral REGISTER phase/security flags = %#v", got)
 	}
 	if got.SMSRoutingMethod != "ip_sm_gw" || got.SMSRoutingGW != "sip:sms-gw.example.net" {
-		t.Fatalf("unpreset SMS routing override = %#v", got)
+		t.Fatalf("neutral SMS routing override = %#v", got)
 	}
-	wantIMEI := ims.GenerateStableIMEI("262022617582708", "867435051081768", "")
-	if got.IMEI != wantIMEI || got.IMEI[:8] != "86743505" {
-		t.Fatalf("unpreset stable IMEI = %q want %q", got.IMEI, wantIMEI)
+	if got.IMEI != "867435051081768" {
+		t.Fatalf("neutral profile changed the real device IMEI: %q", got.IMEI)
 	}
 	if got.LocalPort < 49152 || got.LocalPort > 65535 {
-		t.Fatalf("unpreset initial SIP local port = %d", got.LocalPort)
+		t.Fatalf("neutral initial SIP local port = %d", got.LocalPort)
 	}
 }
 

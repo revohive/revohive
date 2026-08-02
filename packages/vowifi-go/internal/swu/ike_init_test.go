@@ -96,11 +96,9 @@ func TestBuildIKESAInitPacket(t *testing.T) {
 	}
 }
 
-// TestDefaultIKEProposalsMatchBinary locks in the no-preset default proposal set
-// to the exact 4 proposals the official binary emits (docs/vowifi-official.pcap
-// frame 51): DH groups 14, 2, 2, 2 — i.e. group 2 (modp1024) is offered, which a
-// Telekom-class ePDG mandates. Regression guard for the connection failure.
-func TestDefaultIKEProposalsMatchBinary(t *testing.T) {
+// TestDefaultIKEProposalsAreCarrierNeutral locks in the common compatibility
+// set and its preference order. Carrier presets contain only proven deltas.
+func TestDefaultIKEProposalsAreCarrierNeutral(t *testing.T) {
 	sa, err := ikev2.CreateMultiProposalIKE(DefaultIKEProposals...)
 	if err != nil {
 		t.Fatalf("CreateMultiProposalIKE: %v", err)
@@ -122,11 +120,9 @@ func TestDefaultIKEProposalsMatchBinary(t *testing.T) {
 	}
 }
 
-// TestDefaultESPProposalsMatchBinary locks in the no-preset Child SA proposal
-// set from the binary's CreateMultiProposalESP default branch (0x12ee760). The
-// real Telekom/O2 ePDG rejected the old single ESP-CBC/SHA256 proposal with
-// NO_PROPOSAL_CHOSEN before EAP.
-func TestDefaultESPProposalsMatchBinary(t *testing.T) {
+// TestDefaultESPProposalsAreCarrierNeutral locks in the common Child SA
+// compatibility set and its preference order.
+func TestDefaultESPProposalsAreCarrierNeutral(t *testing.T) {
 	sa, err := buildESPProposalsWithSPI(0x01020304, DefaultESPProposals)
 	if err != nil {
 		t.Fatalf("buildESPProposalsWithSPI: %v", err)

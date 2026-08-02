@@ -18,7 +18,6 @@ const (
 )
 
 type RegisterPolicy struct {
-	ID                               string
 	TemporaryStatusCodes             []int
 	ForbiddenStatusCodes             []int
 	InitialRejectFallbackStatusCodes []int
@@ -51,7 +50,7 @@ type SIPMessageConfig struct {
 	ContactParamOrder           []string
 	ExpiresSeconds              int
 	RegisterRouteMode           string
-	IncludePANIAuthenticated    bool
+	IncludePANIOnBootstrap      bool
 	SecAgreeMode                string
 	UsePlainDigestPlaceholder   bool
 	StrictSecurityServerOffer   *bool
@@ -197,10 +196,7 @@ func (s *Service) imeiForSIPInstance() string {
 	if strings.TrimSpace(s.imei) != "" {
 		return strings.TrimSpace(s.imei)
 	}
-	if s.deviceModel != "" {
-		return GenerateRandomIMEIForModel(s.deviceModel)
-	}
-	return ""
+	return GenerateStableIMEI(s.imsi, "", s.deviceModel)
 }
 
 func (s *Service) pAccessNetworkInfo() string {

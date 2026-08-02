@@ -15,25 +15,13 @@ func TestBuildIPSec3GPPPolicyHonorsStrictSecurityServerOffer(t *testing.T) {
 		IK: bytes.Repeat([]byte{0xb2}, 16),
 	}
 
-	t.Run("strict", func(t *testing.T) {
-		strict := true
-		svc := NewService(Config{SIP: SIPMessageConfig{
-			LocalHost:                 "192.0.2.10",
-			RemoteAddr:                "198.51.100.20:5060",
-			StrictSecurityServerOffer: &strict,
-		}})
-		if _, err := svc.buildIPSec3GPPPolicy(auth, server, proposal); err == nil {
-			t.Fatal("strict policy accepted an unadvertised Security-Server algorithm pair")
-		}
-	})
-
-	permissive := false
+	strict := true
 	for _, tc := range []struct {
 		name   string
 		strict *bool
 	}{
-		{name: "unset defaults permissive"},
-		{name: "explicit permissive", strict: &permissive},
+		{name: "default is strict"},
+		{name: "explicit strict", strict: &strict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := NewService(Config{SIP: SIPMessageConfig{
@@ -41,16 +29,26 @@ func TestBuildIPSec3GPPPolicyHonorsStrictSecurityServerOffer(t *testing.T) {
 				RemoteAddr:                "198.51.100.20:5060",
 				StrictSecurityServerOffer: tc.strict,
 			}})
-			policy, err := svc.buildIPSec3GPPPolicy(auth, server, proposal)
-			if err != nil {
-				t.Fatalf("buildIPSec3GPPPolicy: %v", err)
-			}
-			if policy.FlowC.AuthAlg != "hmac-md5-96" || policy.FlowC.EncAlg != "null" {
-				t.Fatalf("flow-c algorithms = %+v", policy.FlowC)
-			}
-			if policy.FlowC.LocalPort != 5062 || policy.FlowS.LocalPort != 5064 {
-				t.Fatalf("policy lost advertised client ports: flow-c=%+v flow-s=%+v", policy.FlowC, policy.FlowS)
+			if _, err := svc.buildIPSec3GPPPolicy(auth, server, proposal); err == nil {
+				t.Fatal("strict policy accepted an unadvertised Security-Server algorithm pair")
 			}
 		})
+	}
+
+	permissive := false
+	svc := NewService(Config{SIP: SIPMessageConfig{
+		LocalHost:                 "192.0.2.10",
+		RemoteAddr:                "198.51.100.20:5060",
+		StrictSecurityServerOffer: &permissive,
+	}})
+	policy, err := svc.buildIPSec3GPPPolicy(auth, server, proposal)
+	if err != nil {
+		t.Fatalf("explicit compatibility override: %v", err)
+	}
+	if policy.FlowC.AuthAlg != "hmac-md5-96" || policy.FlowC.EncAlg != "null" {
+		t.Fatalf("flow-c algorithms = %+v", policy.FlowC)
+	}
+	if policy.FlowC.LocalPort != 5062 || policy.FlowS.LocalPort != 5064 {
+		t.Fatalf("policy lost advertised client ports: flow-c=%+v flow-s=%+v", policy.FlowC, policy.FlowS)
 	}
 }

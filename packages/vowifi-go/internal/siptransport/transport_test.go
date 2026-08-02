@@ -267,8 +267,21 @@ func TestSingleConnListenerSignalsReadyAfterConnectionRegistration(t *testing.T)
 func TestSIPNetworkTransportClassifiesPreflightFailureAsNotSent(t *testing.T) {
 	tx := &SIPNetworkTransport{}
 	req := sip.NewRequest(sip.MESSAGE, sip.Uri{Scheme: "sip", Host: "ims.example"})
-	if _, err := tx.Do(context.Background(), req); !errors.Is(err, ErrSIPRequestNotSent) {
-		t.Fatalf("Do error=%v want ErrSIPRequestNotSent", err)
+	if _, err := tx.Do(context.Background(), req); !errors.Is(err, ErrSIPRequestNotSent) || !errors.Is(err, ErrNoSIPTransport) {
+		t.Fatalf("Do error=%v want ErrSIPRequestNotSent and ErrNoSIPTransport", err)
+	}
+}
+
+func TestOuterCounterDelta(t *testing.T) {
+	if got, ok := outerCounterDelta(
+		map[string]any{"sent_esp": uint64(10)},
+		map[string]any{"sent_esp": uint64(13)},
+		"sent_esp",
+	); !ok || got != 3 {
+		t.Fatalf("outerCounterDelta=%d, %v want 3, true", got, ok)
+	}
+	if _, ok := outerCounterDelta(nil, map[string]any{"sent_esp": uint64(3)}, "sent_esp"); ok {
+		t.Fatal("outerCounterDelta reported a delta without a baseline")
 	}
 }
 

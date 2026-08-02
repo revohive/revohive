@@ -21,7 +21,6 @@ var defaultInitialRejectFallbackStatusCodes = []int{
 }
 
 func cloneRegisterPolicy(in RegisterPolicy) RegisterPolicy {
-	in.ID = strings.TrimSpace(in.ID)
 	in.TemporaryStatusCodes = append([]int(nil), in.TemporaryStatusCodes...)
 	in.ForbiddenStatusCodes = append([]int(nil), in.ForbiddenStatusCodes...)
 	in.InitialRejectFallbackStatusCodes = append([]int(nil), in.InitialRejectFallbackStatusCodes...)

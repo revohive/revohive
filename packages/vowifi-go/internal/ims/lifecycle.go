@@ -3,6 +3,7 @@ package ims
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"time"
 
@@ -11,8 +12,11 @@ import (
 )
 
 const (
-	defaultRegisterRetryInterval = 30 * time.Second
-	defaultDeregisterTimeout     = 5 * time.Second
+	defaultRegisterRetryInterval  = 30 * time.Second
+	defaultDeregisterTimeout      = 8 * time.Second
+	deregisterFirstAttemptTimeout = 3500 * time.Millisecond
+	deregisterRetryDelay          = 250 * time.Millisecond
+	deregisterMaxAttempts         = 2
 )
 
 func (s *Service) Start(ctx context.Context) error {
@@ -135,13 +139,14 @@ func (s *Service) shutdown(ctx context.Context, deregister bool) error {
 			timeout = defaultDeregisterTimeout
 		}
 		deregisterCtx, cancelDeregister := context.WithTimeout(ctx, timeout)
-		deregisterErr = s.deregister(deregisterCtx)
+		deregisterErr = s.deregisterWithRetry(deregisterCtx)
 		cancelDeregister()
 		if deregisterErr != nil {
 			s.logger.Warn("IMS 主动去注册失败，网络注册可能残留",
 				zap.String("trace_id", s.traceID),
 				zap.String("device_id", s.deviceID),
 				zap.Duration("timeout", timeout),
+				zap.String("outcome", deregisterFailureOutcome(deregisterErr)),
 				zap.Error(deregisterErr),
 			)
 		}
@@ -159,6 +164,84 @@ func (s *Service) shutdown(ctx context.Context, deregister bool) error {
 	}
 	cleanupErr = errors.Join(cleanupErr, s.closeIPSec3GPP())
 	return errors.Join(deregisterErr, cleanupErr)
+}
+
+func (s *Service) deregisterWithRetry(ctx context.Context) error {
+	firstCtx, cancelFirst := context.WithTimeout(ctx, deregisterFirstAttemptTimeout)
+	firstErr := s.deregister(firstCtx)
+	cancelFirst()
+	if firstErr == nil || !shouldRetryDeregister(ctx, firstErr) {
+		return firstErr
+	}
+
+	remaining := contextRemaining(ctx)
+	s.logger.Warn("IMS 主动去注册请求未发送，将重试",
+		zap.String("trace_id", s.traceID),
+		zap.String("device_id", s.deviceID),
+		zap.Int("attempt", 1),
+		zap.Int("max_attempts", deregisterMaxAttempts),
+		zap.Duration("retry_in", deregisterRetryDelay),
+		zap.Duration("remaining_budget", remaining),
+		zap.Error(firstErr),
+	)
+
+	timer := time.NewTimer(deregisterRetryDelay)
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return errors.Join(firstErr, ctx.Err())
+	}
+
+	secondErr := s.deregister(ctx)
+	if secondErr == nil {
+		s.logger.Info("IMS 主动去注册重试成功",
+			zap.String("trace_id", s.traceID),
+			zap.String("device_id", s.deviceID),
+			zap.Int("attempt", deregisterMaxAttempts),
+		)
+	}
+	return secondErr
+}
+
+func shouldRetryDeregister(ctx context.Context, err error) bool {
+	if err == nil || ctx == nil || ctx.Err() != nil || !errors.Is(err, ErrSIPRequestNotSent) {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, net.ErrClosed) &&
+		!errors.Is(err, ErrNoSIPTransport)
+}
+
+func deregisterFailureOutcome(err error) string {
+	if errors.Is(err, ErrSIPRequestNotSent) {
+		return "not_sent"
+	}
+	var responseErr *RegisterResponseError
+	if errors.As(err, &responseErr) {
+		return "response_rejected"
+	}
+	return "outcome_unknown"
+}
+
+func contextRemaining(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	remaining := time.Until(deadline)
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
 }
 
 func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Duration, done chan struct{}) {

@@ -26,6 +26,10 @@ const (
 
 type InboundHandler = func(context.Context, *sip.Request) (*sip.Response, error)
 
+type outerTransportStatsProvider interface {
+	OuterTransportStats() map[string]any
+}
+
 type SIPNetworkTransportConfig struct {
 	UserAgent                  string
 	LocalHost                  string
@@ -61,6 +65,7 @@ type SIPNetworkTransport struct {
 	timeout                    time.Duration
 	protectedTCPConnectTimeout time.Duration
 	sipDump                    *sipDiagnosticLogger
+	outerStats                 outerTransportStatsProvider
 
 	mu                      sync.RWMutex
 	installMu               sync.Mutex
@@ -245,6 +250,9 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		serverFlows:                make(map[uint64]*serverFlowConn),
 		logger:                     logger,
 	}
+	if provider, ok := cfg.InnerPacketEndpoint.(outerTransportStatsProvider); ok {
+		t.outerStats = provider
+	}
 	return t, nil
 }
 
@@ -270,10 +278,10 @@ func (t *SIPNetworkTransport) Do(ctx context.Context, req *sip.Request) (*sip.Re
 		return nil, sipRequestNotSent(net.ErrClosed)
 	}
 	if !started {
-		return nil, sipRequestNotSent(errors.New("IMS SIP network transport is not started"))
+		return nil, sipRequestNotSent(fmt.Errorf("%w: IMS SIP network transport is not started", ErrNoSIPTransport))
 	}
 	if !strings.EqualFold(req.Transport(), network) {
-		return nil, sipRequestNotSent(fmt.Errorf("IMS SIP request transport %q does not match active %s path", req.Transport(), network))
+		return nil, sipRequestNotSent(fmt.Errorf("%w: IMS SIP request transport %q does not match active %s path", ErrNoSIPTransport, req.Transport(), network))
 	}
 	if installed && strings.EqualFold(network, "tcp") {
 		if err := t.ensureProtectedClientFlow(ctx); err != nil {

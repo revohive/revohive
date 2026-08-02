@@ -28,11 +28,12 @@ func sipPortFromAddr(raw string) int {
 
 func (t *SIPNetworkTransport) openProtectedClientFlow(ctx context.Context, localPort, remotePort int) (*protectedClientFlow, error) {
 	statsBefore := t.NetworkStats()
+	outerBefore := t.outerTransportSnapshot()
 	startedAt := time.Now()
 	conn, err := t.dialProtectedClientFlow(ctx, localPort, remotePort)
 	if err != nil {
 		stats := t.NetworkStats()
-		t.logger.Warn("IMS protected client TCP flow 建立失败",
+		fields := []zap.Field{
 			zap.String("local", (&net.TCPAddr{IP: t.localIP, Port: localPort}).String()),
 			zap.String("remote", (&net.TCPAddr{IP: t.remoteIP, Port: remotePort}).String()),
 			zap.Duration("connect_timeout", t.protectedTCPConnectTimeout),
@@ -42,7 +43,17 @@ func (t *SIPNetworkTransport) openProtectedClientFlow(ctx context.Context, local
 			zap.Uint64("attempt_outbound_errors", stats.OutboundErrors-statsBefore.OutboundErrors),
 			zap.Uint64("attempt_inbound_errors", stats.InboundErrors-statsBefore.InboundErrors),
 			zap.Error(err),
-		)
+		}
+		if outerAfter := t.outerTransportSnapshot(); outerAfter != nil {
+			fields = append(fields, zap.Any("outer_transport", outerAfter))
+			if delta, ok := outerCounterDelta(outerBefore, outerAfter, "sent_esp"); ok {
+				fields = append(fields, zap.Uint64("attempt_outer_sent_esp", delta))
+			}
+			if delta, ok := outerCounterDelta(outerBefore, outerAfter, "received_esp"); ok {
+				fields = append(fields, zap.Uint64("attempt_outer_received_esp", delta))
+			}
+		}
+		t.logger.Warn("IMS protected client TCP flow 建立失败", fields...)
 		return nil, err
 	}
 	if t.sipDump != nil {
@@ -83,6 +94,22 @@ func (t *SIPNetworkTransport) openProtectedClientFlow(ctx context.Context, local
 		zap.Duration("tcp_keepalive_period", sipTCPKeepalivePeriod),
 	)
 	return flow, nil
+}
+
+func (t *SIPNetworkTransport) outerTransportSnapshot() map[string]any {
+	if t == nil || t.outerStats == nil {
+		return nil
+	}
+	return t.outerStats.OuterTransportStats()
+}
+
+func outerCounterDelta(before, after map[string]any, key string) (uint64, bool) {
+	beforeValue, beforeOK := before[key].(uint64)
+	afterValue, ok := after[key].(uint64)
+	if !beforeOK || !ok || afterValue < beforeValue {
+		return 0, false
+	}
+	return afterValue - beforeValue, true
 }
 
 func (t *SIPNetworkTransport) dialProtectedClientFlow(ctx context.Context, localPort, remotePort int) (net.Conn, error) {
@@ -150,7 +177,7 @@ func (t *SIPNetworkTransport) ensureProtectedClientFlow(ctx context.Context) err
 		return net.ErrClosed
 	}
 	if !installed {
-		return errors.New("IMS SIP IPsec3GPP policy unavailable")
+		return fmt.Errorf("%w: IMS SIP IPsec3GPP policy unavailable", ErrNoSIPTransport)
 	}
 	if flow != nil && !flow.Ended() {
 		return nil
@@ -169,7 +196,7 @@ func (t *SIPNetworkTransport) ensureProtectedClientFlow(ctx context.Context) err
 		return net.ErrClosed
 	}
 	if !installed || localPort == 0 || remotePort == 0 {
-		return errors.New("IMS SIP IPsec3GPP policy unavailable")
+		return fmt.Errorf("%w: IMS SIP IPsec3GPP policy unavailable", ErrNoSIPTransport)
 	}
 	if flow != nil && !flow.Ended() {
 		return nil

@@ -1,9 +1,11 @@
 package carrier
 
 import (
+	"bytes"
 	_ "embed"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -22,10 +24,8 @@ type EffectiveCarrierConfigInput struct {
 }
 
 type E911Policy struct {
-	Enabled            bool   `yaml:"enabled"`
-	Provider           string `yaml:"provider"`
-	EntitlementURL     string `yaml:"entitlement_url"`
-	WebsheetHostPolicy string `yaml:"websheet_host_policy"`
+	Enabled  bool
+	Provider string
 }
 
 type IPSec3GPPSecurityMechanism struct {
@@ -35,54 +35,100 @@ type IPSec3GPPSecurityMechanism struct {
 	Mode string `yaml:"mode"`
 }
 
-type IMSRegisterPolicy struct {
-	ID                               string `yaml:"id"`
-	TemporaryStatusCodes             []int  `yaml:"temporary_status_codes"`
-	ForbiddenStatusCodes             []int  `yaml:"forbidden_status_codes"`
-	InitialRejectFallbackStatusCodes []int  `yaml:"initial_reject_fallback_status_codes"`
-	TemporaryRetrySeconds            int    `yaml:"temporary_retry_seconds"`
+// IMSRegisterPolicyOverrides contains only carrier-specific deviations from the
+// common REGISTER retry policy. Nil slices and pointers mean "use the common
+// default"; an explicitly empty slice or zero value clears an earlier override.
+type IMSRegisterPolicyOverrides struct {
+	TemporaryStatusCodes             []int `yaml:"temporary_status_codes"`
+	ForbiddenStatusCodes             []int `yaml:"forbidden_status_codes"`
+	InitialRejectFallbackStatusCodes []int `yaml:"initial_reject_fallback_status_codes"`
+	TemporaryRetrySeconds            *int  `yaml:"temporary_retry_seconds"`
 }
 
-type IMSRegisterTemplate struct {
-	ID                          string                       `yaml:"id"`
-	SupportedHeader             string                       `yaml:"supported_header"`
-	AllowHeader                 string                       `yaml:"allow_header"`
-	ICSIRef                     string                       `yaml:"icsi_ref"`
-	SMSRoutingMethod            string                       `yaml:"sms_routing_method"`
-	SMSRoutingGW                string                       `yaml:"sms_routing_gw"`
-	ContactAccessType           string                       `yaml:"contact_access_type"`
-	ContactUserMode             string                       `yaml:"contact_user_mode"`
-	ExpiresSeconds              int                          `yaml:"expires_seconds"`
-	RegisterRouteMode           string                       `yaml:"register_route_mode"`
-	SecAgreeMode                string                       `yaml:"sec_agree_mode"`
+func (o IMSRegisterPolicyOverrides) HasOverrides() bool {
+	return o.TemporaryStatusCodes != nil || o.ForbiddenStatusCodes != nil ||
+		o.InitialRejectFallbackStatusCodes != nil || o.TemporaryRetrySeconds != nil
+}
+
+// IMSRegisterOverrides is a delta applied on top of the single common IMS
+// REGISTER profile. It deliberately has no ID: preset IDs are metadata and must
+// never select a second hidden set of defaults.
+type IMSRegisterOverrides struct {
+	SupportedHeader             *string                      `yaml:"supported_header"`
+	AllowHeader                 *string                      `yaml:"allow_header"`
+	ICSIRef                     *string                      `yaml:"icsi_ref"`
+	SMSRoutingMethod            *string                      `yaml:"sms_routing_method"`
+	SMSRoutingGW                *string                      `yaml:"sms_routing_gw"`
+	ContactAccessType           *string                      `yaml:"contact_access_type"`
+	ContactUserMode             *string                      `yaml:"contact_user_mode"`
+	ExpiresSeconds              *int                         `yaml:"expires_seconds"`
+	RegisterRouteMode           *string                      `yaml:"register_route_mode"`
+	SecAgreeMode                *string                      `yaml:"sec_agree_mode"`
 	SecurityClientMechanisms    []IPSec3GPPSecurityMechanism `yaml:"security_client_mechanisms"`
 	ContactParamOrder           []string                     `yaml:"contact_param_order"`
-	IncludePANIAuthenticated    bool                         `yaml:"include_pani_authenticated"`
-	EnableInitialRejectFallback bool                         `yaml:"enable_initial_reject_fallback"`
-	UsePlainDigestPlaceholder   bool                         `yaml:"use_plain_digest_placeholder"`
+	IncludePANIOnBootstrap      *bool                        `yaml:"include_pani_on_bootstrap"`
+	EnableInitialRejectFallback *bool                        `yaml:"enable_initial_reject_fallback"`
+	UsePlainDigestPlaceholder   *bool                        `yaml:"use_plain_digest_placeholder"`
 	StrictSecurityServerOffer   *bool                        `yaml:"strict_security_server_offer"`
-	RegisterPolicy              IMSRegisterPolicy            `yaml:"register_policy"`
+	RegisterPolicy              *IMSRegisterPolicyOverrides  `yaml:"register_policy"`
+}
+
+func (o IMSRegisterOverrides) HasOverrides() bool {
+	return o.SupportedHeader != nil || o.AllowHeader != nil || o.ICSIRef != nil ||
+		o.SMSRoutingMethod != nil || o.SMSRoutingGW != nil || o.ContactAccessType != nil ||
+		o.ContactUserMode != nil || o.ExpiresSeconds != nil || o.RegisterRouteMode != nil ||
+		o.SecAgreeMode != nil || o.SecurityClientMechanisms != nil || o.ContactParamOrder != nil ||
+		o.IncludePANIOnBootstrap != nil || o.EnableInitialRejectFallback != nil ||
+		o.UsePlainDigestPlaceholder != nil || o.StrictSecurityServerOffer != nil ||
+		(o.RegisterPolicy != nil && o.RegisterPolicy.HasOverrides())
 }
 
 type EffectiveCarrierConfig struct {
-	MCC                   string              `yaml:"mcc"`
-	MNC                   string              `yaml:"mnc"`
-	PresetID              string              `yaml:"id"`
-	E911                  E911Policy          `yaml:"e911"`
-	CustomEPDG            string              `yaml:"custom_epdg"`
-	APN                   string              `yaml:"apn"`
-	IPStack               string              `yaml:"ip_stack"`
-	AKAChallengeMode      string              `yaml:"aka_challenge_mode"`
-	IMSIdentitySource     string              `yaml:"ims_identity_source"`
-	IMSDomain             string              `yaml:"ims_domain"`
-	IMSRealm              string              `yaml:"ims_realm"`
-	DeviceModel           string              `yaml:"device_model"`
-	DPDIntervalSeconds    int                 `yaml:"dpd_interval_seconds"`
-	NATKeepaliveSeconds   int                 `yaml:"nat_keepalive_seconds"`
-	ReauthIntervalSeconds int                 `yaml:"reauth_interval_seconds"`
-	IKEProposals          []string            `yaml:"ike_proposals"`
-	ESPProposals          []string            `yaml:"esp_proposals"`
-	IMSRegisterTemplate   IMSRegisterTemplate `yaml:"ims_register_template"`
+	MCC                   string
+	MNC                   string
+	PresetID              string
+	E911                  E911Policy
+	CustomEPDG            string
+	APN                   string
+	IPStack               string
+	AKAChallengeMode      string
+	IMSIdentitySource     string
+	IMSDomain             string
+	DeviceModel           string
+	DPDIntervalSeconds    int
+	NATKeepaliveSeconds   int
+	ReauthIntervalSeconds int
+	IKEProposals          []string
+	ESPProposals          []string
+	IMSRegister           IMSRegisterOverrides
+}
+
+type e911PolicyPatch struct {
+	Enabled  *bool   `yaml:"enabled"`
+	Provider *string `yaml:"provider"`
+}
+
+// carrierPreset is the presence-aware YAML shape. It is intentionally distinct
+// from EffectiveCarrierConfig: presets are partial patches, while runtime code
+// consumes concrete effective values.
+type carrierPreset struct {
+	MCC                   string                `yaml:"mcc"`
+	MNC                   string                `yaml:"mnc"`
+	ID                    *string               `yaml:"id"`
+	E911                  *e911PolicyPatch      `yaml:"e911"`
+	CustomEPDG            *string               `yaml:"custom_epdg"`
+	APN                   *string               `yaml:"apn"`
+	IPStack               *string               `yaml:"ip_stack"`
+	AKAChallengeMode      *string               `yaml:"aka_challenge_mode"`
+	IMSIdentitySource     *string               `yaml:"ims_identity_source"`
+	IMSDomain             *string               `yaml:"ims_domain"`
+	DeviceModel           *string               `yaml:"device_model"`
+	DPDIntervalSeconds    *int                  `yaml:"dpd_interval_seconds"`
+	NATKeepaliveSeconds   *int                  `yaml:"nat_keepalive_seconds"`
+	ReauthIntervalSeconds *int                  `yaml:"reauth_interval_seconds"`
+	IKEProposals          []string              `yaml:"ike_proposals"`
+	ESPProposals          []string              `yaml:"esp_proposals"`
+	IMSRegister           *IMSRegisterOverrides `yaml:"ims_register"`
 }
 
 type LoadResult struct {
@@ -92,17 +138,17 @@ type LoadResult struct {
 }
 
 type carrierRegistryFile struct {
-	Presets          []EffectiveCarrierConfig          `yaml:"presets"`
-	CarrierOverrides map[string]EffectiveCarrierConfig `yaml:"carrier_overrides"`
+	Presets          *[]carrierPreset          `yaml:"presets"`
+	CarrierOverrides *map[string]carrierPreset `yaml:"carrier_overrides"`
 }
 
 var (
 	builtinOnce    sync.Once
-	builtinPresets map[string]EffectiveCarrierConfig
+	builtinPresets map[string]carrierPreset
 	builtinErr     error
 
 	overridesMu     sync.RWMutex
-	overridePresets map[string]EffectiveCarrierConfig
+	overridePresets map[string]carrierPreset
 	overrideLoaded  int
 )
 
@@ -115,17 +161,19 @@ func ResolveEffectiveCarrierConfig(in EffectiveCarrierConfigInput) EffectiveCarr
 		MCC: mcc,
 		MNC: mnc,
 	}
-	if presets, err := loadBuiltinPresets(); err == nil {
-		if preset, ok := presets[key]; ok {
-			cfg = cloneConfig(preset)
-		}
+	presets, err := loadBuiltinPresets()
+	if err != nil {
+		panic(err)
+	}
+	if preset, ok := presets[key]; ok {
+		applyCarrierPreset(&cfg, preset)
 	}
 
 	overridesMu.RLock()
 	override, ok := overridePresets[key]
 	overridesMu.RUnlock()
 	if ok {
-		cfg.MergeFromPreset(override)
+		applyCarrierPreset(&cfg, override)
 	}
 
 	cfg.MCC = mcc
@@ -170,58 +218,6 @@ func ClearCarrierOverrides() {
 	overridesMu.Unlock()
 }
 
-func (c *EffectiveCarrierConfig) MergeFromPreset(p EffectiveCarrierConfig) {
-	if c == nil {
-		return
-	}
-	if p.PresetID != "" {
-		c.PresetID = p.PresetID
-	}
-	if hasE911Policy(p.E911) {
-		c.E911 = p.E911
-	}
-	if p.CustomEPDG != "" {
-		c.CustomEPDG = p.CustomEPDG
-	}
-	if p.APN != "" {
-		c.APN = p.APN
-	}
-	if p.IPStack != "" {
-		c.IPStack = p.IPStack
-	}
-	if p.AKAChallengeMode != "" {
-		c.AKAChallengeMode = p.AKAChallengeMode
-	}
-	if p.IMSIdentitySource != "" {
-		c.IMSIdentitySource = p.IMSIdentitySource
-	}
-	if p.IMSDomain != "" {
-		c.IMSDomain = p.IMSDomain
-	}
-	if p.IMSRealm != "" {
-		c.IMSRealm = p.IMSRealm
-	}
-	if p.DeviceModel != "" {
-		c.DeviceModel = p.DeviceModel
-	}
-	if p.DPDIntervalSeconds != 0 {
-		c.DPDIntervalSeconds = p.DPDIntervalSeconds
-	}
-	if p.NATKeepaliveSeconds != 0 {
-		c.NATKeepaliveSeconds = p.NATKeepaliveSeconds
-	}
-	if p.ReauthIntervalSeconds != 0 {
-		c.ReauthIntervalSeconds = p.ReauthIntervalSeconds
-	}
-	if len(p.IKEProposals) > 0 {
-		c.IKEProposals = append([]string(nil), p.IKEProposals...)
-	}
-	if len(p.ESPProposals) > 0 {
-		c.ESPProposals = append([]string(nil), p.ESPProposals...)
-	}
-	mergeIMSRegisterTemplate(&c.IMSRegisterTemplate, p.IMSRegisterTemplate)
-}
-
 func IsVoWiFiBlockedMCC(mcc string) bool {
 	switch normalizeMCC(mcc) {
 	case "460":
@@ -252,71 +248,112 @@ func IsVoWiFiPolicyBlockedError(err error) bool {
 	return errors.As(err, &target)
 }
 
-func loadBuiltinPresets() (map[string]EffectiveCarrierConfig, error) {
+func loadBuiltinPresets() (map[string]carrierPreset, error) {
 	builtinOnce.Do(func() {
 		var file carrierRegistryFile
-		if err := yaml.Unmarshal(builtinPresetsYAML, &file); err != nil {
+		if err := decodeCarrierRegistry(builtinPresetsYAML, &file); err != nil {
 			builtinErr = fmt.Errorf("parse embedded carrier presets: %w", err)
 			return
 		}
-		builtinPresets = presetsFromList(file.Presets)
+		if file.CarrierOverrides != nil {
+			builtinErr = errors.New("parse embedded carrier presets: carrier_overrides is not allowed")
+			return
+		}
+		if file.Presets == nil {
+			builtinErr = errors.New("parse embedded carrier presets: presets root is required")
+			return
+		}
+		builtinPresets, builtinErr = presetsFromList(*file.Presets)
 	})
 	return builtinPresets, builtinErr
 }
 
-func parseOverridePresets(body []byte) (map[string]EffectiveCarrierConfig, int, error) {
+func parseOverridePresets(body []byte) (map[string]carrierPreset, int, error) {
 	var file carrierRegistryFile
-	if err := yaml.Unmarshal(body, &file); err != nil {
+	if err := decodeCarrierRegistry(body, &file); err != nil {
 		return nil, 0, err
 	}
-	// Overrides are expressed exclusively under the `carrier_overrides:` map
-	// (PLMN key -> partial EffectiveCarrierConfig). A `presets:` list in an
-	// override file is not honored; it is the shape of the embedded registry,
-	// not of user overrides. Mirrors the reference binary.
-	presets := make(map[string]EffectiveCarrierConfig, len(file.CarrierOverrides))
-	for key, preset := range file.CarrierOverrides {
-		mcc, mnc := preset.MCC, preset.MNC
-		if mcc == "" || mnc == "" {
-			kmcc, kmnc := parseCarrierKey(key)
-			if mcc == "" {
-				mcc = kmcc
-			}
-			if mnc == "" {
-				mnc = kmnc
-			}
+	if file.Presets != nil {
+		return nil, 0, errors.New("presets is not allowed in carrier override files; use carrier_overrides")
+	}
+	if file.CarrierOverrides == nil {
+		return nil, 0, nil
+	}
+	presets := make(map[string]carrierPreset, len(*file.CarrierOverrides))
+	for key, preset := range *file.CarrierOverrides {
+		kmcc, kmnc := parseCarrierKey(key)
+		if kmcc == "" || kmnc == "" {
+			return nil, 0, fmt.Errorf("invalid carrier override key %q", key)
 		}
-		preset.MCC = mcc
-		preset.MNC = mnc
-		addPreset(presets, preset)
+		mcc, mnc := normalizeMCC(preset.MCC), normalizeMNC(preset.MNC)
+		if mcc != "" && mcc != kmcc {
+			return nil, 0, fmt.Errorf("carrier override %q MCC %q does not match key", key, preset.MCC)
+		}
+		if mnc != "" && mnc != kmnc {
+			return nil, 0, fmt.Errorf("carrier override %q MNC %q does not match key", key, preset.MNC)
+		}
+		preset.MCC = kmcc
+		preset.MNC = kmnc
+		if err := addPreset(presets, preset, false); err != nil {
+			return nil, 0, err
+		}
 	}
 	return presets, len(presets), nil
 }
 
-func presetsFromList(list []EffectiveCarrierConfig) map[string]EffectiveCarrierConfig {
-	out := make(map[string]EffectiveCarrierConfig, len(list))
-	for _, preset := range list {
-		addPreset(out, preset)
+func decodeCarrierRegistry(body []byte, out *carrierRegistryFile) error {
+	decoder := yaml.NewDecoder(bytes.NewReader(body))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(out); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
 	}
-	return out
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("multiple YAML documents are not allowed")
+		}
+		return err
+	}
+	return nil
 }
 
-func addPreset(out map[string]EffectiveCarrierConfig, preset EffectiveCarrierConfig) {
+func presetsFromList(list []carrierPreset) (map[string]carrierPreset, error) {
+	out := make(map[string]carrierPreset, len(list))
+	for _, preset := range list {
+		if err := addPreset(out, preset, true); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func addPreset(out map[string]carrierPreset, preset carrierPreset, requireID bool) error {
 	mcc := normalizeMCC(preset.MCC)
 	mnc := normalizeMNC(preset.MNC)
 	if mcc == "" || mnc == "" {
-		return
+		return fmt.Errorf("carrier preset requires MCC and MNC")
 	}
 	preset.MCC = mcc
 	preset.MNC = mnc
-	preset.IKEProposals = append([]string(nil), preset.IKEProposals...)
-	preset.ESPProposals = append([]string(nil), preset.ESPProposals...)
-	preset.IMSRegisterTemplate.SecurityClientMechanisms = append([]IPSec3GPPSecurityMechanism(nil), preset.IMSRegisterTemplate.SecurityClientMechanisms...)
-	preset.IMSRegisterTemplate.ContactParamOrder = append([]string(nil), preset.IMSRegisterTemplate.ContactParamOrder...)
-	preset.IMSRegisterTemplate.StrictSecurityServerOffer = cloneBool(preset.IMSRegisterTemplate.StrictSecurityServerOffer)
-	preset.IMSRegisterTemplate.RegisterPolicy.TemporaryStatusCodes = append([]int(nil), preset.IMSRegisterTemplate.RegisterPolicy.TemporaryStatusCodes...)
-	preset.IMSRegisterTemplate.RegisterPolicy.ForbiddenStatusCodes = append([]int(nil), preset.IMSRegisterTemplate.RegisterPolicy.ForbiddenStatusCodes...)
-	preset.IMSRegisterTemplate.RegisterPolicy.InitialRejectFallbackStatusCodes = append([]int(nil), preset.IMSRegisterTemplate.RegisterPolicy.InitialRejectFallbackStatusCodes...)
-	out[carrierKey(mcc, mnc)] = preset
+	if preset.ID != nil {
+		id := strings.TrimSpace(*preset.ID)
+		preset.ID = &id
+	}
+	if requireID && (preset.ID == nil || *preset.ID == "") {
+		return fmt.Errorf("carrier preset %s requires a non-empty id", carrierKey(mcc, mnc))
+	}
+	if requireID && !presetHasOverrides(preset) {
+		return fmt.Errorf("carrier preset %s has no carrier-specific overrides", carrierKey(mcc, mnc))
+	}
+	key := carrierKey(mcc, mnc)
+	if _, exists := out[key]; exists {
+		return fmt.Errorf("duplicate carrier preset %s", key)
+	}
+	out[key] = preset
+	return nil
 }
 
 func parseCarrierKey(key string) (string, string) {
@@ -379,100 +416,137 @@ func carrierKey(mcc, mnc string) string {
 	return mcc + "/" + mnc
 }
 
-func hasE911Policy(p E911Policy) bool {
-	return p.Enabled || p.Provider != "" || p.EntitlementURL != "" || p.WebsheetHostPolicy != ""
-}
-
-func mergeIMSRegisterTemplate(dst *IMSRegisterTemplate, src IMSRegisterTemplate) {
+func applyCarrierPreset(dst *EffectiveCarrierConfig, src carrierPreset) {
 	if dst == nil {
 		return
 	}
-	if src.ID != "" {
-		dst.ID = src.ID
+	if src.ID != nil {
+		dst.PresetID = strings.TrimSpace(*src.ID)
 	}
-	if src.SupportedHeader != "" {
-		dst.SupportedHeader = src.SupportedHeader
+	if src.E911 != nil {
+		if src.E911.Enabled != nil {
+			dst.E911.Enabled = *src.E911.Enabled
+		}
+		if src.E911.Provider != nil {
+			dst.E911.Provider = strings.TrimSpace(*src.E911.Provider)
+		}
 	}
-	if src.AllowHeader != "" {
-		dst.AllowHeader = src.AllowHeader
+	applyString(&dst.CustomEPDG, src.CustomEPDG)
+	applyString(&dst.APN, src.APN)
+	applyString(&dst.IPStack, src.IPStack)
+	applyString(&dst.AKAChallengeMode, src.AKAChallengeMode)
+	applyString(&dst.IMSIdentitySource, src.IMSIdentitySource)
+	applyString(&dst.IMSDomain, src.IMSDomain)
+	applyString(&dst.DeviceModel, src.DeviceModel)
+	applyInt(&dst.DPDIntervalSeconds, src.DPDIntervalSeconds)
+	applyInt(&dst.NATKeepaliveSeconds, src.NATKeepaliveSeconds)
+	applyInt(&dst.ReauthIntervalSeconds, src.ReauthIntervalSeconds)
+	if src.IKEProposals != nil {
+		dst.IKEProposals = cloneSlice(src.IKEProposals)
 	}
-	if src.ICSIRef != "" {
-		dst.ICSIRef = src.ICSIRef
+	if src.ESPProposals != nil {
+		dst.ESPProposals = cloneSlice(src.ESPProposals)
 	}
-	if src.SMSRoutingMethod != "" {
-		dst.SMSRoutingMethod = src.SMSRoutingMethod
+	if src.IMSRegister != nil {
+		mergeIMSRegisterOverrides(&dst.IMSRegister, *src.IMSRegister)
 	}
-	if src.SMSRoutingGW != "" {
-		dst.SMSRoutingGW = src.SMSRoutingGW
-	}
-	if src.ContactAccessType != "" {
-		dst.ContactAccessType = src.ContactAccessType
-	}
-	if src.ContactUserMode != "" {
-		dst.ContactUserMode = src.ContactUserMode
-	}
-	if src.ExpiresSeconds != 0 {
-		dst.ExpiresSeconds = src.ExpiresSeconds
-	}
-	if src.RegisterRouteMode != "" {
-		dst.RegisterRouteMode = src.RegisterRouteMode
-	}
-	if src.SecAgreeMode != "" {
-		dst.SecAgreeMode = src.SecAgreeMode
-	}
-	if len(src.SecurityClientMechanisms) > 0 {
-		dst.SecurityClientMechanisms = append([]IPSec3GPPSecurityMechanism(nil), src.SecurityClientMechanisms...)
-	}
-	if len(src.ContactParamOrder) > 0 {
-		dst.ContactParamOrder = append([]string(nil), src.ContactParamOrder...)
-	}
-	if src.IncludePANIAuthenticated {
-		dst.IncludePANIAuthenticated = true
-	}
-	if src.EnableInitialRejectFallback {
-		dst.EnableInitialRejectFallback = true
-	}
-	if src.UsePlainDigestPlaceholder {
-		dst.UsePlainDigestPlaceholder = true
-	}
-	if src.StrictSecurityServerOffer != nil {
-		dst.StrictSecurityServerOffer = cloneBool(src.StrictSecurityServerOffer)
-	}
-	mergeIMSRegisterPolicy(&dst.RegisterPolicy, src.RegisterPolicy)
 }
 
-func mergeIMSRegisterPolicy(dst *IMSRegisterPolicy, src IMSRegisterPolicy) {
+func mergeIMSRegisterOverrides(dst *IMSRegisterOverrides, src IMSRegisterOverrides) {
 	if dst == nil {
 		return
 	}
-	if src.ID != "" {
-		dst.ID = src.ID
+	applyStringPointer(&dst.SupportedHeader, src.SupportedHeader)
+	applyStringPointer(&dst.AllowHeader, src.AllowHeader)
+	applyStringPointer(&dst.ICSIRef, src.ICSIRef)
+	applyStringPointer(&dst.SMSRoutingMethod, src.SMSRoutingMethod)
+	applyStringPointer(&dst.SMSRoutingGW, src.SMSRoutingGW)
+	applyStringPointer(&dst.ContactAccessType, src.ContactAccessType)
+	applyStringPointer(&dst.ContactUserMode, src.ContactUserMode)
+	applyIntPointer(&dst.ExpiresSeconds, src.ExpiresSeconds)
+	applyStringPointer(&dst.RegisterRouteMode, src.RegisterRouteMode)
+	applyStringPointer(&dst.SecAgreeMode, src.SecAgreeMode)
+	if src.SecurityClientMechanisms != nil {
+		dst.SecurityClientMechanisms = cloneSlice(src.SecurityClientMechanisms)
 	}
-	if len(src.TemporaryStatusCodes) > 0 {
-		dst.TemporaryStatusCodes = append([]int(nil), src.TemporaryStatusCodes...)
+	if src.ContactParamOrder != nil {
+		dst.ContactParamOrder = cloneSlice(src.ContactParamOrder)
 	}
-	if len(src.ForbiddenStatusCodes) > 0 {
-		dst.ForbiddenStatusCodes = append([]int(nil), src.ForbiddenStatusCodes...)
-	}
-	if len(src.InitialRejectFallbackStatusCodes) > 0 {
-		dst.InitialRejectFallbackStatusCodes = append([]int(nil), src.InitialRejectFallbackStatusCodes...)
-	}
-	if src.TemporaryRetrySeconds != 0 {
-		dst.TemporaryRetrySeconds = src.TemporaryRetrySeconds
+	applyBoolPointer(&dst.IncludePANIOnBootstrap, src.IncludePANIOnBootstrap)
+	applyBoolPointer(&dst.EnableInitialRejectFallback, src.EnableInitialRejectFallback)
+	applyBoolPointer(&dst.UsePlainDigestPlaceholder, src.UsePlainDigestPlaceholder)
+	applyBoolPointer(&dst.StrictSecurityServerOffer, src.StrictSecurityServerOffer)
+	if src.RegisterPolicy != nil {
+		if dst.RegisterPolicy == nil {
+			dst.RegisterPolicy = &IMSRegisterPolicyOverrides{}
+		}
+		mergeIMSRegisterPolicyOverrides(dst.RegisterPolicy, *src.RegisterPolicy)
 	}
 }
 
-func cloneConfig(in EffectiveCarrierConfig) EffectiveCarrierConfig {
-	out := in
-	out.IKEProposals = append([]string(nil), in.IKEProposals...)
-	out.ESPProposals = append([]string(nil), in.ESPProposals...)
-	out.IMSRegisterTemplate.SecurityClientMechanisms = append([]IPSec3GPPSecurityMechanism(nil), in.IMSRegisterTemplate.SecurityClientMechanisms...)
-	out.IMSRegisterTemplate.ContactParamOrder = append([]string(nil), in.IMSRegisterTemplate.ContactParamOrder...)
-	out.IMSRegisterTemplate.StrictSecurityServerOffer = cloneBool(in.IMSRegisterTemplate.StrictSecurityServerOffer)
-	out.IMSRegisterTemplate.RegisterPolicy.TemporaryStatusCodes = append([]int(nil), in.IMSRegisterTemplate.RegisterPolicy.TemporaryStatusCodes...)
-	out.IMSRegisterTemplate.RegisterPolicy.ForbiddenStatusCodes = append([]int(nil), in.IMSRegisterTemplate.RegisterPolicy.ForbiddenStatusCodes...)
-	out.IMSRegisterTemplate.RegisterPolicy.InitialRejectFallbackStatusCodes = append([]int(nil), in.IMSRegisterTemplate.RegisterPolicy.InitialRejectFallbackStatusCodes...)
-	return out
+func mergeIMSRegisterPolicyOverrides(dst *IMSRegisterPolicyOverrides, src IMSRegisterPolicyOverrides) {
+	if dst == nil {
+		return
+	}
+	if src.TemporaryStatusCodes != nil {
+		dst.TemporaryStatusCodes = cloneSlice(src.TemporaryStatusCodes)
+	}
+	if src.ForbiddenStatusCodes != nil {
+		dst.ForbiddenStatusCodes = cloneSlice(src.ForbiddenStatusCodes)
+	}
+	if src.InitialRejectFallbackStatusCodes != nil {
+		dst.InitialRejectFallbackStatusCodes = cloneSlice(src.InitialRejectFallbackStatusCodes)
+	}
+	applyIntPointer(&dst.TemporaryRetrySeconds, src.TemporaryRetrySeconds)
+}
+
+func presetHasOverrides(p carrierPreset) bool {
+	e911 := p.E911 != nil && (p.E911.Enabled != nil || p.E911.Provider != nil)
+	imsRegister := p.IMSRegister != nil && p.IMSRegister.HasOverrides()
+	return e911 || p.CustomEPDG != nil || p.APN != nil || p.IPStack != nil ||
+		p.AKAChallengeMode != nil || p.IMSIdentitySource != nil || p.IMSDomain != nil ||
+		p.DeviceModel != nil || p.DPDIntervalSeconds != nil || p.NATKeepaliveSeconds != nil ||
+		p.ReauthIntervalSeconds != nil || p.IKEProposals != nil || p.ESPProposals != nil ||
+		imsRegister
+}
+
+func applyString(dst *string, src *string) {
+	if dst != nil && src != nil {
+		*dst = strings.TrimSpace(*src)
+	}
+}
+
+func applyInt(dst *int, src *int) {
+	if dst != nil && src != nil {
+		*dst = *src
+	}
+}
+
+func applyStringPointer(dst **string, src *string) {
+	if dst != nil && src != nil {
+		value := strings.TrimSpace(*src)
+		*dst = &value
+	}
+}
+
+func applyIntPointer(dst **int, src *int) {
+	if dst != nil && src != nil {
+		value := *src
+		*dst = &value
+	}
+}
+
+func applyBoolPointer(dst **bool, src *bool) {
+	if dst != nil && src != nil {
+		*dst = cloneBool(src)
+	}
+}
+
+func cloneSlice[T any](src []T) []T {
+	if src == nil {
+		return nil
+	}
+	return append(make([]T, 0, len(src)), src...)
 }
 
 func cloneBool(in *bool) *bool {

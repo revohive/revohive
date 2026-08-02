@@ -117,9 +117,6 @@ func (s *Service) registerRetryDelay(err error, fallback time.Duration) time.Dur
 		if seconds := s.registerPolicy.TemporaryRetrySeconds; seconds > 0 {
 			return time.Duration(seconds) * time.Second
 		}
-		if strings.TrimSpace(s.registerPolicy.ID) != "" {
-			return time.Second
-		}
 		return fallback
 	}
 	if intSliceContains(s.registerPolicy.ForbiddenStatusCodes, responseErr.StatusCode) {

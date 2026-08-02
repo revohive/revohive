@@ -330,6 +330,15 @@ func (e *userspaceInnerPacketEndpoint) Snapshot() InnerPacketSnapshot {
 	return e.stats.innerPacketSnapshot()
 }
 
+// OuterTransportStats exposes a point-in-time diagnostic snapshot to consumers
+// of the inner endpoint without making the data plane depend on their logging.
+func (e *userspaceInnerPacketEndpoint) OuterTransportStats() map[string]any {
+	if e == nil || e.session == nil {
+		return nil
+	}
+	return e.session.outerTransportStats()
+}
+
 func (e *userspaceInnerPacketEndpoint) readOuterESP(ctx context.Context) {
 	for {
 		e.session.mu.RLock()

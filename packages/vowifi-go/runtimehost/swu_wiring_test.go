@@ -10,7 +10,7 @@ import (
 	"github.com/iniwex5/vowifi-go/runtimehost/identity"
 )
 
-func TestBuildSWUConfigUsesBinaryDefaultsWithoutCarrierPreset(t *testing.T) {
+func TestBuildSWUConfigUsesCarrierNeutralDefaultsWithoutPreset(t *testing.T) {
 	prepared := identity.PreparedSession{
 		Profile:  identity.Profile{IMSI: "262022617582708", MCC: "262", MNC: "02"},
 		EPDGAddr: "139.7.117.170:500",
@@ -36,6 +36,9 @@ func TestBuildSWUConfigUsesBinaryDefaultsWithoutCarrierPreset(t *testing.T) {
 	}
 	if cfg.APN != "ims" {
 		t.Fatalf("APN = %q, want ims", cfg.APN)
+	}
+	if cfg.IPStack != "dual" || cfg.AKAChallengeMode != "minimal" {
+		t.Fatalf("neutral SWu modes: IPStack=%q AKAChallengeMode=%q", cfg.IPStack, cfg.AKAChallengeMode)
 	}
 	if cfg.OnSessionDown == nil {
 		t.Fatal("OnSessionDown callback was not wired")

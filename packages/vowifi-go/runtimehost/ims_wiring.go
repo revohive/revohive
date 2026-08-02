@@ -32,19 +32,15 @@ var newSIPTransportForStart sipTransportFactory = defaultSIPTransportForStart
 
 func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSession, swuCfg *swu.Config, session *swu.Session) (messaging.Service, error) {
 	imsi := strings.TrimSpace(req.Profile.IMSI)
-	sipCfg := ims.SIPMessageConfig{
-		MCC:  req.Profile.MCC,
-		MNC:  req.Profile.MNC,
-		IMEI: req.Profile.IMEI,
-	}
+	sipCfg := ims.DefaultSIPMessageConfig()
+	sipCfg.MCC = req.Profile.MCC
+	sipCfg.MNC = req.Profile.MNC
+	sipCfg.IMEI = req.Profile.IMEI
 	if prepared != nil && strings.TrimSpace(prepared.Profile.IMSI) != "" {
 		imsi = prepared.Profile.IMSI
 		sipCfg.Domain = prepared.IMSIdentity.Domain
 		if strings.TrimSpace(sipCfg.Domain) == "" {
 			sipCfg.Domain = prepared.EffectiveCarrier.IMSDomain
-		}
-		if strings.TrimSpace(sipCfg.Domain) == "" {
-			sipCfg.Domain = prepared.EffectiveCarrier.IMSRealm
 		}
 		sipCfg.PrivateIdentity = prepared.IMSIdentity.IMPI
 		sipCfg.PublicIdentity = prepared.IMSIdentity.IMPU
@@ -53,14 +49,7 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 		sipCfg.IMEI = prepared.Profile.IMEI
 		sipCfg.DeviceModel = prepared.EffectiveCarrier.DeviceModel
 		sipCfg.UserAgent = ims.ResolveUserAgentForModel(prepared.EffectiveCarrier.DeviceModel)
-		tpl := prepared.EffectiveCarrier.IMSRegisterTemplate
-		if strings.TrimSpace(tpl.ID) == "" {
-			applyDefaultIMSRegisterProfile(&sipCfg, imsi)
-		}
-		applyIMSRegisterTemplate(&sipCfg, tpl)
-	}
-	if prepared == nil {
-		applyDefaultIMSRegisterProfile(&sipCfg, imsi)
+		applyIMSRegisterOverrides(&sipCfg, prepared.EffectiveCarrier.IMSRegister)
 	}
 	if sipCfg.LocalPort <= 0 {
 		sipCfg.LocalPort = ims.GenerateRandomSIPPort()
@@ -105,8 +94,8 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 		zap.String("user_agent", firstNonEmpty(sipCfg.UserAgent, ims.ResolveUserAgentForModel(sipCfg.DeviceModel))),
 		zap.String("route", registerRoute),
 		zap.String("preset_id", imsPresetIDForLog(prepared)),
-		zap.String("register_template", imsRegisterTemplateForLog(prepared)),
-		zap.String("register_policy", firstNonEmpty(sipCfg.RegisterPolicy.ID, "default")),
+		zap.String("register_profile", "default"),
+		zap.Bool("carrier_register_overrides", hasIMSRegisterOverrides(prepared)),
 		zap.String("register_policy_source", registerPolicySourceForLog(sipCfg)),
 		zap.Bool("strict_security_server_offer", sipCfg.StrictSecurityServerOffer != nil && *sipCfg.StrictSecurityServerOffer),
 		zap.Strings("registrar_candidates", sipCfg.RegistrarCandidates),
@@ -141,81 +130,69 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 	}), nil
 }
 
-func applyDefaultIMSRegisterProfile(cfg *ims.SIPMessageConfig, imsi string) {
+func applyIMSRegisterOverrides(cfg *ims.SIPMessageConfig, overrides carrier.IMSRegisterOverrides) {
 	if cfg == nil {
 		return
 	}
-	cfg.SupportedHeader = "path, sec-agree"
-	cfg.ContactAccessType = "wlan1"
-	cfg.ContactUserMode = "uuid"
-	cfg.ExpiresSeconds = 600000
-	cfg.RegisterRouteMode = "omit"
-	cfg.IncludePANIAuthenticated = true
-	cfg.UsePlainDigestPlaceholder = true
-	if imei := ims.GenerateStableIMEI(imsi, cfg.IMEI, cfg.DeviceModel); imei != "" {
-		cfg.IMEI = imei
+	if overrides.ICSIRef != nil {
+		cfg.ICSIRef = strings.TrimSpace(*overrides.ICSIRef)
 	}
-}
-
-func applyIMSRegisterTemplate(cfg *ims.SIPMessageConfig, tpl carrier.IMSRegisterTemplate) {
-	if cfg == nil {
-		return
+	if overrides.SupportedHeader != nil {
+		cfg.SupportedHeader = strings.TrimSpace(*overrides.SupportedHeader)
 	}
-	if v := strings.TrimSpace(tpl.ICSIRef); v != "" {
-		cfg.ICSIRef = v
+	if overrides.AllowHeader != nil {
+		cfg.AllowHeader = strings.TrimSpace(*overrides.AllowHeader)
 	}
-	if v := strings.TrimSpace(tpl.SupportedHeader); v != "" {
-		cfg.SupportedHeader = v
+	if overrides.SMSRoutingMethod != nil {
+		cfg.SMSRoutingMethod = strings.TrimSpace(*overrides.SMSRoutingMethod)
 	}
-	if v := strings.TrimSpace(tpl.AllowHeader); v != "" {
-		cfg.AllowHeader = v
+	if overrides.SMSRoutingGW != nil {
+		cfg.SMSRoutingGW = strings.TrimSpace(*overrides.SMSRoutingGW)
 	}
-	if v := strings.TrimSpace(tpl.SMSRoutingMethod); v != "" {
-		cfg.SMSRoutingMethod = v
+	if overrides.ContactAccessType != nil {
+		cfg.ContactAccessType = strings.TrimSpace(*overrides.ContactAccessType)
 	}
-	if v := strings.TrimSpace(tpl.SMSRoutingGW); v != "" {
-		cfg.SMSRoutingGW = v
+	if overrides.ContactUserMode != nil {
+		cfg.ContactUserMode = strings.TrimSpace(*overrides.ContactUserMode)
 	}
-	if v := strings.TrimSpace(tpl.ContactAccessType); v != "" {
-		cfg.ContactAccessType = v
+	if overrides.ContactParamOrder != nil {
+		cfg.ContactParamOrder = append([]string(nil), overrides.ContactParamOrder...)
 	}
-	if v := strings.TrimSpace(tpl.ContactUserMode); v != "" {
-		cfg.ContactUserMode = v
+	if overrides.ExpiresSeconds != nil {
+		cfg.ExpiresSeconds = *overrides.ExpiresSeconds
 	}
-	if len(tpl.ContactParamOrder) > 0 {
-		cfg.ContactParamOrder = append([]string(nil), tpl.ContactParamOrder...)
+	if overrides.RegisterRouteMode != nil {
+		cfg.RegisterRouteMode = strings.TrimSpace(*overrides.RegisterRouteMode)
 	}
-	if tpl.ExpiresSeconds > 0 {
-		cfg.ExpiresSeconds = tpl.ExpiresSeconds
+	if overrides.IncludePANIOnBootstrap != nil {
+		cfg.IncludePANIOnBootstrap = *overrides.IncludePANIOnBootstrap
 	}
-	if v := strings.TrimSpace(tpl.RegisterRouteMode); v != "" {
-		cfg.RegisterRouteMode = v
+	if overrides.SecAgreeMode != nil {
+		cfg.SecAgreeMode = strings.TrimSpace(*overrides.SecAgreeMode)
 	}
-	if tpl.IncludePANIAuthenticated {
-		cfg.IncludePANIAuthenticated = true
+	if overrides.UsePlainDigestPlaceholder != nil {
+		cfg.UsePlainDigestPlaceholder = *overrides.UsePlainDigestPlaceholder
 	}
-	if v := strings.TrimSpace(tpl.SecAgreeMode); v != "" {
-		cfg.SecAgreeMode = v
-	}
-	if tpl.UsePlainDigestPlaceholder {
-		cfg.UsePlainDigestPlaceholder = true
-	}
-	if tpl.StrictSecurityServerOffer != nil {
-		strict := *tpl.StrictSecurityServerOffer
+	if overrides.StrictSecurityServerOffer != nil {
+		strict := *overrides.StrictSecurityServerOffer
 		cfg.StrictSecurityServerOffer = &strict
 	}
-	if tpl.EnableInitialRejectFallback {
-		cfg.EnableInitialRejectFallback = true
+	if overrides.EnableInitialRejectFallback != nil {
+		cfg.EnableInitialRejectFallback = *overrides.EnableInitialRejectFallback
 	}
-	cfg.RegisterPolicy = ims.RegisterPolicy{
-		ID:                               strings.TrimSpace(tpl.RegisterPolicy.ID),
-		TemporaryStatusCodes:             append([]int(nil), tpl.RegisterPolicy.TemporaryStatusCodes...),
-		ForbiddenStatusCodes:             append([]int(nil), tpl.RegisterPolicy.ForbiddenStatusCodes...),
-		InitialRejectFallbackStatusCodes: append([]int(nil), tpl.RegisterPolicy.InitialRejectFallbackStatusCodes...),
-		TemporaryRetrySeconds:            tpl.RegisterPolicy.TemporaryRetrySeconds,
+	if overrides.RegisterPolicy != nil {
+		policy := overrides.RegisterPolicy
+		cfg.RegisterPolicy = ims.RegisterPolicy{
+			TemporaryStatusCodes:             append([]int(nil), policy.TemporaryStatusCodes...),
+			ForbiddenStatusCodes:             append([]int(nil), policy.ForbiddenStatusCodes...),
+			InitialRejectFallbackStatusCodes: append([]int(nil), policy.InitialRejectFallbackStatusCodes...),
+		}
+		if policy.TemporaryRetrySeconds != nil {
+			cfg.RegisterPolicy.TemporaryRetrySeconds = *policy.TemporaryRetrySeconds
+		}
 	}
-	if len(tpl.SecurityClientMechanisms) > 0 {
-		cfg.SecurityClientMechanisms = securityMechanismsForStart(tpl.SecurityClientMechanisms)
+	if overrides.SecurityClientMechanisms != nil {
+		cfg.SecurityClientMechanisms = securityMechanismsForStart(overrides.SecurityClientMechanisms)
 	}
 }
 
@@ -307,19 +284,12 @@ func imsPresetIDForLog(prepared *identity.PreparedSession) string {
 	return strings.TrimSpace(prepared.EffectiveCarrier.PresetID)
 }
 
-func imsRegisterTemplateForLog(prepared *identity.PreparedSession) string {
-	if prepared == nil {
-		return "defaultIMSRegisterTemplate"
-	}
-	id := strings.TrimSpace(prepared.EffectiveCarrier.IMSRegisterTemplate.ID)
-	if id == "" {
-		return "defaultIMSRegisterTemplate"
-	}
-	return id
+func hasIMSRegisterOverrides(prepared *identity.PreparedSession) bool {
+	return prepared != nil && prepared.EffectiveCarrier.IMSRegister.HasOverrides()
 }
 
 func registerPolicySourceForLog(cfg ims.SIPMessageConfig) string {
-	if strings.TrimSpace(cfg.RegisterPolicy.ID) != "" || cfg.EnableInitialRejectFallback ||
+	if cfg.EnableInitialRejectFallback || cfg.RegisterPolicy.TemporaryRetrySeconds != 0 ||
 		len(cfg.RegisterPolicy.TemporaryStatusCodes) > 0 || len(cfg.RegisterPolicy.ForbiddenStatusCodes) > 0 ||
 		len(cfg.RegisterPolicy.InitialRejectFallbackStatusCodes) > 0 {
 		return "carrier"
