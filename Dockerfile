@@ -8,22 +8,20 @@ RUN npm run build
 
 # 构建阶段 2: 后端构建 (Backend)
 FROM golang:1.24-alpine AS backend-builder
-ARG GH_PAT=""
 WORKDIR /app
 
 # 启用 Go 工具链自动下载
 ENV GOTOOLCHAIN=auto
-ENV GOPRIVATE=github.com/iniwex5/*
-ENV GONOSUMDB=github.com/iniwex5/*
 
 # 安装构建依赖
 RUN apk add --no-cache git
 
-# 配置 Git 以支持拉取私有库
-RUN if [ -n "${GH_PAT}" ]; then git config --global url."https://x-access-token:${GH_PAT}@github.com/iniwex5/".insteadOf "https://github.com/iniwex5/"; fi
-
-# 复制 go mod 文件
+# 复制 go mod 文件；本地 replace 模块的 go.mod 必须在下载依赖前存在
 COPY go-4gproxy/go.mod go-4gproxy/go.sum ./
+COPY go-4gproxy/netlink/go.mod go-4gproxy/netlink/go.sum ./netlink/
+COPY go-4gproxy/qqbot/go.mod go-4gproxy/qqbot/go.sum ./qqbot/
+COPY go-4gproxy/quectel-qmi-go/go.mod go-4gproxy/quectel-qmi-go/go.sum ./quectel-qmi-go/
+COPY go-4gproxy/vowifi-go/go.mod go-4gproxy/vowifi-go/go.sum ./vowifi-go/
 
 RUN go mod download
 
