@@ -216,6 +216,13 @@ func ATRES(res []byte) Attribute {
 	return NewAttribute(AttrRES, v)
 }
 
+func ATIdentity(identity string) Attribute {
+	v := make([]byte, 2+len(identity))
+	binary.BigEndian.PutUint16(v[:2], uint16(len(identity)))
+	copy(v[2:], []byte(identity))
+	return NewAttribute(AttrIdentity, v)
+}
+
 func ATMACPlaceholder() Attribute {
 	return AttributeWithReserved(AttrMAC, make([]byte, 16))
 }

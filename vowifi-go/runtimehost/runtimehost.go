@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"strings"
 	"sync"
 	"time"
 
 	swusim "github.com/iniwex5/vowifi-go/engine/sim"
+	"github.com/iniwex5/vowifi-go/engine/swu"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/identity"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
@@ -31,6 +34,15 @@ func SetLogger(l *zap.Logger) {
 	loggerMu.Lock()
 	runtimeLogger = l
 	loggerMu.Unlock()
+}
+
+func currentLogger() *zap.Logger {
+	loggerMu.RLock()
+	defer loggerMu.RUnlock()
+	if runtimeLogger == nil {
+		return zap.NewNop()
+	}
+	return runtimeLogger
 }
 
 func NewTraceID() string {
@@ -61,6 +73,7 @@ type Phase string
 const (
 	PhaseInit     Phase = "init"
 	PhaseSIMReady Phase = "sim_ready"
+	PhaseReady    Phase = "ready"
 	PhaseStopped  Phase = "stopped"
 )
 
@@ -247,11 +260,99 @@ type Instance struct {
 	mu          sync.RWMutex
 	state       State
 	service     messaging.Service
+	swuSession  *swu.Session
 	observers   []Observer
 	notifier    func(string)
 	smsNotifier func(dev, sender, content string, ts time.Time)
 	stopped     bool
 	obs         map[string]any
+}
+
+type swuStartConnector func(context.Context, *swu.Config, *zap.Logger) (*swu.Session, error)
+
+var connectSWUForStart swuStartConnector = connectSWUUDP
+
+func connectSWUUDP(ctx context.Context, cfg *swu.Config, logger *zap.Logger) (*swu.Session, error) {
+	session := swu.NewSession(cfg, logger)
+	if err := session.ConnectUDP(ctx); err != nil {
+		_ = session.Close()
+		return nil, err
+	}
+	return session, nil
+}
+
+func buildSWUConfig(req StartRequest) (*swu.Config, error) {
+	prepared := req.Prepared
+	if prepared == nil {
+		p, err := identity.PrepareStart(identity.PrepareStartInput{
+			DeviceID: req.DeviceID,
+			Profile:  req.Profile,
+			Access:   req.Access,
+		})
+		if err != nil {
+			return nil, err
+		}
+		prepared = &p
+	}
+	profile := prepared.Profile
+	if strings.TrimSpace(profile.IMSI) == "" {
+		profile = req.Profile
+	}
+	remoteAddr := normalizeEPDGUDPAddr(prepared.EPDGAddr)
+	if remoteAddr == "" {
+		return nil, errors.New("SWu ePDG address unavailable")
+	}
+	var akaProvider swusim.AKAProvider
+	if req.SIM != nil {
+		akaProvider = req.SIM.runtimeSIMAdapter()
+	}
+	if akaProvider == nil {
+		return nil, errors.New("SWu AKA provider unavailable")
+	}
+	carrierCfg := prepared.EffectiveCarrier
+	ikeProposals := append([]string(nil), carrierCfg.IKEProposals...)
+	if len(ikeProposals) == 0 {
+		ikeProposals = []string{"aes256-sha256-prfsha256-modp2048"}
+	}
+	espProposals := append([]string(nil), carrierCfg.ESPProposals...)
+	if len(espProposals) == 0 {
+		espProposals = []string{"aes256-sha256-prfsha256-modp2048"}
+	}
+	return &swu.Config{
+		SessionID:             req.TraceID,
+		DeviceID:              req.DeviceID,
+		LocalAddr:             "0.0.0.0:0",
+		RemoteAddr:            remoteAddr,
+		IMSI:                  profile.IMSI,
+		MCC:                   profile.MCC,
+		MNC:                   profile.MNC,
+		IKEProposals:          ikeProposals,
+		ESPProposals:          espProposals,
+		IPStack:               carrierCfg.IPStack,
+		AllowEncryption:       true,
+		AKAProvider:           akaProvider,
+		DataplaneMode:         req.Dataplane.Mode,
+		DPDIntervalSeconds:    carrierCfg.DPDIntervalSeconds,
+		NATKeepaliveSeconds:   carrierCfg.NATKeepaliveSeconds,
+		ReauthIntervalSeconds: carrierCfg.ReauthIntervalSeconds,
+	}, nil
+}
+
+func normalizeEPDGUDPAddr(epdg string) string {
+	epdg = strings.TrimSpace(epdg)
+	if epdg == "" {
+		return ""
+	}
+	if host, port, err := net.SplitHostPort(epdg); err == nil && strings.TrimSpace(host) != "" && strings.TrimSpace(port) != "" {
+		return net.JoinHostPort(strings.Trim(host, "[]"), port)
+	}
+	if ip := net.ParseIP(strings.Trim(epdg, "[]")); ip != nil {
+		return net.JoinHostPort(ip.String(), "500")
+	}
+	if strings.Contains(epdg, ":") && strings.Count(epdg, ":") > 1 {
+		return net.JoinHostPort(strings.Trim(epdg, "[]"), "500")
+	}
+	return net.JoinHostPort(epdg, "500")
 }
 
 func Start(ctx context.Context, req StartRequest) (*Instance, error) {
@@ -278,13 +379,22 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 			"status":         "not_implemented",
 		},
 	}
-	if req.ShouldRun != nil && !req.ShouldRun() {
-		inst.setError("aborted", "runtime start aborted", "should_run=false")
-		return inst, context.Canceled
+	// Contract §2.8 note1: poll ShouldRun (and ctx) between every phase and
+	// abort — still returning a non-nil Instance the host can Stop — the moment
+	// either goes false.
+	proceed := func() bool {
+		if req.ShouldRun != nil && !req.ShouldRun() {
+			inst.setError("aborted", "runtime start aborted", "should_run=false")
+			return false
+		}
+		if err := ctx.Err(); err != nil {
+			inst.setError("context", err.Error(), "context canceled")
+			return false
+		}
+		return true
 	}
-	if err := ctx.Err(); err != nil {
-		inst.setError("context", err.Error(), "context canceled")
-		return inst, err
+	if !proceed() {
+		return inst, context.Canceled
 	}
 	if req.BeforeStart != nil {
 		cfg := SessionConfig{
@@ -299,8 +409,55 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 			return inst, err
 		}
 	}
-	inst.setError("not_implemented", ErrNotImplemented.Error(), "runtime_not_implemented")
-	return inst, ErrNotImplemented
+	if !proceed() {
+		return inst, context.Canceled
+	}
+	swuCfg, err := buildSWUConfig(req)
+	if err != nil {
+		inst.setError("swu_config", err.Error(), "swu_config_failed")
+		return inst, err
+	}
+	if !proceed() {
+		return inst, context.Canceled
+	}
+	session, err := connectSWUForStart(ctx, swuCfg, currentLogger())
+	if err != nil {
+		inst.setError("swu_connect", err.Error(), "swu_connect_failed")
+		return inst, err
+	}
+	// Re-check before declaring tunnel-ready: ShouldRun may have flipped during
+	// the (potentially long) SWu bring-up. Tear down the freshly-built session
+	// rather than publishing a ready state we were asked not to reach.
+	if req.ShouldRun != nil && !req.ShouldRun() {
+		_ = session.Close()
+		inst.setError("aborted", "runtime start aborted", "should_run=false")
+		return inst, context.Canceled
+	}
+	inst.mu.Lock()
+	inst.swuSession = session
+	inst.state.TunnelReady = true
+	inst.state.Phase = PhaseReady
+	inst.state.LastErrorClass = ""
+	inst.state.LastError = ""
+	inst.state.LastReason = "tunnel_ready"
+	inst.state.UpdatedAt = time.Now()
+	if inst.obs == nil {
+		inst.obs = make(map[string]any)
+	}
+	inst.obs["status"] = "tunnel_ready"
+	inst.obs["phase"] = string(PhaseReady)
+	inst.obs["tunnel_ready"] = true
+	inst.obs["epdg"] = swuCfg.RemoteAddr
+	inst.mu.Unlock()
+	inst.publish(ctx, "state")
+	if req.Dispatch != nil {
+		req.Dispatch.Dispatch(ctx, eventhost.Generic{
+			DevID: req.DeviceID,
+			Kind:  "runtime_tunnel_ready",
+			Data:  map[string]any{"epdg": swuCfg.RemoteAddr, "dataplane_mode": dataplaneMode},
+		})
+	}
+	return inst, nil
 }
 
 func (i *Instance) State() State {
@@ -408,10 +565,29 @@ func (i *Instance) Stop(ctx context.Context) error {
 		return nil
 	}
 	i.stopped = true
+	session := i.swuSession
+	i.swuSession = nil
 	i.state.Phase = PhaseStopped
+	i.state.TunnelReady = false
 	i.state.UpdatedAt = time.Now()
 	i.state.LastReason = "stopped"
 	i.mu.Unlock()
+	if session != nil {
+		// §2.8 note4: Stop must honour ctx (the host uses a ~10s timeout). SWu
+		// teardown runs netlink/XFRM cleanup that can exceed that on a loaded
+		// host, so bound it: run Close in a goroutine and give up once ctx
+		// expires, letting the teardown finish in the background rather than
+		// blocking Stop past its deadline.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = session.Close()
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
 	i.publish(context.Background(), "state")
 	return nil
 }
@@ -430,7 +606,11 @@ func (i *Instance) TriggerMOBIKE(oldIP, newIP string) error {
 	}
 	i.obs["mobike_old_ip"] = oldIP
 	i.obs["mobike_new_ip"] = newIP
+	session := i.swuSession
 	i.mu.Unlock()
+	if session != nil {
+		return session.UpdateAddresses(oldIP, newIP)
+	}
 	return ErrNotImplemented
 }
 
