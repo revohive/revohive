@@ -684,7 +684,14 @@ func (p *Pool) schedulePostSwitchIdentityRefreshes(deviceID string, snapshot esi
 				return
 			}
 			p.PersistIdentityState(worker)
-			p.broadcastVoWiFiStateChange(deviceID)
+			policyResult := p.resolveAndApplyPolicy(worker, "esim_switched_deferred")
+			if !policyResult.Applied {
+				logger.Warn("切卡后补刷新身份成功，但新卡策略未能应用",
+					"device", deviceID,
+					"iccid", policyResult.ICCID,
+					"reason", policyResult.Reason)
+			}
+			p.refreshPostSwitchRuntime(deviceID, worker)
 			logger.Debug("切卡后补刷新 SIM 身份完成", "device", deviceID, "delay", delay.String())
 		}()
 	}
@@ -845,8 +852,15 @@ func (p *Pool) waitPostSwitchSIMAuthReady(deviceID string, worker *Worker) error
 	return nil
 }
 
-func (p *Pool) restorePostSwitchConnectivity(deviceID string, worker *Worker, snapshot esimSwitchContext, restoreGateErr error, markDegraded bool) {
-	if worker.Config.VoWiFiEnabled {
+func (p *Pool) restorePostSwitchConnectivity(deviceID string, worker *Worker, snapshot esimSwitchContext, policyApplied bool, restoreGateErr error, markDegraded bool) {
+	// 成功切卡后，新卡策略是射频与数据面的最终真源。
+	// 策略已应用且不需要 VoWiFi 时，resolveAndApplyPolicy 已完成三态收敛，
+	// 不能再用旧卡快照覆盖新卡的在线/纯飞行/连网意图。
+	if policyApplied && !worker.Config.VoWiFiEnabled {
+		return
+	}
+
+	if policyApplied && worker.Config.VoWiFiEnabled {
 		if restoreGateErr != nil {
 			if markDegraded {
 				p.markESIMSwitchPhase(deviceID, esim.SwitchPhaseDegraded)
@@ -865,6 +879,8 @@ func (p *Pool) restorePostSwitchConnectivity(deviceID string, worker *Worker, sn
 			}
 		}
 	}
+	// 切卡失败、身份未收敛或新卡策略无法解析时，
+	// 无法安全确定新卡意图，才回退到切卡前快照。
 	p.restoreRadioDataForSwitchSnapshot(deviceID, worker, snapshot, "post_switch_finalize", worker.Config.ESIMSwitch.RadioCycle)
 }
 
@@ -1026,7 +1042,7 @@ func (p *Pool) handleESIMSwitchAfter(deviceID string, token uint64) {
 		return
 	}
 
-	logger.Info("ESIM 切卡后开始按快照恢复运行态",
+	logger.Info("ESIM 切卡后开始收敛新卡运行态",
 		"device", deviceID,
 		"vowifi_switch", worker.Config.VoWiFiEnabled,
 		"vowifi_before", snapshot.VoWiFiActiveBefore,
@@ -1038,7 +1054,7 @@ func (p *Pool) handleESIMSwitchAfter(deviceID string, token uint64) {
 	if convergence.Degraded {
 		p.markESIMSwitchPhaseIfToken(deviceID, token, esim.SwitchPhaseDegraded)
 		p.schedulePostSwitchIdentityRefreshes(deviceID, snapshot)
-		p.restorePostSwitchConnectivity(deviceID, worker, snapshot, fmt.Errorf("%s", convergence.Reason), false)
+		p.restorePostSwitchConnectivity(deviceID, worker, snapshot, false, fmt.Errorf("%s", convergence.Reason), false)
 		return
 	}
 
@@ -1057,6 +1073,14 @@ func (p *Pool) handleESIMSwitchAfter(deviceID string, token uint64) {
 	if !p.switchTokenStillCurrent(deviceID, token, "identity_refresh") {
 		return
 	}
+
+	policyApplyStart := time.Now()
+	policyResult := policyApplyResult{}
+	if identityRefreshErr == nil {
+		policyResult = p.resolveAndApplyPolicy(worker, "esim_switched")
+	}
+	policyApplyMS := time.Since(policyApplyStart).Milliseconds()
+
 	p.markESIMSwitchPhaseIfToken(deviceID, token, esim.SwitchPhaseRuntimeRestore)
 	runtimeRefreshMS := p.refreshPostSwitchRuntime(deviceID, worker)
 	if !p.switchTokenStillCurrent(deviceID, token, "runtime_restore") {
@@ -1068,13 +1092,30 @@ func (p *Pool) handleESIMSwitchAfter(deviceID string, token uint64) {
 		"identity_ready", identityReady,
 		"core_ready_wait_ms", coreReadyWaitMS,
 		"identity_refresh_ms", identityRefreshMS,
+		"policy_apply_ms", policyApplyMS,
+		"policy_applied", policyResult.Applied,
 		"runtime_refresh_ms", runtimeRefreshMS,
 		"finalize_total_ms", time.Since(finalizeStart).Milliseconds())
 
 	if identityRefreshErr != nil {
 		p.markESIMSwitchPhaseIfToken(deviceID, token, esim.SwitchPhaseDegraded)
 		p.schedulePostSwitchIdentityRefreshes(deviceID, snapshot)
-		p.restorePostSwitchConnectivity(deviceID, worker, snapshot, identityRefreshErr, false)
+		p.restorePostSwitchConnectivity(deviceID, worker, snapshot, false, identityRefreshErr, false)
+		return
+	}
+	if !policyResult.Applied {
+		p.markESIMSwitchPhaseIfToken(deviceID, token, esim.SwitchPhaseDegraded)
+		reason := strings.TrimSpace(policyResult.Reason)
+		if reason == "" {
+			reason = "resolver_unavailable"
+		}
+		policyErr := fmt.Errorf("post_switch_policy_not_applied: %s", reason)
+		logger.Warn("切卡后新卡策略未能应用，按切卡前快照降级恢复",
+			"device", deviceID,
+			"iccid", policyResult.ICCID,
+			"reason", reason,
+			"err", policyErr)
+		p.restorePostSwitchConnectivity(deviceID, worker, snapshot, false, policyErr, false)
 		return
 	}
 	p.schedulePostSwitchIdentityRefreshes(deviceID, snapshot)
@@ -1094,7 +1135,7 @@ func (p *Pool) handleESIMSwitchAfter(deviceID string, token uint64) {
 	if !p.switchTokenStillCurrent(deviceID, token, "vowifi_restore") {
 		return
 	}
-	p.restorePostSwitchConnectivity(deviceID, worker, snapshot, restoreGateErr, true)
+	p.restorePostSwitchConnectivity(deviceID, worker, snapshot, true, restoreGateErr, true)
 
 	// 切卡过程中 SIM power cycle 会导致 overview 缓存被清空且重载失败（模组正在重置），
 	// 此处模组已恢复，触发一次 overview 重新加载以恢复 profile 列表。

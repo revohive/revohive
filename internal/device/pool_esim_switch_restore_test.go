@@ -469,6 +469,9 @@ func TestHandleESIMSwitchBeforeRadioCycleReleasesRadioAfterSwitchBegin(t *testin
 
 func TestHandleESIMSwitchAfterSubmitsSwitchEndThroughLifecycleController(t *testing.T) {
 	p := NewPool(&config.Config{})
+	p.SetPolicyResolver(&stubPolicyResolver{
+		pol: cardpolicy.Policy{ICCID: "460001234567890", VoWiFiEnabled: true},
+	})
 	be := &esimSwitchRestoreBackendStub{
 		mode:               backend.BackendQMI,
 		getMode:            backend.ModeOnline,
@@ -540,6 +543,9 @@ func TestHandleESIMSwitchAfterRecoversSIMAuthBeforeVoWiFiRestore(t *testing.T) {
 	withFastPostSwitchSIMAuthRecovery(t)
 	p := NewPool(&config.Config{})
 	defer p.cancel()
+	p.SetPolicyResolver(&stubPolicyResolver{
+		pol: cardpolicy.Policy{ICCID: "460001234567890", VoWiFiEnabled: true},
+	})
 	be := &esimSwitchRestoreBackendStub{
 		mode:               backend.BackendQMI,
 		getMode:            backend.ModeOnline,
@@ -719,6 +725,9 @@ func TestHandleESIMSwitchAfterWaitsForSIMAuthReadyBeforeSwitchEnd(t *testing.T) 
 
 	p := NewPool(&config.Config{})
 	defer p.cancel()
+	p.SetPolicyResolver(&stubPolicyResolver{
+		pol: cardpolicy.Policy{ICCID: "460001234567890", VoWiFiEnabled: true},
+	})
 	resolveStarted := make(chan struct{}, 1)
 	resolveRelease := make(chan struct{})
 	be := &esimSwitchRestoreBackendStub{
@@ -794,6 +803,9 @@ func TestHandleESIMSwitchAfterBlocksVoWiFiWhenSIMAuthStillNotReady(t *testing.T)
 
 	p := NewPool(&config.Config{})
 	defer p.cancel()
+	p.SetPolicyResolver(&stubPolicyResolver{
+		pol: cardpolicy.Policy{ICCID: "460001234567890", VoWiFiEnabled: true},
+	})
 	be := &esimSwitchRestoreBackendStub{
 		mode:               backend.BackendQMI,
 		getMode:            backend.ModeOnline,
@@ -971,7 +983,7 @@ func TestHandleESIMSwitchAfterVoWiFiUsesCurrentSwitch(t *testing.T) {
 	}
 }
 
-func TestHandleESIMSwitchAfterKeepsFlightWhenVoWiFiSwitchOff(t *testing.T) {
+func TestHandleESIMSwitchAfterKeepsSnapshotFlightWhenPolicyUnavailable(t *testing.T) {
 	p := NewPool(&config.Config{})
 	be := &esimSwitchRestoreBackendStub{mode: backend.BackendQMI, getMode: backend.ModeOnline, liveICCID: "460001234567890", liveIMSI: "460001234567890"}
 	w := &Worker{
@@ -988,6 +1000,84 @@ func TestHandleESIMSwitchAfterKeepsFlightWhenVoWiFiSwitchOff(t *testing.T) {
 
 	if len(be.setCalls) != 1 || be.setCalls[0] != backend.ModeRFOff {
 		t.Fatalf("setCalls=%v want [%v]", be.setCalls, backend.ModeRFOff)
+	}
+}
+
+func TestHandleESIMSwitchAfterTargetPolicyExitsVoWiFiFlightMode(t *testing.T) {
+	p := NewPool(&config.Config{})
+	p.SetPolicyResolver(&stubPolicyResolver{
+		pol: cardpolicy.Policy{
+			ICCID:           "460001234567890",
+			VoWiFiEnabled:   false,
+			AirplaneEnabled: false,
+		},
+	})
+	be := &esimSwitchRestoreBackendStub{
+		mode:      backend.BackendQMI,
+		getMode:   backend.ModeRFOff,
+		liveICCID: "460001234567890",
+		liveIMSI:  "460001234567890",
+	}
+	w := &Worker{
+		ID: "dev-1",
+		Config: config.DeviceConfig{
+			ID:              "dev-1",
+			VoWiFiEnabled:   true,
+			AirplaneEnabled: true,
+		},
+		Backend: be,
+	}
+	p.workers["dev-1"] = w
+	withSwitchSnapshot(p, "dev-1", esimSwitchContext{
+		FlightModeBefore: true,
+		TargetICCID:      "460001234567890",
+	})
+
+	p.handleESIMSwitchAfter("dev-1", 0)
+
+	if !reflect.DeepEqual(be.setCalls, []backend.OperatingMode{backend.ModeOnline}) {
+		t.Fatalf("setCalls=%v want [%v]", be.setCalls, backend.ModeOnline)
+	}
+	if w.Config.VoWiFiEnabled || w.Config.AirplaneEnabled {
+		t.Fatalf("新卡在线策略未完整投影: %+v", w.Config)
+	}
+}
+
+func TestHandleESIMSwitchAfterTargetAirplanePolicyStaysInFlight(t *testing.T) {
+	p := NewPool(&config.Config{})
+	p.SetPolicyResolver(&stubPolicyResolver{
+		pol: cardpolicy.Policy{
+			ICCID:           "460001234567890",
+			VoWiFiEnabled:   false,
+			AirplaneEnabled: true,
+		},
+	})
+	be := &esimSwitchRestoreBackendStub{
+		mode:      backend.BackendQMI,
+		getMode:   backend.ModeRFOff,
+		liveICCID: "460001234567890",
+		liveIMSI:  "460001234567890",
+	}
+	w := &Worker{
+		ID:      "dev-1",
+		Config:  config.DeviceConfig{ID: "dev-1", VoWiFiEnabled: true, AirplaneEnabled: true},
+		Backend: be,
+	}
+	p.workers["dev-1"] = w
+	withSwitchSnapshot(p, "dev-1", esimSwitchContext{
+		FlightModeBefore: true,
+		TargetICCID:      "460001234567890",
+	})
+
+	p.handleESIMSwitchAfter("dev-1", 0)
+
+	for _, mode := range be.setCalls {
+		if mode == backend.ModeOnline {
+			t.Fatalf("新卡纯飞行策略不应切回 Online: %v", be.setCalls)
+		}
+	}
+	if w.Config.VoWiFiEnabled || !w.Config.AirplaneEnabled {
+		t.Fatalf("新卡纯飞行策略未完整投影: %+v", w.Config)
 	}
 }
 
@@ -1322,6 +1412,9 @@ func TestRefreshPostSwitchIdentityClearsOldSIMMetadataWithoutReadingNewMetadata(
 
 func TestRefreshPostSwitchIdentityDoesNotRequireSPNForVoWiFiRestore(t *testing.T) {
 	p := NewPool(&config.Config{})
+	p.SetPolicyResolver(&stubPolicyResolver{
+		pol: cardpolicy.Policy{ICCID: "460001234567890", VoWiFiEnabled: true},
+	})
 	be := &esimSwitchRestoreBackendStub{
 		mode:               backend.BackendQMI,
 		getMode:            backend.ModeOnline,
@@ -1444,11 +1537,27 @@ func TestHandleESIMSwitchAfterStillConvergesIdentityWhenControlUnavailable(t *te
 	p := NewPool(&config.Config{})
 	defer p.cancel()
 	deviceID := "dev-1"
+	p.SetPolicyResolver(&stubPolicyResolver{
+		pol: cardpolicy.Policy{
+			ICCID:           "target-iccid",
+			VoWiFiEnabled:   false,
+			AirplaneEnabled: false,
+		},
+	})
+	online := make(chan struct{}, 1)
 	be := &esimSwitchRestoreBackendStub{
 		mode:      backend.BackendQMI,
-		getMode:   backend.ModeOnline,
+		getMode:   backend.ModeRFOff,
 		liveICCID: "target-iccid",
 		liveIMSI:  "target-imsi",
+		setModeHook: func(mode backend.OperatingMode) {
+			if mode == backend.ModeOnline {
+				select {
+				case online <- struct{}{}:
+				default:
+				}
+			}
+		},
 		uimReadiness: []qmimanager.UIMReadiness{{
 			TransportReady: false,
 			ControlReady:   false,
@@ -1456,8 +1565,12 @@ func TestHandleESIMSwitchAfterStillConvergesIdentityWhenControlUnavailable(t *te
 		}},
 	}
 	w := &Worker{
-		ID:      deviceID,
-		Config:  config.DeviceConfig{ID: deviceID, VoWiFiEnabled: false},
+		ID: deviceID,
+		Config: config.DeviceConfig{
+			ID:              deviceID,
+			VoWiFiEnabled:   true,
+			AirplaneEnabled: true,
+		},
 		Backend: be,
 	}
 	w.cacheMu.Lock()
@@ -1467,9 +1580,10 @@ func TestHandleESIMSwitchAfterStillConvergesIdentityWhenControlUnavailable(t *te
 	w.cacheMu.Unlock()
 	p.workers[deviceID] = w
 	withSwitchSnapshot(p, deviceID, esimSwitchContext{
-		ICCIDBefore: "old-iccid",
-		IMSIBefore:  "old-imsi",
-		TargetICCID: "target-iccid",
+		FlightModeBefore: true,
+		ICCIDBefore:      "old-iccid",
+		IMSIBefore:       "old-imsi",
+		TargetICCID:      "target-iccid",
 	})
 
 	p.handleESIMSwitchAfter(deviceID, 0)
@@ -1480,13 +1594,22 @@ func TestHandleESIMSwitchAfterStillConvergesIdentityWhenControlUnavailable(t *te
 	for {
 		status := w.ProjectDeviceStatus()
 		if status.ICCID == "target-iccid" && status.IMSI == "target-imsi" {
-			return
+			break
 		}
 		select {
 		case <-deadline:
 			t.Fatalf("identity did not converge after degraded control readiness, got %+v", status)
 		case <-ticker.C:
 		}
+	}
+
+	select {
+	case <-online:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("延迟身份收敛成功后未按新卡策略退出飞行模式")
+	}
+	if w.Config.VoWiFiEnabled || w.Config.AirplaneEnabled {
+		t.Fatalf("延迟收敛后新卡策略未投影: %+v", w.Config)
 	}
 }
 

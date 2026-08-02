@@ -182,6 +182,17 @@ func TestScheduleDesiredVoWiFiRecoverSkipsWhenRuntimeHostInstanceActive(t *testi
 	}
 }
 
+func TestScheduleDesiredVoWiFiRecoverSkipsDuringESIMSwitch(t *testing.T) {
+	p := newDesiredVoWiFiTestPool(t, "dev-1", true, "001010000000001")
+	p.switchMu.Lock()
+	p.switchingDevices["dev-1"] = true
+	p.switchMu.Unlock()
+
+	if scheduled := p.scheduleDesiredVoWiFiRecover("dev-1", "esim_switched", time.Now()); scheduled {
+		t.Fatal("scheduleDesiredVoWiFiRecover() = true during eSIM switch, want false")
+	}
+}
+
 func TestDesiredVoWiFiRecoverBacksOffAfterFailure(t *testing.T) {
 	p := newDesiredVoWiFiTestPool(t, "dev-1", true, "001010000000001")
 	commands := make(chan vowifihost.LifecycleCommand, 2)

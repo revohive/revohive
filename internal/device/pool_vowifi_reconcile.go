@@ -186,6 +186,11 @@ func (p *Pool) scheduleDesiredVoWiFiRecover(deviceID, reason string, now time.Ti
 	if deviceID == "" {
 		return false
 	}
+	// 切卡期间由 SwitchEnd 串行恢复新卡 VoWiFi。目标态恢复若在策略
+	// 投影时抢先提交，会绕过 SIMAuth gate 并与切卡收尾重复启动。
+	if p.IsESIMSwitching(deviceID) {
+		return false
+	}
 	if reason = strings.TrimSpace(reason); reason == "" {
 		reason = vowifiDesiredReconcileReason
 	}
