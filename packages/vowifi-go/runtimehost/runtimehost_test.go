@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,6 +45,59 @@ func (s runtimeHostRegistrarTransportStub) RegistrarCandidates() []string {
 
 func (runtimeHostSIPTransportStub) InstallIPSec3GPP(context.Context, ipsec3gpp.Policy) (func() error, error) {
 	return func() error { return nil }, nil
+}
+
+type runtimeHostRebindTestService struct {
+	mu                  sync.Mutex
+	starts              int
+	networkChangeCloses int
+	closes              int
+	startEntered        chan struct{}
+	startRelease        <-chan struct{}
+	startEnteredOnce    sync.Once
+}
+
+func (s *runtimeHostRebindTestService) Start(context.Context) error {
+	s.mu.Lock()
+	s.starts++
+	entered := s.startEntered
+	release := s.startRelease
+	s.mu.Unlock()
+	if entered != nil {
+		s.startEnteredOnce.Do(func() { close(entered) })
+	}
+	if release != nil {
+		<-release
+	}
+	return nil
+}
+
+func (s *runtimeHostRebindTestService) CloseForNetworkChange(context.Context) error {
+	s.mu.Lock()
+	s.networkChangeCloses++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *runtimeHostRebindTestService) Close() error {
+	s.mu.Lock()
+	s.closes++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *runtimeHostRebindTestService) SendSMSWithOptions(context.Context, string, string, messaging.SendOptions) (messaging.SendOutcome, error) {
+	return messaging.SendOutcome{}, ErrNotImplemented
+}
+
+func (s *runtimeHostRebindTestService) GetSMSDeliveryStatus(string) (*messaging.DeliveryStatus, error) {
+	return nil, messaging.ErrDeliveryNotFound
+}
+
+func (s *runtimeHostRebindTestService) snapshot() (starts, networkChangeCloses, closes int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.starts, s.networkChangeCloses, s.closes
 }
 
 func TestStartConnectsSWUAndMarksTunnelReady(t *testing.T) {
@@ -126,16 +180,262 @@ func TestStartConnectsSWUAndMarksTunnelReady(t *testing.T) {
 	}
 }
 
+func TestSWUInnerNetworkChangeRebindsIMSWithoutReplacingSession(t *testing.T) {
+	oldConnector := connectSWUForStart
+	oldFactory := newIMSServiceForStart
+	t.Cleanup(func() {
+		connectSWUForStart = oldConnector
+		newIMSServiceForStart = oldFactory
+	})
+
+	var gotCfg *swu.Config
+	var connectedSession *swu.Session
+	connectSWUForStart = func(_ context.Context, cfg *swu.Config, logger *zap.Logger) (*swu.Session, error) {
+		gotCfg = cfg
+		connectedSession = swu.NewSession(cfg, logger)
+		return connectedSession, nil
+	}
+	var services []*runtimeHostRebindTestService
+	var factorySessions []*swu.Session
+	newIMSServiceForStart = func(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, session *swu.Session) (messaging.Service, error) {
+		service := &runtimeHostRebindTestService{}
+		services = append(services, service)
+		factorySessions = append(factorySessions, session)
+		return service, nil
+	}
+	reconnect := make(chan string, 1)
+	prepared := identity.PreparedSession{
+		Profile:  identity.Profile{IMSI: "001010123456789", MCC: "001", MNC: "01"},
+		EPDGAddr: "127.0.0.1:500",
+	}
+	inst, err := Start(context.Background(), StartRequest{
+		DeviceID: "dev-1",
+		TraceID:  "trace-rebind",
+		Prepared: &prepared,
+		SIM:      NewReaderSIMAdapter(runtimeHostTestAKAProvider{}),
+		ReconnectHandler: func(reason string) {
+			reconnect <- reason
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if gotCfg == nil || gotCfg.OnInnerNetworkChange == nil {
+		t.Fatal("SWu inner-network change callback was not wired")
+	}
+	if len(services) != 1 || inst.Service() != services[0] {
+		t.Fatalf("initial IMS services=%d active=%T", len(services), inst.Service())
+	}
+
+	change := swu.InnerNetworkChange{
+		Previous: ikev2.CPConfig{IPv6Addrs: []net.IP{net.ParseIP("2001:db8::10")}},
+		Current:  ikev2.CPConfig{IPv6Addrs: []net.IP{net.ParseIP("2001:db8::11")}},
+	}
+	if err := gotCfg.OnInnerNetworkChange(context.Background(), change); err != nil {
+		t.Fatalf("OnInnerNetworkChange: %v", err)
+	}
+	if len(services) != 2 {
+		t.Fatalf("IMS service creations=%d want 2", len(services))
+	}
+	if len(factorySessions) != 2 || factorySessions[0] != connectedSession || factorySessions[1] != connectedSession {
+		t.Fatal("IMS rebind did not reuse the established SWu session")
+	}
+	if inst.Service() != services[1] {
+		t.Fatal("runtimehost did not publish the rebound IMS service")
+	}
+	if inst.swuSession != connectedSession {
+		t.Fatal("IMS rebind replaced the established SWu session")
+	}
+	if starts, networkCloses, closes := services[0].snapshot(); starts != 1 || networkCloses != 1 || closes != 0 {
+		t.Fatalf("old IMS lifecycle starts=%d network_closes=%d closes=%d", starts, networkCloses, closes)
+	}
+	if starts, networkCloses, closes := services[1].snapshot(); starts != 1 || networkCloses != 0 || closes != 0 {
+		t.Fatalf("new IMS lifecycle starts=%d network_closes=%d closes=%d", starts, networkCloses, closes)
+	}
+	state := inst.State()
+	if !state.TunnelReady || state.IMSReady || state.SMSReady || state.LastReason != "swu_inner_network_rebind" {
+		t.Fatalf("state after IMS rebind = %+v", state)
+	}
+	select {
+	case reason := <-reconnect:
+		t.Fatalf("successful IMS-only rebind requested full reconnect: %s", reason)
+	default:
+	}
+	if err := inst.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, _, closes := services[1].snapshot(); closes != 1 {
+		t.Fatalf("active rebound IMS normal closes=%d want 1", closes)
+	}
+}
+
+func TestSWUInnerNetworkRebindFailureReturnsErrorForFullRecovery(t *testing.T) {
+	oldFactory := newIMSServiceForStart
+	t.Cleanup(func() { newIMSServiceForStart = oldFactory })
+	wantErr := errors.New("replacement IMS unavailable")
+	newIMSServiceForStart = func(StartRequest, *identity.PreparedSession, *swu.Config, *swu.Session) (messaging.Service, error) {
+		return nil, wantErr
+	}
+
+	session := swu.NewSession(&swu.Config{}, zap.NewNop())
+	defer session.Close()
+	oldService := &runtimeHostRebindTestService{}
+	inst := &Instance{
+		state:      State{DeviceID: "dev-1", Phase: PhaseReady, TunnelReady: true},
+		service:    oldService,
+		swuSession: session,
+		obs:        map[string]any{"sms_service": true},
+	}
+	err := inst.rebindIMSAfterSWuNetworkChange(
+		context.Background(),
+		StartRequest{DeviceID: "dev-1", TraceID: "trace-rebind-failure"},
+		&identity.PreparedSession{},
+		&swu.Config{},
+		session,
+		swu.InnerNetworkChange{},
+	)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("rebind error = %v, want %v", err, wantErr)
+	}
+	if inst.Service() != nil {
+		t.Fatal("failed replacement left the obsolete IMS service active")
+	}
+	if inst.swuSession != session {
+		t.Fatal("failed IMS rebind mutated SWu ownership before recovery")
+	}
+	if _, networkCloses, closes := oldService.snapshot(); networkCloses != 1 || closes != 0 {
+		t.Fatalf("old IMS close mode network=%d normal=%d", networkCloses, closes)
+	}
+	if state := inst.State(); !state.TunnelReady || state.LastReason != "swu_inner_network_rebind" {
+		t.Fatalf("failed rebind state = %+v", state)
+	}
+}
+
+func TestStopHonorsContextWhileLifecycleTransactionIsActive(t *testing.T) {
+	inst := &Instance{state: State{DeviceID: "dev-1", Phase: PhaseReady, TunnelReady: true}}
+	if err := inst.lockLifecycle(context.Background()); err != nil {
+		t.Fatalf("lockLifecycle: %v", err)
+	}
+	defer inst.unlockLifecycle()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	startedAt := time.Now()
+	err := inst.Stop(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop error = %v, want context deadline", err)
+	}
+	if elapsed := time.Since(startedAt); elapsed > time.Second {
+		t.Fatalf("Stop ignored context while waiting for lifecycle transaction: %v", elapsed)
+	}
+	if state := inst.State(); state.Phase != PhaseStopped || state.TunnelReady {
+		t.Fatalf("timed-out Stop did not revoke the runtime first: %+v", state)
+	}
+}
+
+func TestStopRevokesSWUWhileRebindFinishesAfterDeadline(t *testing.T) {
+	oldFactory := newIMSServiceForStart
+	t.Cleanup(func() { newIMSServiceForStart = oldFactory })
+	startEntered := make(chan struct{})
+	startRelease := make(chan struct{})
+	replacement := &runtimeHostRebindTestService{startEntered: startEntered, startRelease: startRelease}
+	newIMSServiceForStart = func(StartRequest, *identity.PreparedSession, *swu.Config, *swu.Session) (messaging.Service, error) {
+		return replacement, nil
+	}
+
+	session := swu.NewSession(&swu.Config{}, zap.NewNop())
+	oldService := &runtimeHostRebindTestService{}
+	inst := &Instance{
+		state:      State{DeviceID: "dev-1", Phase: PhaseReady, TunnelReady: true},
+		service:    oldService,
+		swuSession: session,
+	}
+	rebindDone := make(chan error, 1)
+	go func() {
+		rebindDone <- inst.rebindIMSAfterSWuNetworkChange(
+			context.Background(),
+			StartRequest{DeviceID: "dev-1", TraceID: "trace-stop-during-rebind"},
+			&identity.PreparedSession{},
+			&swu.Config{},
+			session,
+			swu.InnerNetworkChange{},
+		)
+	}()
+	select {
+	case <-startEntered:
+	case <-time.After(time.Second):
+		t.Fatal("replacement IMS did not reach Start")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := inst.Stop(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop error = %v, want context deadline while replacement Start is blocked", err)
+	}
+	if state := inst.State(); state.Phase != PhaseStopped || state.TunnelReady {
+		t.Fatalf("Stop did not revoke runtime state before waiting for rebind: %+v", state)
+	}
+	if inst.swuSession != nil || inst.Service() != nil {
+		t.Fatal("Stop retained SWu or IMS ownership after its deadline")
+	}
+
+	close(startRelease)
+	select {
+	case err := <-rebindDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("rebind error after Stop = %v, want canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rebind did not finish after replacement Start was released")
+	}
+	if _, networkCloses, closes := replacement.snapshot(); networkCloses != 1 || closes != 0 {
+		t.Fatalf("replacement cleanup network=%d normal=%d", networkCloses, closes)
+	}
+}
+
+func TestStopPublishesAfterReleasingLifecycleTransaction(t *testing.T) {
+	inst := &Instance{state: State{DeviceID: "dev-1", Phase: PhaseReady, TunnelReady: true, UpdatedAt: time.Now()}}
+	reentered := make(chan error, 1)
+	inst.AddObserver(ObserverFunc(func(ctx context.Context, event Event) {
+		if event.State.Phase == PhaseStopped {
+			reentered <- inst.Stop(ctx)
+		}
+	}))
+
+	done := make(chan error, 1)
+	go func() { done <- inst.Stop(context.Background()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop deadlocked while publishing the stopped state")
+	}
+	select {
+	case err := <-reentered:
+		if err != nil {
+			t.Fatalf("reentrant Stop: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("observer could not reenter Stop after lifecycle unlock")
+	}
+}
+
 func TestBuildSWUConfigUsesBinaryDefaultsWithoutCarrierPreset(t *testing.T) {
 	prepared := identity.PreparedSession{
 		Profile:  identity.Profile{IMSI: "262022617582708", MCC: "262", MNC: "02"},
 		EPDGAddr: "139.7.117.170:500",
 	}
+	reconnect := make(chan string, 1)
 	cfg, err := buildSWUConfig(StartRequest{
 		DeviceID: "dev-1",
 		TraceID:  "trace-1",
 		Prepared: &prepared,
 		SIM:      NewReaderSIMAdapter(runtimeHostTestAKAProvider{}),
+		ReconnectHandler: func(reason string) {
+			reconnect <- reason
+		},
 	})
 	if err != nil {
 		t.Fatalf("buildSWUConfig: %v", err)
@@ -148,6 +448,18 @@ func TestBuildSWUConfigUsesBinaryDefaultsWithoutCarrierPreset(t *testing.T) {
 	}
 	if cfg.APN != "ims" {
 		t.Fatalf("APN = %q, want ims", cfg.APN)
+	}
+	if cfg.OnSessionDown == nil {
+		t.Fatal("OnSessionDown callback was not wired")
+	}
+	cfg.OnSessionDown()
+	select {
+	case reason := <-reconnect:
+		if reason != "swu_session_down" {
+			t.Fatalf("reconnect reason = %q, want swu_session_down", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OnSessionDown did not invoke the runtime reconnect handler")
 	}
 }
 

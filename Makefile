@@ -20,7 +20,8 @@ AMD64_OUT = $(abspath $(DIST_DIR)/$(BINARY_NAME)_$(VERSION_TAG)_linux_amd64)
 ARM64_OUT = $(abspath $(DIST_DIR)/$(BINARY_NAME)_$(VERSION_TAG)_linux_arm64)
 ARMV7_OUT = $(abspath $(DIST_DIR)/$(BINARY_NAME)_$(VERSION_TAG)_linux_armv7)
 
-.PHONY: all workspace test test-go test-web build build-amd64 build-arm64 build-armv7 build-all frontend-dist clean
+.PHONY: all workspace test test-go test-web build build-amd64 build-arm64 build-armv7 build-all \
+	build-no-frontend build-no-frontend-amd64 build-no-frontend-arm64 build-no-frontend-armv7 frontend-dist clean
 
 all: build-all
 
@@ -44,6 +45,9 @@ build: build-amd64
 
 build-all: build-amd64 build-arm64 build-armv7
 
+# Reuse the existing embedded frontend in $(EMBED_DIR) without running npm.
+build-no-frontend: build-no-frontend-amd64 build-no-frontend-arm64 build-no-frontend-armv7
+
 frontend-dist:
 	npm ci --prefix $(WEB_DIR)
 	npm run build --prefix $(WEB_DIR)
@@ -52,14 +56,20 @@ frontend-dist:
 	cp -R $(WEB_DIR)/dist $(EMBED_DIR)
 
 build-amd64: frontend-dist
+
+build-amd64 build-no-frontend-amd64:
 	mkdir -p $(DIST_DIR)
 	cd $(BACKEND_DIR) && CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=amd64 $(GO_BUILD) -o $(AMD64_OUT) $(MAIN_PACKAGE)
 
 build-arm64: frontend-dist
+
+build-arm64 build-no-frontend-arm64:
 	mkdir -p $(DIST_DIR)
 	cd $(BACKEND_DIR) && CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=arm64 $(GO_BUILD) -o $(ARM64_OUT) $(MAIN_PACKAGE)
 
 build-armv7: frontend-dist
+
+build-armv7 build-no-frontend-armv7:
 	mkdir -p $(DIST_DIR)
 	cd $(BACKEND_DIR) && CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=arm GOARM=7 $(GO_BUILD) -o $(ARMV7_OUT) $(MAIN_PACKAGE)
 

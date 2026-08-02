@@ -101,17 +101,8 @@ func TestNegotiatedAuthLifetimeDrivesRekeyAndReauthIntervals(t *testing.T) {
 	s.cfg.IKESARekeyIntervalSeconds = 222
 	s.cfg.ReauthIntervalSeconds = 2000
 
-	sa := ikev2.CreateMultiProposalESP("aes256-sha256-prfsha256-modp2048")
-	sa.Proposals[0].SPI = []byte{0xaa, 0xbb, 0xcc, 0xdd}
-	var lifetime [4]byte
-	binary.BigEndian.PutUint32(lifetime[:], 1000)
-	sa.Proposals[0].Transforms[0].Attributes = append(sa.Proposals[0].Transforms[0].Attributes, ikev2.TransformAttribute{
-		Type: ikev2.Attr3GPPAuthLifetime,
-		Data: lifetime[:],
-	})
-
-	if err := s.installChildSAs(sa, 0xaabbccdd, nil); err != nil {
-		t.Fatalf("installChildSAs: %v", err)
+	if err := s.applyAuthLifetime(1000, "test", false); err != nil {
+		t.Fatalf("applyAuthLifetime: %v", err)
 	}
 	if got := s.authLifetimeIntervalSeconds(); got != 1000 {
 		t.Fatalf("authLifetime = %d, want 1000", got)
@@ -122,13 +113,113 @@ func TestNegotiatedAuthLifetimeDrivesRekeyAndReauthIntervals(t *testing.T) {
 	if got := s.ikeSARekeyIntervalSeconds(); got != 875 {
 		t.Fatalf("ikeSARekeyIntervalSeconds = %d, want 875", got)
 	}
-	if got := s.reauthIntervalSeconds(); got != 970 {
-		t.Fatalf("reauthIntervalSeconds = %d, want 970", got)
+	if got := s.reauthIntervalSeconds(); got != 900 {
+		t.Fatalf("reauthIntervalSeconds = %d, want 900", got)
 	}
 
 	s.cfg.ReauthIntervalSeconds = 120
 	if got := s.reauthIntervalSeconds(); got != 120 {
 		t.Fatalf("short configured reauthIntervalSeconds = %d, want 120", got)
+	}
+}
+
+func TestDefaultSALifetimeArmsRekeyAndReauthIntervals(t *testing.T) {
+	s := NewSession(&Config{}, nil)
+	if got, want := s.childSARekeyIntervalSeconds(), 23040; got != want {
+		t.Fatalf("childSARekeyIntervalSeconds = %d, want %d", got, want)
+	}
+	if got, want := s.ikeSARekeyIntervalSeconds(), 25200; got != want {
+		t.Fatalf("ikeSARekeyIntervalSeconds = %d, want %d", got, want)
+	}
+	if got, want := s.reauthIntervalSeconds(), 25920; got != want {
+		t.Fatalf("reauthIntervalSeconds = %d, want %d", got, want)
+	}
+}
+
+func TestAuthLifetimeSecondsFromNotify(t *testing.T) {
+	data := make([]byte, 4)
+	binary.BigEndian.PutUint32(data, 28800)
+	notify := &ikev2.EncryptedPayloadNotify{NotifyType: ikev2.NotifyAuthLifetime, Data: data}
+	if got, err := authLifetimeSecondsFromNotify(notify); err != nil || got != 28800 {
+		t.Fatalf("authLifetimeSecondsFromNotify = %d, %v; want 28800, nil", got, err)
+	}
+
+	zero := &ikev2.EncryptedPayloadNotify{NotifyType: ikev2.NotifyAuthLifetime, Data: []byte{0, 0, 0, 0}}
+	if got, err := authLifetimeSecondsFromNotify(zero); err != nil || got != 1 {
+		t.Fatalf("zero AUTH_LIFETIME = %d, %v; want 1, nil", got, err)
+	}
+
+	invalid := &ikev2.EncryptedPayloadNotify{
+		ProtocolID: ikev2.ProtocolIKE,
+		NotifyType: ikev2.NotifyAuthLifetime,
+		Data:       data,
+	}
+	if _, err := authLifetimeSecondsFromNotify(invalid); err == nil {
+		t.Fatal("AUTH_LIFETIME with IKE protocol ID was accepted")
+	}
+	invalid = &ikev2.EncryptedPayloadNotify{NotifyType: ikev2.NotifyAuthLifetime, Data: data[:3]}
+	if _, err := authLifetimeSecondsFromNotify(invalid); err == nil {
+		t.Fatal("short AUTH_LIFETIME was accepted")
+	}
+}
+
+func TestSameCPNetworkConfigComparesAddressSets(t *testing.T) {
+	left := ikev2.CPConfig{
+		IPv4Addrs: []net.IP{net.ParseIP("192.0.2.10")},
+		IPv6Addrs: []net.IP{net.ParseIP("2001:db8::10"), net.ParseIP("2001:db8::11")},
+		DNS:       []net.IP{net.ParseIP("2001:db8::53"), net.ParseIP("192.0.2.53")},
+		Raw:       []ikev2.CPAttribute{{Type: 999, Value: []byte{1}}},
+	}
+	right := ikev2.CPConfig{
+		IPv4Addrs: []net.IP{net.IPv4(192, 0, 2, 10)},
+		IPv6Addrs: []net.IP{net.ParseIP("2001:db8::11"), net.ParseIP("2001:db8::10")},
+		DNS:       []net.IP{net.IPv4(192, 0, 2, 53), net.ParseIP("2001:db8::53")},
+		Raw:       []ikev2.CPAttribute{{Type: 1000, Value: []byte{2}}},
+	}
+	if !sameCPNetworkConfig(left, right) {
+		t.Fatal("semantically equal CP network configurations did not match")
+	}
+
+	right.IPv6Addrs[0] = net.ParseIP("2001:db8::12")
+	if sameCPNetworkConfig(left, right) {
+		t.Fatal("changed internal address was accepted for in-place reauthentication")
+	}
+	right.IPv6Addrs[0] = net.ParseIP("2001:db8::11")
+	right.DNS = right.DNS[:1]
+	if sameCPNetworkConfig(left, right) {
+		t.Fatal("changed DNS configuration was accepted for in-place reauthentication")
+	}
+}
+
+func TestIKEReauthFailureSignalsSessionDown(t *testing.T) {
+	down := make(chan struct{}, 1)
+	s := NewSession(&Config{OnSessionDown: func() { down <- struct{}{} }}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.runIKEReauthLoop(ctx, 0)
+	s.Reauthenticate()
+	select {
+	case <-down:
+		// A failed full reauthentication must escape to the runtime recovery loop.
+	case <-time.After(time.Second):
+		t.Fatal("failed IKE reauthentication did not signal session down")
+	}
+}
+
+func TestSessionDownCallbackRunsOnce(t *testing.T) {
+	down := make(chan struct{}, 2)
+	s := NewSession(&Config{OnSessionDown: func() { down <- struct{}{} }}, nil)
+	s.triggerSessionDown()
+	s.triggerSessionDown()
+	select {
+	case <-down:
+	case <-time.After(time.Second):
+		t.Fatal("session-down callback was not invoked")
+	}
+	select {
+	case <-down:
+		t.Fatal("session-down callback was invoked more than once")
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 
@@ -373,6 +464,9 @@ func TestHandleIKESAInitRespGeneratesKeys(t *testing.T) {
 	}
 	if s.spir != 0x1112131415161718 {
 		t.Fatalf("SPIr = %#x", s.spir)
+	}
+	if got := s.nextIKEMessageID(); got != 1 {
+		t.Fatalf("first IKE_AUTH message ID = %d, want 1", got)
 	}
 }
 
@@ -973,10 +1067,13 @@ func TestHandleIKEAuthFinalRespVerifiesAndStoresChildState(t *testing.T) {
 	}}
 	sa := ikev2.CreateMultiProposalESP("aes256-sha256-prfsha256-modp2048")
 	sa.Proposals[0].SPI = []byte{0xaa, 0xbb, 0xcc, 0xdd}
+	authLifetime := make([]byte, 4)
+	binary.BigEndian.PutUint32(authLifetime, 28800)
 	selectors := buildTrafficSelectorsForIPStack("ipv4")
 	packetBytes, err := s.buildEncryptedResponsePacket(ikev2.ExchangeIKE_AUTH, 9, []ikev2.Payload{
 		idr,
 		auth,
+		&ikev2.EncryptedPayloadNotify{NotifyType: ikev2.NotifyAuthLifetime, Data: authLifetime},
 		cp,
 		sa,
 		&ikev2.EncryptedPayloadTS{PayloadType: ikev2.PayloadTSi, Selectors: selectors},
@@ -990,6 +1087,9 @@ func TestHandleIKEAuthFinalRespVerifiesAndStoresChildState(t *testing.T) {
 	}
 	if s.childSPIr != 0xaabbccdd {
 		t.Fatalf("childSPIr = %#x", s.childSPIr)
+	}
+	if got := s.authLifetimeIntervalSeconds(); got != 28800 {
+		t.Fatalf("authLifetime = %d, want 28800", got)
 	}
 	if !s.cpConfig.HasIPv4() || len(s.cpConfig.DNS) != 1 {
 		t.Fatalf("cpConfig = %#v", s.cpConfig)
@@ -1200,6 +1300,8 @@ func TestReauthenticateTriggersFullIKEAuthOverSocket(t *testing.T) {
 		CK:  bytes.Repeat([]byte{0x40}, 16),
 		IK:  bytes.Repeat([]byte{0x50}, 16),
 	}
+	networkChanged := make(chan InnerNetworkChange, 1)
+	sessionDown := make(chan struct{}, 1)
 	s := NewSession(&Config{
 		LocalAddr:    "127.0.0.1:0",
 		RemoteAddr:   serverConn.LocalAddr().String(),
@@ -1209,6 +1311,11 @@ func TestReauthenticateTriggersFullIKEAuthOverSocket(t *testing.T) {
 		IKEProposals: []string{"aes256-sha256-prfsha256-modp2048"},
 		ESPProposals: []string{"aes256-sha256-prfsha256-modp2048"},
 		AKAProvider:  fakeAKAProvider{result: akaResult},
+		OnInnerNetworkChange: func(_ context.Context, change InnerNetworkChange) error {
+			networkChanged <- change
+			return nil
+		},
+		OnSessionDown: func() { sessionDown <- struct{}{} },
 	}, nil)
 	defer s.Close()
 
@@ -1223,6 +1330,16 @@ func TestReauthenticateTriggersFullIKEAuthOverSocket(t *testing.T) {
 	if err := <-initialErr; err != nil {
 		t.Fatalf("initial scripted server: %v", err)
 	}
+	endpoint := s.InnerPacketEndpoint()
+	if endpoint == nil {
+		t.Fatal("initial inner-packet endpoint unavailable")
+	}
+	// O2 assigns a different internal address during full IKE
+	// reauthentication. Make the currently bound upper-layer address differ
+	// from the scripted reauth reply to exercise the rebind callback.
+	s.mu.Lock()
+	s.cpConfig.IPv4Addrs = []net.IP{net.IPv4(10, 20, 30, 41)}
+	s.mu.Unlock()
 	oldSPIi, oldSPIr := s.spii, s.spir
 	oldKeys := cloneIKESAKeys(s.keys)
 
@@ -1240,6 +1357,61 @@ func TestReauthenticateTriggersFullIKEAuthOverSocket(t *testing.T) {
 	}
 	if s.spii == oldSPIi {
 		t.Fatalf("SPIi was not refreshed by reauth: %#x", s.spii)
+	}
+	select {
+	case change := <-networkChanged:
+		if len(change.Previous.IPv4Addrs) != 1 || !change.Previous.IPv4Addrs[0].Equal(net.IPv4(10, 20, 30, 41)) ||
+			len(change.Current.IPv4Addrs) != 1 || !change.Current.IPv4Addrs[0].Equal(net.IPv4(10, 20, 30, 40)) {
+			t.Fatalf("inner network change = %#v", change)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reauth did not request an upper-layer network rebind")
+	}
+	select {
+	case <-sessionDown:
+		t.Fatal("successful upper-layer rebind signalled the SWu session down")
+	default:
+	}
+	if got := s.InnerPacketEndpoint(); got != endpoint {
+		t.Fatalf("reauth replaced the session inner-packet endpoint: before=%p after=%p", endpoint, got)
+	}
+
+	dataCtx, dataCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dataCancel()
+	outboundInner := append([]byte{0x45, 0x00, 0x00, 0x14}, []byte("post-reauth-uplink")...)
+	if err := endpoint.WritePacket(dataCtx, outboundInner); err != nil {
+		t.Fatalf("old endpoint WritePacket after reauth: %v", err)
+	}
+	buf := make([]byte, 4096)
+	if err := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline post-reauth ESP: %v", err)
+	}
+	n, clientAddr, err := serverConn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("server ReadFromUDP post-reauth ESP: %v", err)
+	}
+	plain, next, err := ipsec.DecapsulateWithNextHeader(s.childSAOut, clone(buf[:n]))
+	if err != nil {
+		t.Fatalf("decapsulate post-reauth outbound ESP: %v", err)
+	}
+	if !bytes.Equal(plain, outboundInner) || next != ipsec.NextHeaderIPv4 {
+		t.Fatalf("post-reauth outbound inner packet = % X next=%d, want % X next=%d", plain, next, outboundInner, ipsec.NextHeaderIPv4)
+	}
+
+	inboundInner := append([]byte{0x60, 0x00, 0x00, 0x00}, []byte("post-reauth-downlink")...)
+	inboundESP, err := ipsec.EncapsulateWithNextHeader(s.childSAIn, inboundInner, ipsec.NextHeaderIPv6)
+	if err != nil {
+		t.Fatalf("build post-reauth inbound ESP: %v", err)
+	}
+	if _, err := serverConn.WriteToUDP(inboundESP, clientAddr); err != nil {
+		t.Fatalf("server WriteToUDP post-reauth ESP: %v", err)
+	}
+	got, err := endpoint.ReadPacket(dataCtx)
+	if err != nil {
+		t.Fatalf("old endpoint ReadPacket after reauth: %v", err)
+	}
+	if !bytes.Equal(got, inboundInner) {
+		t.Fatalf("post-reauth inbound inner packet = % X, want % X", got, inboundInner)
 	}
 }
 
@@ -1578,6 +1750,94 @@ func TestDPDProbeSendsEncryptedInformational(t *testing.T) {
 	}
 }
 
+func TestDPDProbeWaitsForIKEMaintenance(t *testing.T) {
+	s := newEncryptedPacketTestSession()
+	s.ikeMaintenanceMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			s.ikeMaintenanceMu.Unlock()
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		errCh <- s.DPDProbe(ctx)
+	}()
+	<-started
+	select {
+	case err := <-errCh:
+		t.Fatalf("DPDProbe returned before IKE maintenance completed: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	cancel()
+	s.ikeMaintenanceMu.Unlock()
+	locked = false
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("DPDProbe error = %v, want context canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("DPDProbe did not leave the maintenance queue after cancellation")
+	}
+}
+
+func TestDPDProbeRejectsUnauthenticatedResponse(t *testing.T) {
+	s := newEncryptedPacketTestSession()
+	socket, serverConn := attachIKETransportToTestServer(t, s)
+	defer socket.Stop()
+	defer serverConn.Close()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		if err := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			serverErr <- err
+			return
+		}
+		buf := make([]byte, 4096)
+		n, addr, err := serverConn.ReadFromUDP(buf)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		data := clone(buf[:n])
+		if len(data) >= 4 && bytes.Equal(data[:4], []byte{0, 0, 0, 0}) {
+			data = data[4:]
+		}
+		header, err := ikev2.DecodeHeader(data)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		response := (&ikev2.IKEHeader{
+			SPIi:         header.SPIi,
+			SPIr:         header.SPIr,
+			NextPayload:  ikev2.PayloadNone,
+			Version:      ikev2.VersionIKEv2,
+			ExchangeType: ikev2.ExchangeINFORMATIONAL,
+			Flags:        ikev2.FlagResponse,
+			MessageID:    header.MessageID,
+			Length:       28,
+		}).Encode()
+		_, err = serverConn.WriteToUDP(response, addr)
+		serverErr <- err
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.DPDProbe(ctx); err == nil {
+		t.Fatal("DPDProbe accepted an unauthenticated response")
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server: %v", err)
+	}
+}
+
 func TestStartDPDTicksUntilClose(t *testing.T) {
 	s := newEncryptedPacketTestSession()
 	socket, serverConn := attachIKETransportToTestServer(t, s)
@@ -1808,7 +2068,7 @@ func TestBuildIKESARekeyPacket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildIKESARekeyPacket: %v", err)
 	}
-	if req.MessageID == 0 || req.SPIi == 0 || req.SPIi == s.spii || len(req.OldSKD) == 0 || len(req.Nonce) != 32 || req.DH == nil {
+	if req.MessageID == 0 || req.NewSPIi == 0 || req.NewSPIi == s.spii || req.OldSPIi != s.spii || req.OldSPIr != s.spir || len(req.OldSKD) == 0 || len(req.Nonce) != 32 || req.DH == nil {
 		t.Fatalf("unexpected request state: %#v current SPIi %#x", req, s.spii)
 	}
 	decoded, err := s.decryptEncryptedPacketFrom(req.Packet, true)
@@ -1823,8 +2083,8 @@ func TestBuildIKESARekeyPacket(t *testing.T) {
 	}
 	sa, ok := decoded.Packet.Payloads[0].(*ikev2.EncryptedPayloadSA)
 	if !ok || len(sa.Proposals) == 0 || sa.Proposals[0].ProtocolID != ikev2.ProtocolIKE ||
-		len(sa.Proposals[0].SPI) != 8 || binary.BigEndian.Uint64(sa.Proposals[0].SPI) != req.SPIi {
-		t.Fatalf("SA payload = %#v req SPI %#x", decoded.Packet.Payloads[0], req.SPIi)
+		len(sa.Proposals[0].SPI) != 8 || binary.BigEndian.Uint64(sa.Proposals[0].SPI) != req.NewSPIi {
+		t.Fatalf("SA payload = %#v req SPI %#x", decoded.Packet.Payloads[0], req.NewSPIi)
 	}
 	nonce, ok := decoded.Packet.Payloads[1].(*ikev2.EncryptedPayloadNonce)
 	if !ok || !bytes.Equal(nonce.Data, req.Nonce) {
@@ -1836,7 +2096,7 @@ func TestBuildIKESARekeyPacket(t *testing.T) {
 	}
 }
 
-func TestHandleRekeyIKESARespInstallsNewIKESA(t *testing.T) {
+func TestCommitRekeyedIKESAInstallsCandidateAfterValidation(t *testing.T) {
 	s := newIKEAuthFinalTestSession()
 	req, err := s.buildIKESARekeyPacket()
 	if err != nil {
@@ -1847,7 +2107,7 @@ func TestHandleRekeyIKESARespInstallsNewIKESA(t *testing.T) {
 	respSPIr := uint64(0x8877665544332211)
 	respSA := mustIKE(t, "aes256-sha256-prfsha256-modp2048")
 	respSA.Proposals[0].SPI = uint64Bytes(respSPIr)
-	expectedKeys, err := s.generateIKESARekeyKeys(req.OldSKD, shared, req.Nonce, respNonce, req.SPIi, respSPIr)
+	expectedKeys, err := s.generateIKESARekeyKeys(req.OldSKD, shared, req.Nonce, respNonce, req.NewSPIi, respSPIr)
 	if err != nil {
 		t.Fatalf("generate expected keys: %v", err)
 	}
@@ -1859,11 +2119,16 @@ func TestHandleRekeyIKESARespInstallsNewIKESA(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build response: %v", err)
 	}
-	if err := s.handleRekeyIKESAResp(respBytes, req); err != nil {
-		t.Fatalf("handleRekeyIKESAResp: %v", err)
+	result, err := s.parseIKESARekeyResp(respBytes, req)
+	if err != nil {
+		t.Fatalf("parseIKESARekeyResp: %v", err)
 	}
-	if s.spii != req.SPIi || s.spir != respSPIr {
-		t.Fatalf("IKE SPIs = %#x/%#x, want %#x/%#x", s.spii, s.spir, req.SPIi, respSPIr)
+	defer wipeIKESAKeys(result.Keys)
+	if err := s.commitRekeyedIKESA(req, result); err != nil {
+		t.Fatalf("commitRekeyedIKESA: %v", err)
+	}
+	if s.spii != req.NewSPIi || s.spir != respSPIr {
+		t.Fatalf("IKE SPIs = %#x/%#x, want %#x/%#x", s.spii, s.spir, req.NewSPIi, respSPIr)
 	}
 	if !bytes.Equal(s.ni, req.Nonce) || !bytes.Equal(s.nr, respNonce) {
 		t.Fatal("IKE SA rekey nonces not installed")
@@ -1875,6 +2140,9 @@ func TestHandleRekeyIKESARespInstallsNewIKESA(t *testing.T) {
 	if s.lastIKERekeyTime.IsZero() {
 		t.Fatal("lastIKERekeyTime not updated")
 	}
+	if s.nextMessageID != 1 {
+		t.Fatalf("next message ID after validated candidate = %d, want 1", s.nextMessageID)
+	}
 }
 
 func TestRekeyIKESAUsesSocketManager(t *testing.T) {
@@ -1884,6 +2152,12 @@ func TestRekeyIKESAUsesSocketManager(t *testing.T) {
 	socket, serverConn := attachIKETransportToTestServer(t, s)
 	defer socket.Stop()
 	defer serverConn.Close()
+
+	oldPeer := newIKEAuthFinalTestSession()
+	oldPeer.spii = oldSPIi
+	oldPeer.spir = oldSPIr
+	wipeIKESAKeys(oldPeer.keys)
+	oldPeer.keys = cloneIKESAKeys(oldKeys)
 
 	serverErr := make(chan error, 1)
 	go func() {
@@ -1897,75 +2171,102 @@ func TestRekeyIKESAUsesSocketManager(t *testing.T) {
 			serverErr <- err
 			return
 		}
-		reqData := clone(buf[:n])
-		decoded, err := s.decryptEncryptedPacketFrom(reqData, true)
+		peer, err := buildIKESARekeyTestPeer(oldPeer, clone(buf[:n]), 0x0102030405060708, 0x99)
 		if err != nil {
 			serverErr <- err
 			return
 		}
-		if decoded.Packet.Header.ExchangeType != ikev2.ExchangeCREATE_CHILD || len(decoded.Packet.Payloads) != 3 {
-			serverErr <- errors.New("unexpected IKE SA rekey request")
+		defer wipeIKESAKeys(peer.Candidate.Keys)
+		if peer.RequestMessageID != 2 {
+			serverErr <- fmt.Errorf("IKE SA rekey request message ID = %d, want 2", peer.RequestMessageID)
 			return
 		}
-		var reqKE *ikev2.EncryptedPayloadKE
-		for _, payload := range decoded.Packet.Payloads {
-			if ke, ok := payload.(*ikev2.EncryptedPayloadKE); ok {
-				reqKE = ke
-			}
-		}
-		if reqKE == nil {
-			serverErr <- errors.New("IKE SA rekey request missing KE")
+		if _, err := serverConn.WriteToUDP(peer.Response, addr); err != nil {
+			serverErr <- err
 			return
 		}
-		dh, err := enginecrypto.NewDiffieHellman(reqKE.Group)
+
+		// The new IKE SA must prove itself with its own first request (message ID
+		// zero) before the client deletes the old SA.
+		n, addr, err = serverConn.ReadFromUDP(buf)
 		if err != nil {
 			serverErr <- err
 			return
 		}
-		if err := dh.GenerateKey(); err != nil {
-			serverErr <- err
-			return
-		}
-		if _, err := dh.ComputeSharedSecret(reqKE.Data); err != nil {
-			serverErr <- err
-			return
-		}
-		respSPIr := uint64(0x0102030405060708)
-		respSA := mustIKE(t, "aes256-sha256-prfsha256-modp2048")
-		respSA.Proposals[0].SPI = uint64Bytes(respSPIr)
-		respBytes, err := s.buildEncryptedResponsePacket(ikev2.ExchangeCREATE_CHILD, decoded.Packet.Header.MessageID, []ikev2.Payload{
-			respSA,
-			&ikev2.EncryptedPayloadNonce{Data: bytes.Repeat([]byte{0x99}, 32)},
-			&ikev2.EncryptedPayloadKE{Group: reqKE.Group, Data: dh.PublicKeyBytes()},
-		})
+		validation, err := decryptEncryptedPacketFromState(clone(buf[:n]), true, peer.Candidate)
 		if err != nil {
 			serverErr <- err
 			return
 		}
-		if _, err := serverConn.WriteToUDP(respBytes, addr); err != nil {
+		if validation.Packet.Header.MessageID != 0 ||
+			validation.Packet.Header.ExchangeType != ikev2.ExchangeINFORMATIONAL ||
+			len(validation.Packet.Payloads) != 0 {
+			serverErr <- fmt.Errorf("unexpected candidate validation: %+v", validation.Packet.Header)
+			return
+		}
+		validationResp, err := buildEncryptedPayloadPacketForState(
+			peer.Candidate, ikev2.ExchangeINFORMATIONAL, 0, ikev2.PayloadSK,
+			0, 0, false, ikev2.FlagResponse, nil,
+		)
+		if err != nil {
 			serverErr <- err
 			return
 		}
+		if _, err := serverConn.WriteToUDP(validationResp, addr); err != nil {
+			serverErr <- err
+			return
+		}
+
+		// Only after the candidate response was authenticated may the old-SA
+		// Delete be emitted.
 		n, _, err = serverConn.ReadFromUDP(buf)
 		if err != nil {
 			serverErr <- err
 			return
 		}
-		oldSession := NewSession(&Config{SPIr: oldSPIr}, nil)
-		oldSession.spii = oldSPIi
-		oldSession.keys = cloneIKESAKeys(oldKeys)
-		deleteDecoded, err := oldSession.decryptEncryptedPacketFrom(clone(buf[:n]), true)
+		deleteDecoded, err := oldPeer.decryptEncryptedPacketFrom(clone(buf[:n]), true)
 		if err != nil {
 			serverErr <- err
 			return
 		}
-		if deleteDecoded.Packet.Header.ExchangeType != ikev2.ExchangeINFORMATIONAL || len(deleteDecoded.Packet.Payloads) != 1 {
+		if deleteDecoded.Packet.Header.MessageID != 3 ||
+			deleteDecoded.Packet.Header.ExchangeType != ikev2.ExchangeINFORMATIONAL ||
+			len(deleteDecoded.Packet.Payloads) != 1 {
 			serverErr <- errors.New("unexpected IKE SA delete packet")
 			return
 		}
 		del, ok := deleteDecoded.Packet.Payloads[0].(*ikev2.EncryptedPayloadDelete)
 		if !ok || del.ProtocolID != ikev2.ProtocolIKE || len(del.SPIs) != 0 {
 			serverErr <- errors.New("unexpected IKE SA delete payload")
+			return
+		}
+
+		n, addr, err = serverConn.ReadFromUDP(buf)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		dpdDecoded, err := decryptEncryptedPacketFromState(clone(buf[:n]), true, peer.Candidate)
+		if err != nil {
+			serverErr <- fmt.Errorf("decrypt DPD on rekeyed IKE SA: %w", err)
+			return
+		}
+		if dpdDecoded.Packet.Header.MessageID != 1 ||
+			dpdDecoded.Packet.Header.ExchangeType != ikev2.ExchangeINFORMATIONAL ||
+			len(dpdDecoded.Packet.Payloads) != 0 {
+			serverErr <- errors.New("unexpected DPD on rekeyed IKE SA")
+			return
+		}
+		dpdResp, err := buildEncryptedPayloadPacketForState(
+			peer.Candidate, ikev2.ExchangeINFORMATIONAL, 1, ikev2.PayloadSK,
+			0, 0, false, ikev2.FlagResponse, nil,
+		)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if _, err := serverConn.WriteToUDP(dpdResp, addr); err != nil {
+			serverErr <- err
 			return
 		}
 		serverErr <- nil
@@ -1976,11 +2277,142 @@ func TestRekeyIKESAUsesSocketManager(t *testing.T) {
 	if err := s.RekeyIKESA(ctx); err != nil {
 		t.Fatalf("RekeyIKESA: %v", err)
 	}
+	if s.spii == oldSPIi || s.spir == oldSPIr || s.spir != 0x0102030405060708 {
+		t.Fatalf("IKE SPIs after socket rekey = %#x/%#x old %#x/%#x", s.spii, s.spir, oldSPIi, oldSPIr)
+	}
+	if err := s.DPDProbe(ctx); err != nil {
+		t.Fatalf("DPDProbe after IKE SA rekey: %v", err)
+	}
 	if err := <-serverErr; err != nil {
 		t.Fatalf("server: %v", err)
 	}
-	if s.spii == oldSPIi || s.spir == oldSPIr || s.spir != 0x0102030405060708 {
-		t.Fatalf("IKE SPIs after socket rekey = %#x/%#x old %#x/%#x", s.spii, s.spir, oldSPIi, oldSPIr)
+}
+
+func TestRekeyIKESAValidationFailureKeepsOldSAUsable(t *testing.T) {
+	s := newIKEAuthFinalTestSession()
+	s.cfg.RetryConfig = RetryConfig{MaxRetries: 1, InitialTimeout: 20 * time.Millisecond, BackoffFactor: 1}
+	s.cfg.RetransmitTick = 5 * time.Millisecond
+	oldSPIi, oldSPIr := s.spii, s.spir
+	oldKeys := cloneIKESAKeys(s.keys)
+	sessionDown := make(chan struct{}, 1)
+	s.onSessionDown = func() {
+		select {
+		case sessionDown <- struct{}{}:
+		default:
+		}
+	}
+	socket, serverConn := attachIKETransportToTestServer(t, s)
+	defer socket.Stop()
+	defer serverConn.Close()
+
+	oldPeer := newIKEAuthFinalTestSession()
+	oldPeer.spii = oldSPIi
+	oldPeer.spir = oldSPIr
+	wipeIKESAKeys(oldPeer.keys)
+	oldPeer.keys = cloneIKESAKeys(oldKeys)
+	serverErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		if err := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			serverErr <- err
+			return
+		}
+		n, addr, err := serverConn.ReadFromUDP(buf)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		peer, err := buildIKESARekeyTestPeer(oldPeer, clone(buf[:n]), 0x1020304050607080, 0xaa)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer wipeIKESAKeys(peer.Candidate.Keys)
+		if _, err := serverConn.WriteToUDP(peer.Response, addr); err != nil {
+			serverErr <- err
+			return
+		}
+
+		validationSeen := false
+		for {
+			n, addr, err = serverConn.ReadFromUDP(buf)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			header, err := ikev2.DecodeHeader(buf[:n])
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			switch {
+			case header.SPIi == peer.Candidate.SPIi && header.SPIr == peer.Candidate.SPIr:
+				candidatePacket, err := decryptEncryptedPacketFromState(clone(buf[:n]), true, peer.Candidate)
+				if err != nil {
+					serverErr <- err
+					return
+				}
+				if candidatePacket.Packet.Header.MessageID == 0 {
+					validationSeen = true
+				}
+				// Deliberately do not answer candidate message ID 0. The client may
+				// subsequently send a best-effort candidate Delete at message ID 1.
+			case header.SPIi == oldSPIi && header.SPIr == oldSPIr:
+				if !validationSeen {
+					serverErr <- errors.New("old SA request arrived before candidate validation")
+					return
+				}
+				dpd, err := oldPeer.decryptEncryptedPacketFrom(clone(buf[:n]), true)
+				if err != nil {
+					serverErr <- err
+					return
+				}
+				if dpd.Packet.Header.MessageID != 3 ||
+					dpd.Packet.Header.ExchangeType != ikev2.ExchangeINFORMATIONAL ||
+					len(dpd.Packet.Payloads) != 0 {
+					serverErr <- fmt.Errorf("unexpected old-SA DPD after rollback: %+v", dpd.Packet.Header)
+					return
+				}
+				resp, err := oldPeer.buildEncryptedResponsePacket(ikev2.ExchangeINFORMATIONAL, dpd.Packet.Header.MessageID, nil)
+				if err != nil {
+					serverErr <- err
+					return
+				}
+				if _, err := serverConn.WriteToUDP(resp, addr); err != nil {
+					serverErr <- err
+					return
+				}
+				serverErr <- nil
+				return
+			default:
+				serverErr <- fmt.Errorf("unexpected IKE SPIs %#x/%#x", header.SPIi, header.SPIr)
+				return
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := s.RekeyIKESA(ctx)
+	if !errors.Is(err, ErrRetransmissionExhausted) {
+		t.Fatalf("RekeyIKESA error = %v, want retransmission exhaustion", err)
+	}
+	if s.spii != oldSPIi || s.spir != oldSPIr || !bytes.Equal(s.keys.SKD, oldKeys.SKD) {
+		t.Fatal("failed candidate replaced or damaged the active old IKE SA")
+	}
+	if s.nextMessageID != 3 {
+		t.Fatalf("old SA next message ID = %d, want 3", s.nextMessageID)
+	}
+	if err := s.DPDProbe(ctx); err != nil {
+		t.Fatalf("old-SA DPD after candidate failure: %v", err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	select {
+	case <-sessionDown:
+		t.Fatal("candidate validation failure signalled the established session down")
+	default:
 	}
 }
 
@@ -2394,6 +2826,9 @@ func newEncryptedPacketTestSession() *Session {
 
 func newIKEAuthFinalTestSession() *Session {
 	s := newEncryptedPacketTestSession()
+	// A realistic established initial IKE SA has already used message IDs 0
+	// (IKE_SA_INIT) and 1 (the first IKE_AUTH request).
+	s.nextMessageID = 2
 	s.cfg.Identity = "0imsi001010123456789@nai.epc.mnc001.mcc001.3gppnetwork.org"
 	s.msgBuffer = []byte("ike-sa-init-request")
 	s.respMsgBuffer = []byte("ike-sa-init-response")
@@ -2480,6 +2915,106 @@ func responderDHForRekeyRequest(t *testing.T, req *ikeSARekeyRequest) (*enginecr
 		t.Fatalf("responder ComputeSharedSecret: %v", err)
 	}
 	return dh, clone(shared)
+}
+
+type ikeSARekeyTestPeer struct {
+	Candidate        ikeSAEncryptionState
+	Response         []byte
+	RequestMessageID uint32
+}
+
+// buildIKESARekeyTestPeer derives the responder-side candidate independently
+// from the client Session. Tests therefore cannot accidentally authenticate a
+// candidate response using state that the implementation already installed.
+func buildIKESARekeyTestPeer(oldPeer *Session, request []byte, responderSPI uint64, nonceByte byte) (*ikeSARekeyTestPeer, error) {
+	if oldPeer == nil {
+		return nil, errors.New("old IKE test peer unavailable")
+	}
+	decoded, err := oldPeer.decryptEncryptedPacketFrom(request, true)
+	if err != nil {
+		return nil, err
+	}
+	if decoded.Packet == nil || decoded.Packet.Header == nil ||
+		decoded.Packet.Header.ExchangeType != ikev2.ExchangeCREATE_CHILD {
+		return nil, errors.New("unexpected IKE SA rekey request")
+	}
+	var sa *ikev2.EncryptedPayloadSA
+	var nonce *ikev2.EncryptedPayloadNonce
+	var ke *ikev2.EncryptedPayloadKE
+	for _, payload := range decoded.Packet.Payloads {
+		switch p := payload.(type) {
+		case *ikev2.EncryptedPayloadSA:
+			sa = p
+		case *ikev2.EncryptedPayloadNonce:
+			nonce = p
+		case *ikev2.EncryptedPayloadKE:
+			ke = p
+		}
+	}
+	if nonce == nil || len(nonce.Data) == 0 || ke == nil || len(ke.Data) == 0 {
+		return nil, errors.New("IKE SA rekey request missing Nonce or KE")
+	}
+	var initiatorSPI uint64
+	if sa != nil {
+		for _, proposal := range sa.Proposals {
+			if proposal.ProtocolID == ikev2.ProtocolIKE && len(proposal.SPI) == 8 {
+				initiatorSPI = binary.BigEndian.Uint64(proposal.SPI)
+				break
+			}
+		}
+	}
+	if initiatorSPI == 0 {
+		return nil, errors.New("IKE SA rekey request missing initiator SPI")
+	}
+	dh, err := enginecrypto.NewDiffieHellman(ke.Group)
+	if err != nil {
+		return nil, err
+	}
+	if err := dh.GenerateKey(); err != nil {
+		return nil, err
+	}
+	shared, err := dh.ComputeSharedSecret(ke.Data)
+	if err != nil {
+		return nil, err
+	}
+	oldPeer.mu.RLock()
+	oldSKD := clone(oldPeer.keys.SKD)
+	oldPeer.mu.RUnlock()
+	defer enginecrypto.Wipe(oldSKD)
+	responderNonce := bytes.Repeat([]byte{nonceByte}, 32)
+	keys, err := oldPeer.generateIKESARekeyKeys(oldSKD, shared, nonce.Data, responderNonce, initiatorSPI, responderSPI)
+	if err != nil {
+		return nil, err
+	}
+	success := false
+	defer func() {
+		if !success {
+			wipeIKESAKeys(keys)
+		}
+	}()
+	responseSA, err := ikev2.CreateMultiProposalIKE("aes256-sha256-prfsha256-modp2048")
+	if err != nil {
+		return nil, err
+	}
+	responseSA.Proposals[0].SPI = uint64Bytes(responderSPI)
+	response, err := oldPeer.buildEncryptedResponsePacket(
+		ikev2.ExchangeCREATE_CHILD,
+		decoded.Packet.Header.MessageID,
+		[]ikev2.Payload{
+			responseSA,
+			&ikev2.EncryptedPayloadNonce{Data: responderNonce},
+			&ikev2.EncryptedPayloadKE{Group: ke.Group, Data: dh.PublicKeyBytes()},
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	success = true
+	return &ikeSARekeyTestPeer{
+		Candidate:        ikeSAEncryptionState{SPIi: initiatorSPI, SPIr: responderSPI, Keys: keys},
+		Response:         response,
+		RequestMessageID: decoded.Packet.Header.MessageID,
+	}, nil
 }
 
 func uint64Bytes(v uint64) []byte {

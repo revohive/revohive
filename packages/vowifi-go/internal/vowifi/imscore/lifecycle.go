@@ -68,6 +68,18 @@ func (s *Service) Close() error {
 }
 
 func (s *Service) CloseContext(ctx context.Context) error {
+	return s.closeContext(ctx, true)
+}
+
+// CloseForNetworkChange tears down the IMS userspace network without trying to
+// deregister its Contact. Once SWu reauthentication assigns a different inner
+// address, the old source address is no longer routable through the new Child
+// SA, so a deregistration attempt can only consume its timeout.
+func (s *Service) CloseForNetworkChange(ctx context.Context) error {
+	return s.closeContext(ctx, false)
+}
+
+func (s *Service) closeContext(ctx context.Context, deregister bool) error {
 	if s == nil {
 		return nil
 	}
@@ -75,7 +87,7 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	s.closeOnce.Do(func() {
-		s.closeErr = s.shutdown(ctx)
+		s.closeErr = s.shutdown(ctx, deregister)
 		if s.closeDone != nil {
 			close(s.closeDone)
 		}
@@ -86,7 +98,7 @@ func (s *Service) CloseContext(ctx context.Context) error {
 	return s.closeErr
 }
 
-func (s *Service) shutdown(ctx context.Context) error {
+func (s *Service) shutdown(ctx context.Context, deregister bool) error {
 	s.closing.Store(true)
 	s.stopRPAckJobs()
 	if s.businessCancel != nil {
@@ -117,7 +129,7 @@ func (s *Service) shutdown(ctx context.Context) error {
 	// withdrawing the Contact on the still-protected client flow.
 	s.smsSendMu.Lock()
 	var deregisterErr error
-	if s.registrationStateSnapshot().ContactRegistered && s.sipTx != nil {
+	if deregister && s.registrationStateSnapshot().ContactRegistered && s.sipTx != nil {
 		timeout := s.deregisterTimeout
 		if timeout <= 0 {
 			timeout = defaultDeregisterTimeout
@@ -173,13 +185,25 @@ func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Dur
 }
 
 func (s *Service) registrationLoop(ctx context.Context, interval time.Duration) {
+	consecutiveTransportFailures := 0
 	for {
 		now := s.now()
 		if s.registrationDue(now) {
-			if err := s.Register(ctx); err != nil && ctx.Err() == nil {
+			err := s.Register(ctx)
+			if err == nil {
+				consecutiveTransportFailures = 0
+			} else if ctx.Err() == nil {
 				if errors.Is(err, ErrRegisterAuthorizationUnavailable) {
+					consecutiveTransportFailures = 0
 					s.notifyRegisterError(err)
 					s.TriggerFastReconnect("register_authorization_unavailable")
+					continue
+				}
+				if s.registerTransportFailuresExhausted(err, &consecutiveTransportFailures) {
+					s.notifyRegisterError(err)
+					s.deferRegisterRetry(err, interval)
+					s.TriggerFastReconnect("register_transport_candidates_exhausted")
+					consecutiveTransportFailures = 0
 					continue
 				}
 				switched, switchErr := s.advanceRegistrarForNextRetry(ctx, err)
@@ -228,6 +252,28 @@ func (s *Service) registrationLoop(ctx context.Context, interval time.Duration) 
 		case <-timer.C:
 		}
 	}
+}
+
+func (s *Service) registerTransportFailuresExhausted(err error, failures *int) bool {
+	if failures == nil {
+		return false
+	}
+	var transportErr *RegisterTransportError
+	if !errors.As(err, &transportErr) {
+		*failures = 0
+		return false
+	}
+	*failures++
+	s.registrarMu.RLock()
+	candidateCount := len(s.registrarCandidates)
+	s.registrarMu.RUnlock()
+	// A single registrar gets one retry for a transient packet loss. With
+	// multiple registrars, exhaust each candidate once before rebuilding SWu.
+	budget := candidateCount
+	if budget < 2 {
+		budget = 2
+	}
+	return *failures >= budget
 }
 
 func (s *Service) notifyRegisterError(err error) {

@@ -137,8 +137,14 @@ func TestDispatcherRoutesConcurrentRepliesByMessageID(t *testing.T) {
 	}
 	aRes := make(chan result, 1)
 	bRes := make(chan result, 1)
-	go func() { r, err := s.awaitReply(context.Background(), idA, [][]byte{[]byte("a")}); aRes <- result{r, err} }()
-	go func() { r, err := s.awaitReply(context.Background(), idB, [][]byte{[]byte("b")}); bRes <- result{r, err} }()
+	go func() {
+		r, err := s.awaitReply(context.Background(), idA, [][]byte{[]byte("a")})
+		aRes <- result{r, err}
+	}()
+	go func() {
+		r, err := s.awaitReply(context.Background(), idB, [][]byte{[]byte("b")})
+		bRes <- result{r, err}
+	}()
 
 	waitForCondition(t, 3*time.Second, func() bool { return pipe.sendCount() >= 2 })
 
@@ -304,5 +310,19 @@ func TestDispatcherAnswersNotifyOnlyInformational(t *testing.T) {
 	}
 	if len(decoded.Packet.Payloads) != 0 {
 		t.Fatalf("notify-only INFORMATIONAL should be answered empty, got %d payloads", len(decoded.Packet.Payloads))
+	}
+}
+
+func TestIncomingAuthLifetimeNotifyUpdatesSession(t *testing.T) {
+	s := newEncryptedPacketTestSession()
+	lifetime := []byte{0, 0, 0x70, 0x80} // 28800 seconds
+	if down := s.handleIncomingNotify(&ikev2.EncryptedPayloadNotify{
+		NotifyType: ikev2.NotifyAuthLifetime,
+		Data:       lifetime,
+	}); down {
+		t.Fatal("AUTH_LIFETIME unexpectedly marked the session down")
+	}
+	if got := s.authLifetimeIntervalSeconds(); got != 28800 {
+		t.Fatalf("authLifetime = %d, want 28800", got)
 	}
 }

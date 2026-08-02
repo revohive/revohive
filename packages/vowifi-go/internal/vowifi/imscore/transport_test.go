@@ -74,6 +74,109 @@ func TestSIPNetworkTransportRejectsIncompleteConfiguration(t *testing.T) {
 	}
 }
 
+func TestSIPNetworkTransportProtectedTCPConnectTimeout(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured time.Duration
+		want       time.Duration
+	}{
+		{name: "default", want: 5 * time.Second},
+		{name: "explicit", configured: 3 * time.Second, want: 3 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint, _ := newSIPMemoryEndpointPair()
+			tx, err := NewSIPNetworkTransport(SIPNetworkTransportConfig{
+				UserAgent:                  "timeout-test",
+				LocalHost:                  "2001:db8::10",
+				LocalPort:                  53520,
+				RemoteAddr:                 "[2001:db8::20]:5060",
+				ProtectedTCPConnectTimeout: tc.configured,
+				InnerPacketEndpoint:        endpoint,
+			})
+			if err != nil {
+				t.Fatalf("NewSIPNetworkTransport: %v", err)
+			}
+			defer tx.Close()
+			if tx.protectedTCPConnectTimeout != tc.want {
+				t.Fatalf("protected TCP connect timeout = %s, want %s", tx.protectedTCPConnectTimeout, tc.want)
+			}
+		})
+	}
+}
+
+func TestInstallIPSec3GPPAllowsTCPHandshakePastServeReadinessTimeout(t *testing.T) {
+	clientEndpoint, serverEndpoint := newSIPMemoryEndpointPair()
+	delayedClientEndpoint := &delayedFirstWriteEndpoint{
+		PacketEndpoint: clientEndpoint,
+		delay:          1200 * time.Millisecond,
+	}
+	clientIP := net.ParseIP("2001:db8::10")
+	serverIP := net.ParseIP("2001:db8::20")
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	serverNetwork, err := imsnet.NewNetwork(ctx, imsnet.Config{Endpoint: serverEndpoint, LocalIPv6: serverIP})
+	if err != nil {
+		t.Fatalf("NewNetwork server: %v", err)
+	}
+	defer serverNetwork.Close()
+	clientPolicy, serverPolicy := sipTestIPSecPolicies(clientIP, serverIP)
+	removeServerPolicy, err := serverNetwork.InstallIPSec3GPP(ctx, serverPolicy)
+	if err != nil {
+		t.Fatalf("InstallIPSec3GPP server: %v", err)
+	}
+	defer removeServerPolicy()
+	listener, err := serverNetwork.ListenTCP(ctx, &net.TCPAddr{IP: serverIP, Port: serverPolicy.FlowC.LocalPort})
+	if err != nil {
+		t.Fatalf("server ListenTCP: %v", err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	acceptErr := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			acceptErr <- err
+			return
+		}
+		accepted <- conn
+	}()
+
+	tx, err := NewSIPNetworkTransport(SIPNetworkTransportConfig{
+		UserAgent:                  "delayed-connect-test",
+		LocalHost:                  clientIP.String(),
+		LocalPort:                  53520,
+		RemoteAddr:                 net.JoinHostPort(serverIP.String(), "5060"),
+		ProtectedTCPConnectTimeout: 3 * time.Second,
+		InnerPacketEndpoint:        delayedClientEndpoint,
+	})
+	if err != nil {
+		t.Fatalf("NewSIPNetworkTransport: %v", err)
+	}
+	defer tx.Close()
+	if err := tx.StartInbound(ctx); err != nil {
+		t.Fatalf("StartInbound: %v", err)
+	}
+	startedAt := time.Now()
+	cleanup, err := tx.InstallIPSec3GPP(ctx, clientPolicy)
+	if err != nil {
+		t.Fatalf("InstallIPSec3GPP after delayed TCP SYN: %v", err)
+	}
+	defer cleanup()
+	if elapsed := time.Since(startedAt); elapsed < sipServeReadyTimeout {
+		t.Fatalf("protected TCP setup completed in %s; test did not cross the %s serve-readiness boundary", elapsed, sipServeReadyTimeout)
+	}
+	select {
+	case conn := <-accepted:
+		defer conn.Close()
+	case err := <-acceptErr:
+		t.Fatalf("server Accept: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("server did not accept delayed protected TCP flow: %v", ctx.Err())
+	}
+}
+
 func TestServerFlowCloseKeepsInboundTransportReady(t *testing.T) {
 	tx := &SIPNetworkTransport{
 		logger:                zap.NewNop(),
@@ -804,6 +907,31 @@ func sipTestRekeyIPSecPolicies(clientIP, serverIP net.IP) (ipsec3gpp.Policy, ips
 type sipMemoryEndpoint struct {
 	in   chan []byte
 	peer *sipMemoryEndpoint
+}
+
+type delayedFirstWriteEndpoint struct {
+	imsnet.PacketEndpoint
+	delay   time.Duration
+	delayed bool
+}
+
+func (e *delayedFirstWriteEndpoint) WritePacket(ctx context.Context, packet []byte) error {
+	if !e.delayed {
+		e.delayed = true
+		timer := time.NewTimer(e.delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return ctx.Err()
+		}
+	}
+	return e.PacketEndpoint.WritePacket(ctx, packet)
 }
 
 func newSIPMemoryEndpointPair() (*sipMemoryEndpoint, *sipMemoryEndpoint) {

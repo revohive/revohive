@@ -38,6 +38,16 @@ var ErrNotImplemented = errors.New("vowifi-go swu: not implemented")
 // (0x1335e20).
 var ErrRetransmissionExhausted = errors.New("vowifi-go swu: IKE retransmission exhausted")
 
+const (
+	// IKEv2 does not negotiate generic SA lifetimes. Keep a conservative local
+	// policy so sessions whose ePDG omits AUTH_LIFETIME still rekey before the
+	// common eight-hour hard lifetime. Negotiated or explicitly configured
+	// intervals take precedence.
+	defaultSALifetimeSeconds = 8 * 60 * 60
+	rekeyFailureRetryDelay   = 30 * time.Second
+	maxRekeyFailures         = 3
+)
+
 type NegotiationError struct {
 	Reason string
 	// Retryable marks a recoverable IKE_SA_INIT rejection (cookie challenge or
@@ -107,7 +117,7 @@ type Session struct {
 	ikeRekeyCancel        context.CancelFunc
 	reauthCancel          context.CancelFunc
 	reauthTrigger         chan struct{}
-	rekeyMu               sync.Mutex
+	ikeMaintenanceMu      sync.Mutex
 	reauthMu              sync.Mutex
 	lastRekeyTime         time.Time
 	lastIKERekeyTime      time.Time
@@ -127,10 +137,11 @@ type Session struct {
 	lastInboundTime time.Time
 	ikeFrags        *ikeFragmentCollector
 	// onSessionDown, when set, is invoked instead of cancelling sessionCtx when
-	// the peer tears the SA down (Delete-IKE / Redirect) or is unreachable (DPD
-	// exhaustion). It is the hook a future runtimehost reconnect loop would use;
-	// unset in production today, so triggerSessionDown falls back to cancel.
-	onSessionDown func()
+	// the peer tears the SA down (Delete-IKE / Redirect) or is unreachable (DPD,
+	// rekey, or reauthentication exhaustion). runtimehost wires this to a full
+	// VoWiFi restart; standalone users fall back to cancelling sessionCtx.
+	onSessionDown       func()
+	sessionDownSignaled bool
 }
 
 // DefaultIKEProposals is the IKE SA proposal set used when Config.IKEProposals is
@@ -188,6 +199,8 @@ type Config struct {
 	ChildSARekeyIntervalSeconds int
 	IKESARekeyIntervalSeconds   int
 	ReauthIntervalSeconds       int
+	OnSessionDown               func()
+	OnInnerNetworkChange        func(context.Context, InnerNetworkChange) error
 	// RetryConfig overrides the IKE TaskManager retransmission parameters. A zero
 	// value falls back to the binary defaults (DefaultRetryConfig); tests use a
 	// short timeout to exercise the retransmission path quickly.
@@ -195,6 +208,11 @@ type Config struct {
 	// RetransmitTick overrides the TaskManager's retransmission ticker interval
 	// (default 500 ms). A shorter tick lets tests drive retransmission quickly.
 	RetransmitTick time.Duration
+}
+
+type InnerNetworkChange struct {
+	Previous ikev2.CPConfig
+	Current  ikev2.CPConfig
 }
 
 type IKETransport interface {
@@ -265,6 +283,7 @@ func NewSession(cfg *Config, logger *zap.Logger) *Session {
 		akaProvider:    cfg.AKAProvider,
 		reauthTrigger:  make(chan struct{}, 1),
 		ikeFrags:       newIKEFragmentCollector(),
+		onSessionDown:  cfg.OnSessionDown,
 	}
 	session.configureDefaultAlgorithms()
 	if cfg.FastReauthID != "" && len(cfg.FastReauthMK) > 0 {
@@ -429,16 +448,48 @@ func (s *Session) handshake(ctx context.Context) error {
 
 // connectOnce is the single lifecycle entry shared by the initial ConnectUDP and
 // the reauth path (binary connectOnce 0x1322660): it runs the full handshake and
-// then brings up the established data plane and timers. It does not block — the
-// reauth timer loop drives re-authentication in the background, preserving
-// ConnectUDP's synchronous "return once the tunnel is up" contract.
-func (s *Session) connectOnce(ctx context.Context) error {
+// then brings up the established data plane and timers. Reauthentication passes
+// the network configuration already bound to the upper-layer userspace stack;
+// if the ePDG assigns different addresses, runtimehost rebinds IMS to the new
+// configuration while this established SWu session remains active. A failed
+// upper-layer rebind is returned so the normal full-session recovery can run.
+func (s *Session) connectOnce(ctx context.Context, expectedNetwork *ikev2.CPConfig) error {
 	startedAt := time.Now()
 	if err := s.handshake(ctx); err != nil {
 		return err
 	}
+	var networkChange *InnerNetworkChange
+	if expectedNetwork != nil {
+		negotiated := s.CPConfig()
+		if !sameCPNetworkConfig(*expectedNetwork, negotiated) {
+			networkChange = &InnerNetworkChange{Previous: cloneCPConfig(*expectedNetwork), Current: negotiated}
+		}
+	}
 	s.logSessionEstablished(time.Since(startedAt))
-	return s.bringUpEstablished(ctx)
+	if err := s.bringUpEstablished(ctx); err != nil {
+		return err
+	}
+	if networkChange == nil {
+		return nil
+	}
+	s.logger.Info("IKE 重认证内层网络配置变化，正在重建上层服务",
+		s.swuLogFields(
+			zap.String("old_ipv4", fmt.Sprint(networkChange.Previous.IPv4Addrs)),
+			zap.String("new_ipv4", fmt.Sprint(networkChange.Current.IPv4Addrs)),
+			zap.String("old_ipv6", fmt.Sprint(networkChange.Previous.IPv6Addrs)),
+			zap.String("new_ipv6", fmt.Sprint(networkChange.Current.IPv6Addrs)),
+			zap.String("old_dns", fmt.Sprint(networkChange.Previous.DNS)),
+			zap.String("new_dns", fmt.Sprint(networkChange.Current.DNS)),
+		)...,
+	)
+	if s.cfg.OnInnerNetworkChange == nil {
+		return errors.New("SWu internal network configuration changed during IKE reauthentication without an upper-layer rebind handler")
+	}
+	if err := s.cfg.OnInnerNetworkChange(ctx, *networkChange); err != nil {
+		return fmt.Errorf("rebind upper layer after SWu internal network change: %w", err)
+	}
+	s.logger.Info("IKE 重认证后的上层服务重建完成", s.swuLogFields()...)
+	return nil
 }
 
 // runIKEAuthLoop sends the IKE_AUTH init and walks the EAP challenge rounds until
@@ -519,7 +570,7 @@ func (s *Session) ConnectUDP(ctx context.Context) error {
 		s.abortConnect(socket)
 		return err
 	}
-	if err := s.connectOnce(ctx); err != nil {
+	if err := s.connectOnce(ctx, nil); err != nil {
 		s.abortConnect(socket)
 		return err
 	}
@@ -581,9 +632,9 @@ func (s *Session) bringUpEstablished(ctx context.Context) error {
 // goroutines without touching the data plane, socket, or the reauth loop's own
 // context. The reauth path runs *inside* runIKEReauthLoop, so cancelling
 // reauthCancel here would cancel the very ctx passed to the re-handshake's
-// Connect call; the rekey timers are already serialized by rekeyMu, but DPD
-// (which does not take rekeyMu) must be quiesced before keys are wiped. Close
-// cancels all five timers inline itself.
+// Connect call. DPD, Child/IKE rekey, and reauth share ikeMaintenanceMu, while
+// these cancellations prevent a queued timer from starting after keys are
+// reset. Close cancels all five timers inline itself.
 func (s *Session) stopEstablishedTimers() {
 	// Disarm the unsolicited handler so a key-wiping reauth reset does not race
 	// with the dispatcher trying to decrypt on the old SA.
@@ -790,7 +841,16 @@ func (s *Session) handleIKESAInitResp(resp []byte) error {
 		return fmt.Errorf("compute IKE DH: %w", err)
 	}
 	s.applyNATDetection(packet.Header.SPIr, natSource, natDestination)
-	return s.GenerateIKESAKeys(nonce.Data)
+	if err := s.GenerateIKESAKeys(nonce.Data); err != nil {
+		return err
+	}
+	// IKE_SA_INIT consumes message ID 0. The first IKE_AUTH request on the
+	// initial SA therefore starts at 1; unlike a rekeyed SA, zero is not the next
+	// outbound request ID here.
+	s.mu.Lock()
+	s.nextMessageID = 1
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Session) applyNATDetection(spir uint64, peerSourceHash, peerDestinationHash []byte) {
@@ -1155,6 +1215,8 @@ func (s *Session) handleParsedIKEAuthFinalResp(packet *ikev2.IKEPacket, data []b
 	var sa *ikev2.EncryptedPayloadSA
 	var tsi *ikev2.EncryptedPayloadTS
 	var tsr *ikev2.EncryptedPayloadTS
+	authLifetime := 0
+	hasAuthLifetime := false
 	for _, payload := range packet.Payloads {
 		switch p := payload.(type) {
 		case *ikev2.EncryptedPayloadID:
@@ -1178,6 +1240,14 @@ func (s *Session) handleParsedIKEAuthFinalResp(packet *ikev2.IKEPacket, data []b
 			if p.NotifyType == ikev2.NotifyCookie {
 				return &NegotiationError{Reason: "unexpected cookie in IKE_AUTH final response"}
 			}
+			if p.NotifyType == ikev2.NotifyAuthLifetime {
+				lifetime, err := authLifetimeSecondsFromNotify(p)
+				if err != nil {
+					return err
+				}
+				authLifetime = lifetime
+				hasAuthLifetime = true
+			}
 		}
 	}
 	if idr != nil {
@@ -1197,6 +1267,9 @@ func (s *Session) handleParsedIKEAuthFinalResp(packet *ikev2.IKEPacket, data []b
 		}
 	}
 	s.mu.Lock()
+	if hasAuthLifetime {
+		s.authLifetime = authLifetime
+	}
 	if childSPIr != 0 {
 		s.childSPIr = childSPIr
 	}
@@ -1215,6 +1288,9 @@ func (s *Session) handleParsedIKEAuthFinalResp(packet *ikev2.IKEPacket, data []b
 		s.nextMessageID = packet.Header.MessageID + 1
 	}
 	s.mu.Unlock()
+	if hasAuthLifetime {
+		s.logAuthLifetimeUpdated(authLifetime, "ike_auth")
+	}
 	return nil
 }
 
@@ -1398,14 +1474,14 @@ func (s *Session) startDataPlane(ctx context.Context) error {
 	if _, err := s.requireSocket(); err != nil {
 		return err
 	}
-	endpoint := newUserspaceInnerPacketEndpoint(s)
 	s.innerPacketMu.Lock()
-	old := s.innerPacket
+	if s.innerPacket != nil {
+		s.innerPacketMu.Unlock()
+		return nil
+	}
+	endpoint := newUserspaceInnerPacketEndpoint(s)
 	s.innerPacket = endpoint
 	s.innerPacketMu.Unlock()
-	if old != nil {
-		_ = old.Close()
-	}
 	endpoint.start(ctx)
 	s.logUserspaceDataPlaneStarted()
 	return nil
@@ -1441,6 +1517,33 @@ func cloneCPConfig(cfg ikev2.CPConfig) ikev2.CPConfig {
 		out.DNS = append(out.DNS, cloneIP(ip))
 	}
 	return out
+}
+
+func sameCPNetworkConfig(left, right ikev2.CPConfig) bool {
+	return sameIPSet(left.IPv4Addrs, right.IPv4Addrs) &&
+		sameIPSet(left.IPv6Addrs, right.IPv6Addrs) &&
+		sameIPSet(left.DNS, right.DNS)
+}
+
+func sameIPSet(left, right []net.IP) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	matched := make([]bool, len(right))
+	for _, candidate := range left {
+		found := false
+		for i, peer := range right {
+			if !matched[i] && candidate.Equal(peer) {
+				matched[i] = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 func cloneIP(ip net.IP) net.IP {
@@ -1671,6 +1774,30 @@ func authLifetimeSecondsFromESPProposal(proposal ikev2.Proposal) int {
 	return 0
 }
 
+func authLifetimeSecondsFromNotify(notify *ikev2.EncryptedPayloadNotify) (int, error) {
+	if notify == nil || notify.NotifyType != ikev2.NotifyAuthLifetime {
+		return 0, errors.New("AUTH_LIFETIME notify unavailable")
+	}
+	if notify.ProtocolID != 0 || notify.SPISize != 0 || len(notify.SPI) != 0 {
+		return 0, errors.New("AUTH_LIFETIME notify has invalid protocol or SPI")
+	}
+	if len(notify.Data) != 4 {
+		return 0, fmt.Errorf("AUTH_LIFETIME notify length %d, want 4", len(notify.Data))
+	}
+	lifetime := binary.BigEndian.Uint32(notify.Data)
+	if lifetime == 0 {
+		// RFC 4478 defines zero as "reauthenticate immediately". Represent that as
+		// one second so the timer remains armed without creating a synchronous
+		// reauthentication loop inside IKE_AUTH processing.
+		return 1, nil
+	}
+	maxInt := int(^uint(0) >> 1)
+	if uint64(lifetime) > uint64(maxInt) {
+		return maxInt, nil
+	}
+	return int(lifetime), nil
+}
+
 func espChildSAKeySpec(proposal ikev2.Proposal) (childSAKeySpec, error) {
 	var encTransform ikev2.Transform
 	var hasEnc bool
@@ -1878,6 +2005,15 @@ type decryptedEncryptedPacket struct {
 	FragmentTotal  uint16
 }
 
+// ikeSAEncryptionState is the immutable wire state needed to encrypt or
+// authenticate one IKE exchange. Keeping it separate from Session lets an IKE
+// SA rekey prove the candidate SA before atomically replacing the active SA.
+type ikeSAEncryptionState struct {
+	SPIi uint64
+	SPIr uint64
+	Keys *ikev2.IKESAKeys
+}
+
 func (s *Session) buildEncryptedPacket(exchangeType byte, messageID uint32, payloads []ikev2.Payload) ([]byte, error) {
 	return s.buildEncryptedPayloadPacket(exchangeType, messageID, ikev2.PayloadSK, 0, 0, true, ikev2.FlagInitiator, payloads)
 }
@@ -1897,6 +2033,14 @@ func (s *Session) buildEncryptedPayloadPacket(exchangeType byte, messageID uint3
 	if s == nil {
 		return nil, ErrNotImplemented
 	}
+	s.mu.RLock()
+	state := ikeSAEncryptionState{SPIi: s.spii, SPIr: s.spir, Keys: cloneIKESAKeys(s.keys)}
+	s.mu.RUnlock()
+	defer wipeIKESAKeys(state.Keys)
+	return buildEncryptedPayloadPacketForState(state, exchangeType, messageID, outerPayload, fragmentNumber, fragmentTotal, initiator, flags, payloads)
+}
+
+func buildEncryptedPayloadPacketForState(state ikeSAEncryptionState, exchangeType byte, messageID uint32, outerPayload byte, fragmentNumber, fragmentTotal uint16, initiator bool, flags byte, payloads []ikev2.Payload) ([]byte, error) {
 	firstPayload := firstPayloadType(payloads)
 	emptyInformational := exchangeType == ikev2.ExchangeINFORMATIONAL && len(payloads) == 0
 	if firstPayload == ikev2.PayloadNone && !emptyInformational {
@@ -1910,11 +2054,7 @@ func (s *Session) buildEncryptedPayloadPacket(exchangeType byte, messageID uint3
 			return nil, err
 		}
 	}
-	s.mu.RLock()
-	spii, spir := s.spii, s.spir
-	keys := cloneIKESAKeys(s.keys)
-	s.mu.RUnlock()
-	encrypted, err := encryptIKEPlaintext(keys, initiator, plain)
+	encrypted, err := encryptIKEPlaintext(state.Keys, initiator, plain)
 	if err != nil {
 		return nil, err
 	}
@@ -1924,14 +2064,14 @@ func (s *Session) buildEncryptedPayloadPacket(exchangeType byte, messageID uint3
 		payloadLen += 4
 	}
 	header := &ikev2.IKEHeader{
-		SPIi:         spii,
-		SPIr:         spir,
+		SPIi:         state.SPIi,
+		SPIr:         state.SPIr,
 		NextPayload:  outerPayload,
 		Version:      ikev2.VersionIKEv2,
 		ExchangeType: exchangeType,
 		Flags:        flags,
 		MessageID:    messageID,
-		Length:       uint32(28 + payloadLen + ikeICVLength(keys, initiator)),
+		Length:       uint32(28 + payloadLen + ikeICVLength(state.Keys, initiator)),
 	}
 	out := header.Encode()
 	payloadNext := firstPayload
@@ -1939,7 +2079,7 @@ func (s *Session) buildEncryptedPayloadPacket(exchangeType byte, messageID uint3
 		payloadNext = ikev2.PayloadNone
 	}
 	out = append(out, payloadNext, 0, 0, 0)
-	binary.BigEndian.PutUint16(out[len(out)-2:], uint16(payloadLen+ikeICVLength(keys, initiator)))
+	binary.BigEndian.PutUint16(out[len(out)-2:], uint16(payloadLen+ikeICVLength(state.Keys, initiator)))
 	if outerPayload == ikev2.PayloadSKF {
 		var frag [4]byte
 		binary.BigEndian.PutUint16(frag[0:2], fragmentNumber)
@@ -1947,7 +2087,7 @@ func (s *Session) buildEncryptedPayloadPacket(exchangeType byte, messageID uint3
 		out = append(out, frag[:]...)
 	}
 	out = append(out, encrypted...)
-	out = append(out, ikeIntegritySum(keys, initiator, out)...)
+	out = append(out, ikeIntegritySum(state.Keys, initiator, out)...)
 	return out, nil
 }
 
@@ -1959,6 +2099,14 @@ func (s *Session) decryptEncryptedPacketFrom(data []byte, initiator bool) (*decr
 	if s == nil {
 		return nil, ErrNotImplemented
 	}
+	s.mu.RLock()
+	state := ikeSAEncryptionState{SPIi: s.spii, SPIr: s.spir, Keys: cloneIKESAKeys(s.keys)}
+	s.mu.RUnlock()
+	defer wipeIKESAKeys(state.Keys)
+	return decryptEncryptedPacketFromState(data, initiator, state)
+}
+
+func decryptEncryptedPacketFromState(data []byte, initiator bool, state ikeSAEncryptionState) (*decryptedEncryptedPacket, error) {
 	header, err := ikev2.DecodeHeader(data)
 	if err != nil {
 		return nil, err
@@ -1996,21 +2144,18 @@ func (s *Session) decryptEncryptedPacketFrom(data []byte, initiator bool) (*decr
 		bodyOff = 36
 	}
 
-	s.mu.RLock()
-	keys := cloneIKESAKeys(s.keys)
-	s.mu.RUnlock()
-	icvLen := ikeICVLength(keys, initiator)
+	icvLen := ikeICVLength(state.Keys, initiator)
 	if icvLen > 0 {
 		if limit-bodyOff < icvLen {
 			return nil, errors.New("IKE encrypted payload shorter than ICV")
 		}
-		want := ikeIntegritySum(keys, initiator, data[:limit-icvLen])
+		want := ikeIntegritySum(state.Keys, initiator, data[:limit-icvLen])
 		if !hmac.Equal(data[limit-icvLen:limit], want) {
 			return nil, errors.New("IKE integrity check failed")
 		}
 	}
 	encryptedEnd := limit - icvLen
-	plain, err := decryptIKECiphertext(keys, initiator, data[bodyOff:encryptedEnd])
+	plain, err := decryptIKECiphertext(state.Keys, initiator, data[bodyOff:encryptedEnd])
 	if err != nil {
 		return nil, err
 	}
@@ -2824,8 +2969,11 @@ func (s *Session) RekeyChildSA(ctxs ...context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.rekeyMu.Lock()
-	defer s.rekeyMu.Unlock()
+	s.ikeMaintenanceMu.Lock()
+	defer s.ikeMaintenanceMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !s.lastRekeyTime.IsZero() && time.Since(s.lastRekeyTime) < 30*time.Second {
 		return nil
 	}
@@ -2836,9 +2984,17 @@ func (s *Session) RekeyChildSA(ctxs ...context.Context) error {
 	if err != nil {
 		return err
 	}
+	startedAt := time.Now()
+	s.logger.Info("Child SA rekey 开始",
+		s.swuLogFields(
+			zap.Uint32("message_id", req.MessageID),
+			zap.Uint32("old_spi_r", req.OldChildSPIr),
+			zap.Uint32("new_spi_i", req.ChildSPIi),
+		)...,
+	)
 	// Enqueue the pre-built request (its message ID was assigned by the builder)
-	// and wait for the dispatcher-routed response. The TaskManager retransmits
-	// on loss (G1) and serializes against concurrent DPD/IKE-SA rekey (G3).
+	// and wait for the dispatcher-routed response. ikeMaintenanceMu serializes
+	// lifecycle exchanges while TaskManager retransmits and routes by message ID.
 	reply, err := s.awaitReply(ctx, req.MessageID, [][]byte{req.Packet})
 	if err != nil {
 		return err
@@ -2849,6 +3005,18 @@ func (s *Session) RekeyChildSA(ctxs ...context.Context) error {
 	if req.OldChildSPIr != 0 {
 		_ = s.SendDeleteChildSA(ctx, req.OldChildSPIr)
 	}
+	s.mu.RLock()
+	newSPIr := s.childSPIr
+	s.mu.RUnlock()
+	s.logger.Info("Child SA rekey 成功",
+		s.swuLogFields(
+			zap.Uint32("message_id", req.MessageID),
+			zap.Uint32("old_spi_r", req.OldChildSPIr),
+			zap.Uint32("new_spi_i", req.ChildSPIi),
+			zap.Uint32("new_spi_r", newSPIr),
+			zap.Duration("elapsed", time.Since(startedAt)),
+		)...,
+	)
 	return nil
 }
 
@@ -3074,13 +3242,34 @@ func (s *Session) startChildSARekey(ctx context.Context, interval time.Duration)
 func (s *Session) runChildSARekeyLoop(ctx context.Context, interval time.Duration) {
 	timer := time.NewTimer(childRekeyDelay(interval))
 	defer timer.Stop()
+	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			_ = s.RekeyChildSA(ctx)
-			timer.Reset(childRekeyDelay(interval))
+			err := s.RekeyChildSA(ctx)
+			if err == nil {
+				failures = 0
+				timer.Reset(childRekeyDelay(interval))
+				continue
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			failures++
+			s.logger.Warn("Child SA rekey 失败",
+				s.swuLogFields(zap.Int("consecutive_failures", failures), zap.Error(err))...,
+			)
+			var reject *createChildSARejectError
+			if (errors.As(err, &reject) && reject.NotifyType == ikev2.NotifyChildSANotFound) || failures >= maxRekeyFailures {
+				s.logger.Warn("Child SA rekey 无法收敛，触发完整 IKE 重认证",
+					s.swuLogFields(zap.Int("consecutive_failures", failures))...,
+				)
+				s.Reauthenticate()
+				return
+			}
+			timer.Reset(rekeyFailureRetryDelay)
 		}
 	}
 }
@@ -3088,19 +3277,22 @@ func (s *Session) runChildSARekeyLoop(ctx context.Context, interval time.Duratio
 type ikeSARekeyRequest struct {
 	Packet    []byte
 	MessageID uint32
-	SPIi      uint64
-	SPIr      uint64
+	OldSPIi   uint64
+	OldSPIr   uint64
+	NewSPIi   uint64
 	OldSKD    []byte
 	Nonce     []byte
 	DH        *enginecrypto.DiffieHellman
 }
 
 type ikeSARekeyResult struct {
-	SPIr  uint64
-	Nonce []byte
-	Keys  *ikev2.IKESAKeys
-	DH    *enginecrypto.DiffieHellman
+	NewSPIr uint64
+	Nonce   []byte
+	Keys    *ikev2.IKESAKeys
+	DH      *enginecrypto.DiffieHellman
 }
+
+const firstRekeyedIKESARequestMessageID uint32 = 0
 
 func (s *Session) RekeyIKESA(ctxs ...context.Context) error {
 	if s == nil {
@@ -3110,18 +3302,32 @@ func (s *Session) RekeyIKESA(ctxs ...context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.rekeyMu.Lock()
-	defer s.rekeyMu.Unlock()
+	s.ikeMaintenanceMu.Lock()
+	defer s.ikeMaintenanceMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !s.lastIKERekeyTime.IsZero() && time.Since(s.lastIKERekeyTime) < 30*time.Second {
 		return nil
 	}
-	if _, err := s.requireSocket(); err != nil {
+	socket, err := s.requireSocket()
+	if err != nil {
 		return err
 	}
 	req, err := s.buildIKESARekeyPacket()
 	if err != nil {
 		return err
 	}
+	defer enginecrypto.Wipe(req.OldSKD)
+	startedAt := time.Now()
+	s.logger.Info("IKE SA rekey 开始",
+		s.swuLogFields(
+			zap.Uint32("message_id", req.MessageID),
+			zap.Uint64("old_spi_i", req.OldSPIi),
+			zap.Uint64("old_spi_r", req.OldSPIr),
+			zap.Uint64("new_spi_i", req.NewSPIi),
+		)...,
+	)
 	// Enqueue + await: retransmission and serialization handled by TaskManager.
 	reply, err := s.awaitReply(ctx, req.MessageID, [][]byte{req.Packet})
 	if err != nil {
@@ -3131,8 +3337,61 @@ func (s *Session) RekeyIKESA(ctxs ...context.Context) error {
 	if err != nil {
 		return err
 	}
-	_ = s.SendDeleteIKESA(ctx)
-	s.installRekeyedIKESA(req, result)
+	defer wipeIKESAKeys(result.Keys)
+	validationMessageID, err := s.validateRekeyedIKESA(ctx, req, result)
+	if err != nil {
+		cleanupErr := s.sendDeleteForRekeyCandidate(req, result)
+		s.logger.Warn("IKE SA rekey 候选 SA 验证失败，保留旧 SA",
+			s.swuLogFields(
+				zap.Uint64("old_spi_i", req.OldSPIi),
+				zap.Uint64("old_spi_r", req.OldSPIr),
+				zap.Uint64("new_spi_i", req.NewSPIi),
+				zap.Uint64("new_spi_r", result.NewSPIr),
+				zap.Uint32("validation_message_id", firstRekeyedIKESARequestMessageID),
+				zap.Error(err),
+				zap.NamedError("candidate_delete_error", cleanupErr),
+			)...,
+		)
+		return fmt.Errorf("validate rekeyed IKE SA: %w", err)
+	}
+
+	// Build the old-SA Delete while the old state is still active, but send it
+	// only after the candidate has been committed. This keeps the old SA usable
+	// throughout candidate validation and eliminates the break-before-make gap.
+	deleteMessageID := s.nextIKEMessageID()
+	deletePacket, err := s.buildEncryptedPacket(ikev2.ExchangeINFORMATIONAL, deleteMessageID, []ikev2.Payload{
+		&ikev2.EncryptedPayloadDelete{ProtocolID: ikev2.ProtocolIKE},
+	})
+	if err != nil {
+		_ = s.sendDeleteForRekeyCandidate(req, result)
+		return fmt.Errorf("build old IKE SA delete: %w", err)
+	}
+	if err := s.commitRekeyedIKESA(req, result); err != nil {
+		_ = s.sendDeleteForRekeyCandidate(req, result)
+		return err
+	}
+	if err := socket.SendIKE(deletePacket); err != nil {
+		s.logger.Warn("旧 IKE SA 删除请求发送失败",
+			s.swuLogFields(
+				zap.Uint64("old_spi_i", req.OldSPIi),
+				zap.Uint64("old_spi_r", req.OldSPIr),
+				zap.Uint32("delete_message_id", deleteMessageID),
+				zap.Error(err),
+			)...,
+		)
+	}
+	s.logger.Info("IKE SA rekey 成功",
+		s.swuLogFields(
+			zap.Uint32("message_id", req.MessageID),
+			zap.Uint32("validation_message_id", validationMessageID),
+			zap.Uint32("delete_message_id", deleteMessageID),
+			zap.Uint64("old_spi_i", req.OldSPIi),
+			zap.Uint64("old_spi_r", req.OldSPIr),
+			zap.Uint64("new_spi_i", req.NewSPIi),
+			zap.Uint64("new_spi_r", result.NewSPIr),
+			zap.Duration("elapsed", time.Since(startedAt)),
+		)...,
+	)
 	return nil
 }
 
@@ -3202,21 +3461,13 @@ func (s *Session) buildIKESARekeyPacket() (*ikeSARekeyRequest, error) {
 	return &ikeSARekeyRequest{
 		Packet:    packet,
 		MessageID: messageID,
-		SPIi:      newSPIi,
-		SPIr:      oldSPIr,
+		OldSPIi:   oldSPIi,
+		OldSPIr:   oldSPIr,
+		NewSPIi:   newSPIi,
 		OldSKD:    oldSKD,
 		Nonce:     nonce,
 		DH:        dh,
 	}, nil
-}
-
-func (s *Session) handleRekeyIKESAResp(data []byte, req *ikeSARekeyRequest) error {
-	result, err := s.parseIKESARekeyResp(data, req)
-	if err != nil {
-		return err
-	}
-	s.installRekeyedIKESA(req, result)
-	return nil
 }
 
 func (s *Session) parseIKESARekeyResp(data []byte, req *ikeSARekeyRequest) (*ikeSARekeyResult, error) {
@@ -3273,15 +3524,15 @@ func (s *Session) parseIKESARekeyResp(data []byte, req *ikeSARekeyRequest) (*ike
 	if err != nil {
 		return nil, fmt.Errorf("compute IKE SA rekey DH: %w", err)
 	}
-	keys, err := s.generateIKESARekeyKeys(req.OldSKD, shared, req.Nonce, nonce.Data, req.SPIi, newSPIr)
+	keys, err := s.generateIKESARekeyKeys(req.OldSKD, shared, req.Nonce, nonce.Data, req.NewSPIi, newSPIr)
 	if err != nil {
 		return nil, err
 	}
 	return &ikeSARekeyResult{
-		SPIr:  newSPIr,
-		Nonce: clone(nonce.Data),
-		Keys:  keys,
-		DH:    req.DH,
+		NewSPIr: newSPIr,
+		Nonce:   clone(nonce.Data),
+		Keys:    keys,
+		DH:      req.DH,
 	}, nil
 }
 
@@ -3340,22 +3591,112 @@ func (s *Session) generateIKESARekeyKeys(oldSKD, shared, ni, nr []byte, spii, sp
 	return splitIKESAKeys(keymat, prfKeyLen, integKeyLen, encKeyLen)
 }
 
-func (s *Session) installRekeyedIKESA(req *ikeSARekeyRequest, result *ikeSARekeyResult) {
-	if s == nil || req == nil || result == nil {
-		return
+func (s *Session) validateRekeyedIKESA(ctx context.Context, req *ikeSARekeyRequest, result *ikeSARekeyResult) (uint32, error) {
+	if s == nil {
+		return 0, ErrNotImplemented
+	}
+	if req == nil || result == nil || result.Keys == nil {
+		return 0, errors.New("IKE SA rekey candidate unavailable")
+	}
+	state := ikeSAEncryptionState{SPIi: req.NewSPIi, SPIr: result.NewSPIr, Keys: result.Keys}
+	packet, err := buildEncryptedPayloadPacketForState(
+		state,
+		ikev2.ExchangeINFORMATIONAL,
+		firstRekeyedIKESARequestMessageID,
+		ikev2.PayloadSK,
+		0,
+		0,
+		true,
+		ikev2.FlagInitiator,
+		nil,
+	)
+	if err != nil {
+		return 0, err
+	}
+	reply, err := s.awaitReply(ctx, firstRekeyedIKESARequestMessageID, [][]byte{packet})
+	if err != nil {
+		return 0, err
+	}
+	if len(reply) != 1 {
+		return 0, fmt.Errorf("IKE SA rekey validation returned %d fragments", len(reply))
+	}
+	header, err := ikev2.DecodeHeader(reply[0])
+	if err != nil {
+		return 0, err
+	}
+	if header.SPIi != state.SPIi || header.SPIr != state.SPIr {
+		return 0, errors.New("IKE SA rekey validation SPI mismatch")
+	}
+	if header.MessageID != firstRekeyedIKESARequestMessageID ||
+		header.ExchangeType != ikev2.ExchangeINFORMATIONAL ||
+		header.Flags&ikev2.FlagResponse == 0 {
+		return 0, errors.New("unexpected IKE SA rekey validation response")
+	}
+	if header.NextPayload != ikev2.PayloadSK && header.NextPayload != ikev2.PayloadSKF {
+		return 0, errors.New("IKE SA rekey validation response is not integrity protected")
+	}
+	decoded, err := decryptEncryptedPacketFromState(reply[0], false, state)
+	if err != nil {
+		return 0, fmt.Errorf("authenticate IKE SA rekey validation response: %w", err)
+	}
+	if decoded.FragmentTotal > 1 {
+		return 0, errors.New("fragmented empty IKE SA rekey validation response")
+	}
+	return firstRekeyedIKESARequestMessageID, nil
+}
+
+func (s *Session) sendDeleteForRekeyCandidate(req *ikeSARekeyRequest, result *ikeSARekeyResult) error {
+	if s == nil || req == nil || result == nil || result.Keys == nil {
+		return nil
+	}
+	state := ikeSAEncryptionState{SPIi: req.NewSPIi, SPIr: result.NewSPIr, Keys: result.Keys}
+	packet, err := buildEncryptedPayloadPacketForState(
+		state,
+		ikev2.ExchangeINFORMATIONAL,
+		firstRekeyedIKESARequestMessageID+1,
+		ikev2.PayloadSK,
+		0,
+		0,
+		true,
+		ikev2.FlagInitiator,
+		[]ikev2.Payload{&ikev2.EncryptedPayloadDelete{ProtocolID: ikev2.ProtocolIKE}},
+	)
+	if err != nil {
+		return err
+	}
+	socket, err := s.requireSocket()
+	if err != nil {
+		return err
+	}
+	return socket.SendIKE(packet)
+}
+
+func (s *Session) commitRekeyedIKESA(req *ikeSARekeyRequest, result *ikeSARekeyResult) error {
+	if s == nil {
+		return ErrNotImplemented
+	}
+	if req == nil || result == nil || result.Keys == nil {
+		return errors.New("IKE SA rekey candidate unavailable")
 	}
 	s.mu.Lock()
+	if s.spii != req.OldSPIi || s.spir != req.OldSPIr {
+		s.mu.Unlock()
+		return errors.New("active IKE SA changed before rekey commit")
+	}
 	oldKeys := s.keys
-	s.spii = req.SPIi
-	s.spir = result.SPIr
+	s.spii = req.NewSPIi
+	s.spir = result.NewSPIr
 	s.keys = cloneIKESAKeys(result.Keys)
 	s.dh = result.DH
 	s.ni = clone(req.Nonce)
 	s.nr = clone(result.Nonce)
-	s.nextMessageID = 0
+	// A rekeyed IKE SA has its own message-ID space. Message ID 0 was consumed
+	// by validateRekeyedIKESA, so the next request starts at 1.
+	s.nextMessageID = firstRekeyedIKESARequestMessageID + 1
 	s.lastIKERekeyTime = time.Now()
 	s.mu.Unlock()
 	wipeIKESAKeys(oldKeys)
+	return nil
 }
 
 func (s *Session) SendDeleteIKESA(ctx context.Context) error {
@@ -3429,13 +3770,33 @@ func (s *Session) startIKESARekey(ctx context.Context, interval time.Duration) e
 func (s *Session) runIKESARekeyLoop(ctx context.Context, interval time.Duration) {
 	timer := time.NewTimer(childRekeyDelay(interval))
 	defer timer.Stop()
+	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			_ = s.RekeyIKESA(ctx)
-			timer.Reset(childRekeyDelay(interval))
+			err := s.RekeyIKESA(ctx)
+			if err == nil {
+				failures = 0
+				timer.Reset(childRekeyDelay(interval))
+				continue
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			failures++
+			s.logger.Warn("IKE SA rekey 失败",
+				s.swuLogFields(zap.Int("consecutive_failures", failures), zap.Error(err))...,
+			)
+			if failures >= maxRekeyFailures {
+				s.logger.Warn("IKE SA rekey 无法收敛，触发完整 IKE 重认证",
+					s.swuLogFields(zap.Int("consecutive_failures", failures))...,
+				)
+				s.Reauthenticate()
+				return
+			}
+			timer.Reset(rekeyFailureRetryDelay)
 		}
 	}
 }
@@ -3520,10 +3881,22 @@ func (s *Session) runIKEReauthLoop(ctx context.Context, interval time.Duration) 
 		case <-ctx.Done():
 			return
 		case <-timerC:
-			_ = s.performIKEReauthentication(ctx)
+			if err := s.performIKEReauthentication(ctx); err != nil {
+				if ctx.Err() == nil {
+					s.logger.Warn("IKE 重认证失败，触发会话恢复", s.swuLogFields(zap.Error(err))...)
+					s.triggerSessionDown()
+				}
+				return
+			}
 			resetTimer()
 		case <-s.reauthTrigger:
-			_ = s.performIKEReauthentication(ctx)
+			if err := s.performIKEReauthentication(ctx); err != nil {
+				if ctx.Err() == nil {
+					s.logger.Warn("IKE 重认证失败，触发会话恢复", s.swuLogFields(zap.Error(err))...)
+					s.triggerSessionDown()
+				}
+				return
+			}
 			resetTimer()
 		}
 	}
@@ -3541,28 +3914,34 @@ func (s *Session) performIKEReauthentication(ctx context.Context) error {
 	}
 	s.reauthMu.Lock()
 	defer s.reauthMu.Unlock()
-	s.rekeyMu.Lock()
-	defer s.rekeyMu.Unlock()
+	s.ikeMaintenanceMu.Lock()
+	defer s.ikeMaintenanceMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, err := s.requireSocket(); err != nil {
 		return err
 	}
+	expectedNetwork := s.CPConfig()
 	// G4: quiesce the old SA's timers before re-handshaking (so DPD doesn't fire
 	// against keys that resetForReauthentication is about to wipe), then
-	// re-handshake + re-bring-up the established phase identically to the initial
-	// ConnectUDP path. The IKE runtime (dispatcher + taskMgr on sessionCtx)
-	// persists across reauth — only the SA crypto state is reset — so connectOnce
-	// reuses the already-running transport.
+	// re-handshake + re-bring-up the established phase. The IKE runtime and the
+	// inner-packet endpoint persist across reauth: both are Session resources,
+	// while their IKE/Child SA state is replaced underneath them.
 	s.stopEstablishedTimers()
 	_ = s.SendDeleteIKESA(ctx)
 	s.resetForReauthentication()
-	return s.connectOnce(ctx)
+	return s.connectOnce(ctx, &expectedNetwork)
 }
 
 func (s *Session) resetForReauthentication() {
 	if s == nil {
 		return
 	}
-	s.stopDataPlane()
+	// Keep the endpoint object stable. runtimehost's IMS netstack binds this
+	// endpoint once for the Session lifetime, and WritePacket/ReadPacket resolve
+	// the active Child SA through Session on every packet. Closing and replacing
+	// it here strands the still-live IMS bridge on a permanently closed object.
 	s.mu.Lock()
 	oldKeys := s.keys
 	s.spii = randomUint64()
@@ -3619,20 +3998,57 @@ func (s *Session) DPDProbe(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	maintenanceWaitStarted := time.Now()
+	s.ikeMaintenanceMu.Lock()
+	maintenanceWait := time.Since(maintenanceWaitStarted)
+	defer s.ikeMaintenanceMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, err := s.requireSocket(); err != nil {
 		return err
 	}
+	probeStarted := time.Now()
 	reply, err := s.sendEncryptedWithRetry(ctx, ikev2.ExchangeINFORMATIONAL, nil)
 	if err != nil {
 		if errors.Is(err, ErrRetransmissionExhausted) {
-			s.logger.Warn("DPD probe exhausted retransmissions; signalling session down")
+			s.mu.RLock()
+			spii, spir := s.spii, s.spir
+			lastInbound := s.lastInboundTime
+			s.mu.RUnlock()
+			lastInboundAge := time.Duration(0)
+			if !lastInbound.IsZero() {
+				lastInboundAge = time.Since(lastInbound)
+			}
+			s.logger.Warn("DPD probe exhausted retransmissions; signalling session down",
+				s.swuLogFields(
+					zap.Uint64("spi_i", spii),
+					zap.Uint64("spi_r", spir),
+					zap.Duration("maintenance_wait", maintenanceWait),
+					zap.Duration("elapsed", time.Since(probeStarted)),
+					zap.Duration("last_inbound_age", lastInboundAge),
+				)...,
+			)
 			s.triggerSessionDown()
 		}
 		return err
 	}
-	// The DPD response is an empty INFORMATIONAL; nothing to parse. Drain any
-	// late retransmissions implicitly by completing the request.
-	_ = reply
+	for _, datagram := range reply {
+		header, err := ikev2.DecodeHeader(datagram)
+		if err != nil {
+			return fmt.Errorf("decode DPD response header: %w", err)
+		}
+		if header.NextPayload != ikev2.PayloadSK && header.NextPayload != ikev2.PayloadSKF {
+			return errors.New("DPD response is not integrity protected")
+		}
+	}
+	packet, _, err := s.decryptReply(reply)
+	if err != nil {
+		return fmt.Errorf("authenticate DPD response: %w", err)
+	}
+	if packet == nil || packet.Header == nil || packet.Header.ExchangeType != ikev2.ExchangeINFORMATIONAL || packet.Header.Flags&ikev2.FlagResponse == 0 {
+		return errors.New("invalid DPD response")
+	}
 	return nil
 }
 
@@ -3686,7 +4102,9 @@ func (s *Session) runDPDLoop(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			_ = s.DPDProbe(ctx)
+			if err := s.DPDProbe(ctx); err != nil && ctx.Err() == nil && !errors.Is(err, ErrRetransmissionExhausted) {
+				s.logger.Warn("DPD probe failed", s.swuLogFields(zap.Error(err))...)
+			}
 			timer.Reset(interval)
 		}
 	}
@@ -3777,9 +4195,6 @@ func (s *Session) requireSocket() (*ipsec.SocketManager, error) {
 func (s *Session) nextIKEMessageID() uint32 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.nextMessageID == 0 {
-		s.nextMessageID = 1
-	}
 	id := s.nextMessageID
 	s.nextMessageID++
 	return id
@@ -3806,7 +4221,10 @@ func (s *Session) childSARekeyIntervalSeconds() int {
 	if lifetime := s.authLifetimeIntervalSeconds(); lifetime > 0 {
 		return int(0.8 * float64(lifetime))
 	}
-	return s.cfg.ChildSARekeyIntervalSeconds
+	if s.cfg.ChildSARekeyIntervalSeconds > 0 {
+		return s.cfg.ChildSARekeyIntervalSeconds
+	}
+	return int(0.8 * float64(defaultSALifetimeSeconds))
 }
 
 func (s *Session) ikeSARekeyIntervalSeconds() int {
@@ -3816,20 +4234,31 @@ func (s *Session) ikeSARekeyIntervalSeconds() int {
 	if lifetime := s.authLifetimeIntervalSeconds(); lifetime > 0 {
 		return int(0.875 * float64(lifetime))
 	}
-	return s.cfg.IKESARekeyIntervalSeconds
+	if s.cfg.IKESARekeyIntervalSeconds > 0 {
+		return s.cfg.IKESARekeyIntervalSeconds
+	}
+	return int(0.875 * float64(defaultSALifetimeSeconds))
 }
 
 func (s *Session) reauthIntervalSeconds() int {
 	if s == nil || s.cfg == nil {
 		return 0
 	}
-	if lifetime := s.authLifetimeIntervalSeconds(); lifetime > 60 {
-		capSeconds := lifetime - 30
-		if s.cfg.ReauthIntervalSeconds == 0 || s.cfg.ReauthIntervalSeconds > capSeconds {
-			return capSeconds
+	if lifetime := s.authLifetimeIntervalSeconds(); lifetime > 0 {
+		// start at 90%; ikeReauthDelay adds less than 10% positive jitter, keeping
+		// the actual attempt strictly before the advertised hard deadline.
+		deadlineSafe := lifetime * 9 / 10
+		if deadlineSafe <= 0 {
+			deadlineSafe = 1
+		}
+		if s.cfg.ReauthIntervalSeconds == 0 || s.cfg.ReauthIntervalSeconds > deadlineSafe {
+			return deadlineSafe
 		}
 	}
-	return s.cfg.ReauthIntervalSeconds
+	if s.cfg.ReauthIntervalSeconds > 0 {
+		return s.cfg.ReauthIntervalSeconds
+	}
+	return defaultSALifetimeSeconds * 9 / 10
 }
 
 func (s *Session) authLifetimeIntervalSeconds() int {
@@ -3839,6 +4268,47 @@ func (s *Session) authLifetimeIntervalSeconds() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.authLifetime
+}
+
+func (s *Session) applyAuthLifetime(lifetime int, source string, rearm bool) error {
+	if s == nil || lifetime <= 0 {
+		return errors.New("AUTH_LIFETIME must be positive")
+	}
+	s.mu.Lock()
+	s.authLifetime = lifetime
+	established := s.established
+	ctx := s.sessionCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var cancels []context.CancelFunc
+	if rearm && established {
+		cancels = []context.CancelFunc{s.childRekeyCancel, s.ikeRekeyCancel, s.reauthCancel}
+		s.childRekeyCancel = nil
+		s.ikeRekeyCancel = nil
+		s.reauthCancel = nil
+	}
+	s.mu.Unlock()
+	s.logAuthLifetimeUpdated(lifetime, source)
+	for _, cancel := range cancels {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	if !rearm || !established {
+		return nil
+	}
+	if err := s.StartChildSARekey(ctx); err != nil {
+		return err
+	}
+	if err := s.StartIKESARekey(ctx); err != nil {
+		return err
+	}
+	if err := s.StartIKEReauth(ctx); err != nil {
+		return err
+	}
+	s.logSARekeyTimerParams()
+	return nil
 }
 
 func secondsDuration(seconds int) time.Duration {
@@ -4193,11 +4663,32 @@ func (s *Session) logSARekeyTimerParams() {
 	}
 	childRekeyInterval := secondsDuration(s.childSARekeyIntervalSeconds())
 	ikeRekeyInterval := secondsDuration(s.ikeSARekeyIntervalSeconds())
+	reauthInterval := secondsDuration(s.reauthIntervalSeconds())
+	lifetime := s.authLifetimeIntervalSeconds()
+	lifetimeSource := "negotiated"
+	if lifetime <= 0 {
+		lifetime = defaultSALifetimeSeconds
+		lifetimeSource = "local_default"
+	}
 	s.logger.Info("SA Rekey 定时器启动参数",
 		s.swuLogFields(
 			zap.String("childRekeyInterval", childRekeyInterval.String()),
 			zap.String("ikeRekeyInterval", ikeRekeyInterval.String()),
-			zap.Int("authLifetime", s.authLifetimeIntervalSeconds()),
+			zap.String("reauthInterval", reauthInterval.String()),
+			zap.Int("authLifetime", lifetime),
+			zap.String("lifetimeSource", lifetimeSource),
+		)...,
+	)
+}
+
+func (s *Session) logAuthLifetimeUpdated(lifetime int, source string) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info("IKE AUTH_LIFETIME 已应用",
+		s.swuLogFields(
+			zap.Int("authLifetime", lifetime),
+			zap.String("source", strings.TrimSpace(source)),
 		)...,
 	)
 }

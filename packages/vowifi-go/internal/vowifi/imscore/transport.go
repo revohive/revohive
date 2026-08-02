@@ -18,24 +18,26 @@ import (
 )
 
 const (
-	sipTransportReadyTimeout       = time.Second
-	sipTCPKeepalivePeriod          = 30 * time.Second
-	securityAssociationRetireDelay = 32 * time.Second
-	registrarDiscoveryTimeout      = 5 * time.Second
+	sipServeReadyTimeout              = time.Second
+	defaultProtectedTCPConnectTimeout = 5 * time.Second
+	sipTCPKeepalivePeriod             = 30 * time.Second
+	securityAssociationRetireDelay    = 32 * time.Second
+	registrarDiscoveryTimeout         = 5 * time.Second
 )
 
 type SIPNetworkTransportConfig struct {
-	UserAgent           string
-	LocalHost           string
-	LocalPort           int
-	RemoteAddr          string
-	RegistrarCandidates []string
-	RegistrarDomain     string
-	DNSServers          []net.IP
-	Timeout             time.Duration
-	InnerPacketEndpoint imsnet.PacketEndpoint
-	Diagnostics         SIPDiagnosticConfig
-	Logger              *zap.Logger
+	UserAgent                  string
+	LocalHost                  string
+	LocalPort                  int
+	RemoteAddr                 string
+	RegistrarCandidates        []string
+	RegistrarDomain            string
+	DNSServers                 []net.IP
+	Timeout                    time.Duration
+	ProtectedTCPConnectTimeout time.Duration
+	InnerPacketEndpoint        imsnet.PacketEndpoint
+	Diagnostics                SIPDiagnosticConfig
+	Logger                     *zap.Logger
 }
 
 // SIPNetworkTransport owns the single userspace IP stack attached to the SWu
@@ -51,11 +53,12 @@ type SIPNetworkTransport struct {
 	remoteIP            net.IP
 	bootstrapRemoteAddr string
 	// Immutable discovery output; Service owns candidate health and selection.
-	registrarCandidates []string
-	bootstrapConn       net.PacketConn
-	bootstrapClient     *sipgo.Client
-	timeout             time.Duration
-	sipDump             *sipDiagnosticLogger
+	registrarCandidates        []string
+	bootstrapConn              net.PacketConn
+	bootstrapClient            *sipgo.Client
+	timeout                    time.Duration
+	protectedTCPConnectTimeout time.Duration
+	sipDump                    *sipDiagnosticLogger
 
 	mu                      sync.RWMutex
 	installMu               sync.Mutex
@@ -215,25 +218,30 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		return nil, err
 	}
 	remoteAddr := net.JoinHostPort(remoteIP.String(), fmt.Sprint(remotePort))
+	protectedTCPConnectTimeout := cfg.ProtectedTCPConnectTimeout
+	if protectedTCPConnectTimeout <= 0 {
+		protectedTCPConnectTimeout = defaultProtectedTCPConnectTimeout
+	}
 	t := &SIPNetworkTransport{
-		ua:                  ua,
-		server:              server,
-		network:             network,
-		localIP:             append(net.IP(nil), localIP...),
-		remoteIP:            append(net.IP(nil), remoteIP...),
-		bootstrapRemoteAddr: remoteAddr,
-		registrarCandidates: append([]string(nil), registrarCandidates...),
-		bootstrapConn:       bootstrapConn,
-		bootstrapClient:     bootstrapClient,
-		activeClient:        bootstrapClient,
-		activeRemoteAddr:    remoteAddr,
-		activeNetwork:       "udp",
-		timeout:             cfg.Timeout,
-		sipDump:             sipDump,
-		bootstrapServeDone:  make(chan struct{}),
-		inboundHandlers:     make(map[sip.RequestMethod]SIPInboundHandler),
-		serverFlows:         make(map[uint64]*serverFlowConn),
-		logger:              logger,
+		ua:                         ua,
+		server:                     server,
+		network:                    network,
+		localIP:                    append(net.IP(nil), localIP...),
+		remoteIP:                   append(net.IP(nil), remoteIP...),
+		bootstrapRemoteAddr:        remoteAddr,
+		registrarCandidates:        append([]string(nil), registrarCandidates...),
+		bootstrapConn:              bootstrapConn,
+		bootstrapClient:            bootstrapClient,
+		activeClient:               bootstrapClient,
+		activeRemoteAddr:           remoteAddr,
+		activeNetwork:              "udp",
+		timeout:                    cfg.Timeout,
+		protectedTCPConnectTimeout: protectedTCPConnectTimeout,
+		sipDump:                    sipDump,
+		bootstrapServeDone:         make(chan struct{}),
+		inboundHandlers:            make(map[sip.RequestMethod]SIPInboundHandler),
+		serverFlows:                make(map[uint64]*serverFlowConn),
+		logger:                     logger,
 	}
 	return t, nil
 }
@@ -829,8 +837,22 @@ func sipPortFromAddr(raw string) int {
 }
 
 func (t *SIPNetworkTransport) openProtectedClientFlow(ctx context.Context, localPort, remotePort int) (*protectedClientFlow, error) {
+	statsBefore := t.NetworkStats()
+	startedAt := time.Now()
 	conn, err := t.dialProtectedClientFlow(ctx, localPort, remotePort)
 	if err != nil {
+		stats := t.NetworkStats()
+		t.logger.Warn("IMS protected client TCP flow 建立失败",
+			zap.String("local", (&net.TCPAddr{IP: t.localIP, Port: localPort}).String()),
+			zap.String("remote", (&net.TCPAddr{IP: t.remoteIP, Port: remotePort}).String()),
+			zap.Duration("connect_timeout", t.protectedTCPConnectTimeout),
+			zap.Duration("elapsed", time.Since(startedAt)),
+			zap.Uint64("attempt_outbound_packets", stats.OutboundPackets-statsBefore.OutboundPackets),
+			zap.Uint64("attempt_inbound_packets", stats.InboundPackets-statsBefore.InboundPackets),
+			zap.Uint64("attempt_outbound_errors", stats.OutboundErrors-statsBefore.OutboundErrors),
+			zap.Uint64("attempt_inbound_errors", stats.InboundErrors-statsBefore.InboundErrors),
+			zap.Error(err),
+		)
 		return nil, err
 	}
 	if t.sipDump != nil {
@@ -877,7 +899,11 @@ func (t *SIPNetworkTransport) dialProtectedClientFlow(ctx context.Context, local
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	retryCtx, cancel := context.WithTimeout(ctx, sipTransportReadyTimeout)
+	connectTimeout := t.protectedTCPConnectTimeout
+	if connectTimeout <= 0 {
+		connectTimeout = defaultProtectedTCPConnectTimeout
+	}
+	retryCtx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 	localAddr := &net.TCPAddr{IP: t.localIP, Port: localPort}
 	remoteAddr := &net.TCPAddr{IP: t.remoteIP, Port: remotePort}
@@ -1152,7 +1178,7 @@ func (t *SIPNetworkTransport) closeServerFlows() error {
 	for _, flow := range flows {
 		closeErr = errors.Join(closeErr, flow.Shutdown())
 	}
-	deadline := time.NewTimer(sipTransportReadyTimeout)
+	deadline := time.NewTimer(sipServeReadyTimeout)
 	defer deadline.Stop()
 	for _, flow := range flows {
 		select {
@@ -1345,7 +1371,7 @@ func waitForSIPServeReady(ctx context.Context, role string, ready <-chan struct{
 	if ready == nil {
 		return fmt.Errorf("IMS SIP %s readiness signal unavailable", role)
 	}
-	readyCtx, cancel := context.WithTimeout(ctx, sipTransportReadyTimeout)
+	readyCtx, cancel := context.WithTimeout(ctx, sipServeReadyTimeout)
 	defer cancel()
 	select {
 	case <-ready:
@@ -1465,7 +1491,7 @@ func (f *protectedClientFlow) Close() error {
 		f.finish(f.closeErr)
 		<-f.serveDone
 		if f.feed.Registered() {
-			timer := time.NewTimer(sipTransportReadyTimeout)
+			timer := time.NewTimer(sipServeReadyTimeout)
 			select {
 			case <-f.conn.Closed():
 				if !timer.Stop() {

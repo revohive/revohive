@@ -265,15 +265,17 @@ type StartRequest struct {
 }
 
 type Instance struct {
-	mu          sync.RWMutex
-	state       State
-	service     messaging.Service
-	swuSession  *swu.Session
-	observers   []Observer
-	notifier    func(string)
-	smsNotifier func(dev, sender, content string, ts time.Time)
-	stopped     bool
-	obs         map[string]any
+	lifecycleOnce  sync.Once
+	lifecycleToken chan struct{}
+	mu             sync.RWMutex
+	state          State
+	service        messaging.Service
+	swuSession     *swu.Session
+	observers      []Observer
+	notifier       func(string)
+	smsNotifier    func(dev, sender, content string, ts time.Time)
+	stopped        bool
+	obs            map[string]any
 }
 
 type swuStartConnector func(context.Context, *swu.Config, *zap.Logger) (*swu.Session, error)
@@ -725,6 +727,12 @@ func buildSWUConfig(req StartRequest) (*swu.Config, error) {
 	if len(espProposals) == 0 {
 		espProposals = append([]string(nil), swu.DefaultESPProposals...)
 	}
+	var onSessionDown func()
+	if reconnectHandler := req.ReconnectHandler; reconnectHandler != nil {
+		onSessionDown = func() {
+			reconnectHandler("swu_session_down")
+		}
+	}
 	return &swu.Config{
 		SessionID:             req.TraceID,
 		DeviceID:              req.DeviceID,
@@ -743,6 +751,7 @@ func buildSWUConfig(req StartRequest) (*swu.Config, error) {
 		DPDIntervalSeconds:    carrierCfg.DPDIntervalSeconds,
 		NATKeepaliveSeconds:   carrierCfg.NATKeepaliveSeconds,
 		ReauthIntervalSeconds: carrierCfg.ReauthIntervalSeconds,
+		OnSessionDown:         onSessionDown,
 	}, nil
 }
 
@@ -761,6 +770,46 @@ func normalizeEPDGUDPAddr(epdg string) string {
 		return net.JoinHostPort(strings.Trim(epdg, "[]"), "500")
 	}
 	return net.JoinHostPort(epdg, "500")
+}
+
+func createAndStartIMSService(ctx context.Context, req StartRequest, prepared *identity.PreparedSession, swuCfg *swu.Config, session *swu.Session) (messaging.Service, error) {
+	if newIMSServiceForStart == nil {
+		return nil, errors.New("IMS service factory unavailable")
+	}
+	service, err := newIMSServiceForStart(req, prepared, swuCfg, session)
+	if err != nil {
+		return nil, err
+	}
+	if starter, ok := service.(interface{ Start(context.Context) error }); ok {
+		if err := starter.Start(context.WithoutCancel(ctx)); err != nil {
+			_ = closeIMSService(context.Background(), service)
+			return nil, err
+		}
+	}
+	return service, nil
+}
+
+func (i *Instance) lockLifecycle(ctx context.Context) error {
+	if i == nil {
+		return errors.New("runtime instance unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	i.lifecycleOnce.Do(func() {
+		i.lifecycleToken = make(chan struct{}, 1)
+		i.lifecycleToken <- struct{}{}
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-i.lifecycleToken:
+		return nil
+	}
+}
+
+func (i *Instance) unlockLifecycle() {
+	i.lifecycleToken <- struct{}{}
 }
 
 func Start(ctx context.Context, req StartRequest) (*Instance, error) {
@@ -832,6 +881,8 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 		prepared = &p
 		req.Prepared = prepared
 	}
+	serviceReq := req
+	serviceReq.Dispatch = runtimeStateDispatcher{inst: inst, next: req.Dispatch}
 	swuCfg, err := buildSWUConfig(req)
 	if err != nil {
 		inst.setError("swu_config", err.Error(), "swu_config_failed")
@@ -840,7 +891,11 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 	if !proceed() {
 		return inst, context.Canceled
 	}
-	session, err := connectSWUForStart(ctx, swuCfg, currentLogger())
+	var session *swu.Session
+	swuCfg.OnInnerNetworkChange = func(changeCtx context.Context, change swu.InnerNetworkChange) error {
+		return inst.rebindIMSAfterSWuNetworkChange(changeCtx, serviceReq, prepared, swuCfg, session, change)
+	}
+	session, err = connectSWUForStart(ctx, swuCfg, currentLogger())
 	if err != nil {
 		inst.setError("swu_connect", err.Error(), "swu_connect_failed")
 		return inst, err
@@ -853,27 +908,11 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 		inst.setError("aborted", "runtime start aborted", "should_run=false")
 		return inst, context.Canceled
 	}
-	serviceReq := req
-	serviceReq.Dispatch = runtimeStateDispatcher{inst: inst, next: req.Dispatch}
-	if newIMSServiceForStart == nil {
-		_ = session.Close()
-		err := errors.New("IMS service factory unavailable")
-		inst.setError("imscore", err.Error(), "imscore_create_failed")
-		return inst, err
-	}
-	service, serviceErr := newIMSServiceForStart(serviceReq, prepared, swuCfg, session)
+	service, serviceErr := createAndStartIMSService(ctx, serviceReq, prepared, swuCfg, session)
 	if serviceErr != nil {
 		_ = session.Close()
 		inst.setError("imscore", serviceErr.Error(), "imscore_create_failed")
 		return inst, serviceErr
-	}
-	if starter, ok := service.(interface{ Start(context.Context) error }); ok {
-		if err := starter.Start(context.WithoutCancel(ctx)); err != nil {
-			_ = closeIMSService(context.Background(), service)
-			_ = session.Close()
-			inst.setError("imscore", err.Error(), "imscore_start_failed")
-			return inst, err
-		}
 	}
 	inst.mu.Lock()
 	inst.swuSession = session
@@ -904,6 +943,95 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 		})
 	}
 	return inst, nil
+}
+
+func (i *Instance) rebindIMSAfterSWuNetworkChange(ctx context.Context, req StartRequest, prepared *identity.PreparedSession, swuCfg *swu.Config, session *swu.Session, change swu.InnerNetworkChange) error {
+	if i == nil || session == nil {
+		return errors.New("runtime IMS rebind session unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := i.lockLifecycle(ctx); err != nil {
+		return err
+	}
+	publishState := false
+	defer func() {
+		i.unlockLifecycle()
+		if publishState {
+			i.publish(context.Background(), "state")
+		}
+	}()
+
+	i.mu.Lock()
+	if i.stopped || i.swuSession != session {
+		i.mu.Unlock()
+		return context.Canceled
+	}
+	oldService := i.service
+	i.service = nil
+	i.state.IMSReady = false
+	i.state.SMSReady = false
+	i.state.LastReason = "swu_inner_network_rebind"
+	i.state.UpdatedAt = time.Now()
+	if i.obs == nil {
+		i.obs = make(map[string]any)
+	}
+	i.obs["ims_ready"] = false
+	i.obs["sms_ready"] = false
+	i.obs["sms_service"] = false
+	i.obs["status"] = i.state.LastReason
+	i.mu.Unlock()
+	publishState = true
+
+	logger := currentLogger()
+	logger.Info("SWu 重认证内层网络变化，正在重建 IMS",
+		zap.String("trace_id", req.TraceID),
+		zap.String("device_id", req.DeviceID),
+		zap.String("old_ipv4", fmt.Sprint(change.Previous.IPv4Addrs)),
+		zap.String("new_ipv4", fmt.Sprint(change.Current.IPv4Addrs)),
+		zap.String("old_ipv6", fmt.Sprint(change.Previous.IPv6Addrs)),
+		zap.String("new_ipv6", fmt.Sprint(change.Current.IPv6Addrs)),
+	)
+	if err := closeIMSServiceForNetworkChange(ctx, oldService); err != nil {
+		return fmt.Errorf("close IMS service for SWu network change: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	i.mu.RLock()
+	aborted := i.stopped || i.swuSession != session
+	i.mu.RUnlock()
+	if aborted {
+		return context.Canceled
+	}
+
+	newService, err := createAndStartIMSService(ctx, req, prepared, swuCfg, session)
+	if err != nil {
+		return fmt.Errorf("start IMS service after SWu network change: %w", err)
+	}
+
+	i.mu.Lock()
+	if i.stopped || i.swuSession != session {
+		i.mu.Unlock()
+		_ = closeIMSServiceForNetworkChange(context.Background(), newService)
+		return context.Canceled
+	}
+	i.service = newService
+	if i.obs == nil {
+		i.obs = make(map[string]any)
+	}
+	i.obs["sms_service"] = true
+	i.mu.Unlock()
+	logger.Info("IMS 已基于重认证后的内层网络重新启动，等待 REGISTER",
+		zap.String("trace_id", req.TraceID),
+		zap.String("device_id", req.DeviceID),
+	)
+	return nil
 }
 
 func (i *Instance) State() State {
@@ -1022,6 +1150,8 @@ func (i *Instance) Stop(ctx context.Context) error {
 	i.state.UpdatedAt = time.Now()
 	i.state.LastReason = "stopped"
 	i.mu.Unlock()
+	i.publish(context.Background(), "state")
+
 	serviceErr := closeIMSService(ctx, service)
 	if session != nil {
 		// §2.8 note4: Stop must honour ctx (the host uses a ~10s timeout), so
@@ -1036,8 +1166,14 @@ func (i *Instance) Stop(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}
-	i.publish(context.Background(), "state")
-	return serviceErr
+	// A rebind owns any IMS service it detached before Stop claimed the
+	// Instance. Join that transaction after the live service and SWu session
+	// have been revoked, so a timeout cannot leave a usable old tunnel behind.
+	lifecycleErr := i.lockLifecycle(ctx)
+	if lifecycleErr == nil {
+		i.unlockLifecycle()
+	}
+	return errors.Join(serviceErr, lifecycleErr)
 }
 
 func (i *Instance) StopShared(ctx context.Context) error {
@@ -1190,4 +1326,13 @@ func closeIMSService(ctx context.Context, service messaging.Service) error {
 		return closer.Close()
 	}
 	return nil
+}
+
+func closeIMSServiceForNetworkChange(ctx context.Context, service messaging.Service) error {
+	if closer, ok := service.(interface {
+		CloseForNetworkChange(context.Context) error
+	}); ok {
+		return closer.CloseForNetworkChange(ctx)
+	}
+	return closeIMSService(ctx, service)
 }

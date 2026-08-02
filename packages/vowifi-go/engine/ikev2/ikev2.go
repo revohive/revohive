@@ -89,7 +89,11 @@ const (
 	NotifyUseTransportMode          uint16 = 16391
 	NotifyRekeySA                   uint16 = 16393
 	NotifyMOBIKESupported           uint16 = 16396
-	NotifyEAPOnlyAuthentication     uint16 = 16417
+	// NotifyAuthLifetime carries the number of seconds before the initiator must
+	// repeat authentication (RFC 4478). It is sent in a protected IKE_AUTH or
+	// INFORMATIONAL exchange with ProtocolID=0 and no SPI.
+	NotifyAuthLifetime          uint16 = 16403
+	NotifyEAPOnlyAuthentication uint16 = 16417
 	// NotifyVendorStatus16410 is a vendor-private status notify the vohive binary
 	// appends to every IKE_AUTH request (buildIKEAuthInitPayloads 0x133b360, no
 	// data, ProtocolID 0). Meaning undocumented; replicated for parity.
@@ -97,7 +101,7 @@ const (
 	// NotifyInitialContact (RFC 7296 §1.4, type 16384) tells the responder this is
 	// the only SA currently active for this initiator SPI. Binary appends it to the
 	// IKE_AUTH request.
-	NotifyInitialContact uint16 = 16384
+	NotifyInitialContact  uint16 = 16384
 	NotifyChildSANotFound uint16 = 44
 	// NotifyInvalidKEPayload (RFC 7296 §3.10.1, type 17) is an IKE_SA_INIT error
 	// response whose 2-byte data is the DH group the responder wants; the
@@ -1169,6 +1173,8 @@ func NotifyTypeToString(t uint16) string {
 		return "USE_TRANSPORT_MODE"
 	case NotifyRekeySA:
 		return "REKEY_SA"
+	case NotifyAuthLifetime:
+		return "AUTH_LIFETIME"
 	case NotifyEAPOnlyAuthentication:
 		return "EAP_ONLY_AUTHENTICATION"
 	case NotifyChildSANotFound:

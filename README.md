@@ -62,6 +62,9 @@ make build
 # 构建全部支持的 Linux 架构
 make build-all
 
+# 复用上一次构建的前端产物，仅重新编译全部后端架构
+make build-no-frontend
+
 # 构建容器镜像
 docker compose build
 ```

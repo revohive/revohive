@@ -319,6 +319,17 @@ func (s *Session) handlePeerDeleteESP(del *ikev2.EncryptedPayloadDelete) [][]byt
 // userspace transport to the new address is not implemented yet.
 func (s *Session) handleIncomingNotify(notify *ikev2.EncryptedPayloadNotify) (sessionDown bool) {
 	switch notify.NotifyType {
+	case ikev2.NotifyAuthLifetime:
+		lifetime, err := authLifetimeSecondsFromNotify(notify)
+		if err != nil {
+			s.logger.Warn("invalid AUTH_LIFETIME notify", zap.Error(err))
+			return false
+		}
+		if err := s.applyAuthLifetime(lifetime, "informational", true); err != nil {
+			s.logger.Warn("failed to rearm SA lifetime timers", zap.Error(err))
+			s.triggerSessionDown()
+		}
+		return false
 	case ikev2.NotifyAdditionalIP, ikev2.NotifyUpdateSAAddresses:
 		s.logger.Debug("received MOBIKE notify from peer", zap.Uint16("notify", notify.NotifyType))
 		return false
@@ -445,10 +456,26 @@ func (s *Session) decryptReply(reply [][]byte) (*ikev2.IKEPacket, []byte, error)
 // / DPD exhaustion). If a session-down callback is registered it runs async;
 // otherwise the session context is cancelled so Close-time cleanup unblocks.
 func (s *Session) triggerSessionDown() {
-	s.mu.RLock()
+	s.mu.Lock()
+	if s.sessionDownSignaled {
+		s.mu.Unlock()
+		return
+	}
+	s.sessionDownSignaled = true
 	cb := s.onSessionDown
 	cancel := s.sessionCancel
-	s.mu.RUnlock()
+	s.mu.Unlock()
+	// A session-down callback may take time to enter runtimehost teardown. Stop
+	// every established-phase timer synchronously so no queued DPD/rekey/reauth
+	// operation can start against an SA that is already being replaced.
+	s.stopEstablishedTimers()
+	s.mu.Lock()
+	reauthCancel := s.reauthCancel
+	s.reauthCancel = nil
+	s.mu.Unlock()
+	if reauthCancel != nil {
+		reauthCancel()
+	}
 	if cb != nil {
 		go cb()
 		return

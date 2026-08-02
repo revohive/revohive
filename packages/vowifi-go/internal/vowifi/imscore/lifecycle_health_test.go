@@ -188,6 +188,52 @@ func TestServiceCloseDeregistersAuthenticatedContactBeforeTransportClose(t *test
 	}
 }
 
+func TestServiceCloseForNetworkChangeSkipsUnroutableDeregister(t *testing.T) {
+	tx := &healthTestSIPTransport{}
+	tx.handle = func(_ context.Context, index int, req *sip.Request) (*sip.Response, error) {
+		switch index {
+		case 1:
+			return lifecycleREGISTERChallenge(req, lifecycleAKANonce(0x10)), nil
+		case 2:
+			res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
+			res.AppendHeader(sip.NewHeader("Expires", "3600"))
+			return res, nil
+		default:
+			return nil, errors.New("unexpected SIP transaction")
+		}
+	}
+	svc := NewService(Config{
+		DeviceID:     "dev-network-change",
+		IMSI:         "001010123456789",
+		SIPTransport: tx,
+		SIM:          &fakeAKAProvider{res: swusim.AKAResult{RES: []byte{0x11, 0x22, 0x33, 0x44}}},
+		SIP: SIPMessageConfig{
+			Domain:       "ims.example",
+			LocalHost:    "192.0.2.10",
+			LocalPort:    5090,
+			Transport:    "tcp",
+			SecAgreeMode: "off",
+		},
+	})
+	if err := svc.Register(context.Background()); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := svc.CloseForNetworkChange(context.Background()); err != nil {
+		t.Fatalf("CloseForNetworkChange: %v", err)
+	}
+
+	requests, closed := tx.snapshot()
+	if !closed {
+		t.Fatal("transport was not closed during network rebind")
+	}
+	if len(requests) != 2 {
+		t.Fatalf("SIP requests=%d want only the two initial REGISTER requests", len(requests))
+	}
+	if state := svc.registrationStateSnapshot(); svc.IsRegistered() || state.ContactRegistered {
+		t.Fatal("service remained registered after network-change teardown")
+	}
+}
+
 func TestServiceCloseCancelsInFlightBusinessBeforeDeregister(t *testing.T) {
 	started := make(chan struct{})
 	svc := NewService(Config{
@@ -404,6 +450,33 @@ func TestInboundListenerFailureTriggersFastReconnect(t *testing.T) {
 	}
 	if svc.IsRegistered() || svc.registrationStateSnapshot().SMSReady {
 		t.Fatal("inbound listener failure did not clear readiness")
+	}
+}
+
+func TestRegisterTransportFailuresExhaustRegistrarCandidates(t *testing.T) {
+	svc := NewService(Config{SIP: SIPMessageConfig{
+		RemoteAddr: "192.0.2.1:5060",
+		RegistrarCandidates: []string{
+			"192.0.2.1:5060",
+			"192.0.2.2:5060",
+			"192.0.2.3:5060",
+		},
+	}})
+	failures := 0
+	transportErr := &RegisterTransportError{Operation: "refresh", Err: context.DeadlineExceeded}
+	if svc.registerTransportFailuresExhausted(transportErr, &failures) {
+		t.Fatal("first registrar transport failure exhausted the candidate set")
+	}
+	if svc.registerTransportFailuresExhausted(transportErr, &failures) {
+		t.Fatal("second registrar transport failure exhausted the candidate set")
+	}
+	if !svc.registerTransportFailuresExhausted(transportErr, &failures) {
+		t.Fatal("third registrar transport failure did not exhaust three candidates")
+	}
+
+	responseErr := &RegisterResponseError{Operation: "refresh", StatusCode: 503}
+	if svc.registerTransportFailuresExhausted(responseErr, &failures) || failures != 0 {
+		t.Fatalf("non-transport result did not reset failures: %d", failures)
 	}
 }
 
