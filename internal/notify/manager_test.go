@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/iniwex5/vohive/internal/config"
+	"github.com/iniwex5/vohive/internal/device"
 	"github.com/iniwex5/vohive/pkg/logger"
 )
 
@@ -100,11 +101,11 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) {
 
 func TestManagerNotifyEventsToWebhookWithTemplate(t *testing.T) {
 	var mu sync.Mutex
-	var payloads []webhookPayload
+	var payloads []map[string]any
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		var payload webhookPayload
+		var payload map[string]any
 		_ = json.Unmarshal(body, &payload)
 		mu.Lock()
 		payloads = append(payloads, payload)
@@ -113,7 +114,7 @@ func TestManagerNotifyEventsToWebhookWithTemplate(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	wh, err := NewWebhookChannel(webhookConfigForTest(srv.URL, "[{{device_label}}] {{text}}"))
+	wh, err := NewWebhookChannel(webhookConfigForTest(srv.URL))
 	if err != nil {
 		t.Fatalf("NewWebhookChannel() error = %v", err)
 	}
@@ -121,7 +122,7 @@ func TestManagerNotifyEventsToWebhookWithTemplate(t *testing.T) {
 	m := &Manager{channels: []Channel{wh}}
 
 	ts := time.Date(2026, 4, 13, 12, 0, 0, 0, time.UTC)
-	m.NotifySMS("wwan0", "+8613800000000", "hello", ts)
+	m.NotifySMS(device.SMSNotification{DeviceID: "wwan0", From: "+8613800000000", To: "+8613900000000", Text: "hello", Source: "蜂窝", Time: ts})
 	m.NotifyIPRotated("wwan0", "1.1.1.1", "2.2.2.2", 2*time.Second)
 	m.NotifyRaw("raw message")
 
@@ -135,15 +136,18 @@ func TestManagerNotifyEventsToWebhookWithTemplate(t *testing.T) {
 	if len(payloads) != 3 {
 		t.Fatalf("payload count=%d, want=3", len(payloads))
 	}
-	byEvent := make(map[string]webhookPayload, len(payloads))
+	byEvent := make(map[string]map[string]any, len(payloads))
 	for _, payload := range payloads {
-		byEvent[payload.Event] = payload
+		byEvent[payload["event"].(string)] = payload
 	}
-	if got := byEvent["sms_received"].Text; got != "[wwan0] 收到新短信 / 蜂窝\n设备  wwan0\n号码  +8613800000000\n时间  2026-04-13 12:00:00\n内容  hello" {
+	if got := byEvent["sms_received"]["text"]; got != "hello" {
 		t.Fatalf("sms text=%q", got)
 	}
-	if got := byEvent["ip_rotated"].Meta.DeviceID; got != "wwan0" {
-		t.Fatalf("ip_rotated meta.device_id=%q", got)
+	if got := byEvent["sms_received"]["to"]; got != "+8613900000000" {
+		t.Fatalf("sms to=%q", got)
+	}
+	if got := byEvent["ip_rotated"]["device_id"]; got != "wwan0" {
+		t.Fatalf("ip_rotated device_id=%q", got)
 	}
 	if _, ok := byEvent["raw"]; !ok {
 		t.Fatal("raw event missing")
@@ -193,7 +197,7 @@ func TestManagerNotifySMSLogsBroadcastSummary(t *testing.T) {
 	defer logger.GlobalBroadcaster.Unsubscribe(ch)
 
 	ts := time.Date(2026, 4, 13, 12, 0, 0, 0, time.UTC)
-	m.NotifySMS("wwan0", "+8613800000000", "hello", ts)
+	m.NotifySMS(device.SMSNotification{DeviceID: "wwan0", From: "+8613800000000", Text: "hello", Time: ts})
 
 	entry := waitLogEntry(t, ch, func(entry logger.LogEntry) bool {
 		return entry.Message == "开始发送短信通知"
@@ -210,15 +214,9 @@ func TestManagerNotifySMSLogsBroadcastSummary(t *testing.T) {
 func TestManagerNotifySMSWithSourceUsesProvidedSourceLabel(t *testing.T) {
 	capture := &captureChannel{}
 	m := &Manager{channels: []Channel{capture}}
-	notifier, ok := any(m).(interface {
-		NotifySMSWithSource(deviceID, sender, content, source string, timestamp time.Time)
-	})
-	if !ok {
-		t.Fatal("NotifySMSWithSource missing")
-	}
 
 	ts := time.Date(2026, 4, 13, 12, 0, 0, 0, time.UTC)
-	notifier.NotifySMSWithSource("wwan0", "+8613800000000", "hello", "VoWiFi", ts)
+	m.NotifySMS(device.SMSNotification{DeviceID: "wwan0", From: "+8613800000000", To: "+8613900000000", Text: "hello", Source: "VoWiFi", Time: ts})
 
 	waitUntil(t, time.Second, func() bool { return capture.Last() != "" })
 	want := "收到新短信 / VoWiFi\n设备  wwan0\n号码  +8613800000000\n时间  2026-04-13 12:00:00\n内容  hello"
@@ -228,14 +226,17 @@ func TestManagerNotifySMSWithSourceUsesProvidedSourceLabel(t *testing.T) {
 	if got := capture.LastContext().Event; got != "sms_received" {
 		t.Fatalf("event=%q, want sms_received", got)
 	}
+	if got := capture.LastContext().Fields["to"]; got != "+8613900000000" {
+		t.Fatalf("to=%q, want +8613900000000", got)
+	}
 }
 
-func webhookConfigForTest(url, template string) config.WebhookConfig {
+func webhookConfigForTest(url string) config.WebhookConfig {
 	return config.WebhookConfig{
-		Enabled:      true,
-		URLs:         []string{url},
-		TimeoutMs:    5000,
-		RetryMax:     0,
-		TextTemplate: template,
+		Enabled:   true,
+		URLs:      []string{url},
+		TimeoutMs: 5000,
+		RetryMax:  0,
+		Events:    config.DefaultWebhookEvents(),
 	}
 }

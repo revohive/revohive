@@ -12,7 +12,7 @@ type testNotifier struct {
 	ipRotated atomic.Bool
 }
 
-func (n *testNotifier) NotifySMS(deviceID, sender, content string, timestamp time.Time) {}
+func (n *testNotifier) NotifySMS(notification SMSNotification) {}
 
 func (n *testNotifier) NotifyIPRotated(deviceID, oldIP, newIP string, duration time.Duration) {
 	n.ipRotated.Store(true)

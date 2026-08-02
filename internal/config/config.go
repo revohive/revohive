@@ -8,13 +8,49 @@ import (
 )
 
 const (
-	ESIMTransportAT            = "at"
-	ESIMTransportQMI           = "qmi"
-	ESIMTransportMBIM          = "mbim"
-	MBIMTransportAuto          = "auto"
-	MBIMTransportProxy         = "proxy"
-	MBIMTransportDirect        = "direct"
-	DefaultWebhookTextTemplate = "{{device_label}} {{text}}"
+	ESIMTransportAT          = "at"
+	ESIMTransportQMI         = "qmi"
+	ESIMTransportMBIM        = "mbim"
+	MBIMTransportAuto        = "auto"
+	MBIMTransportProxy       = "proxy"
+	MBIMTransportDirect      = "direct"
+	WebhookEventSMSReceived  = "sms_received"
+	WebhookEventIPRotated    = "ip_rotated"
+	WebhookEventIncomingCall = "incoming_call"
+	WebhookEventRaw          = "raw"
+
+	DefaultWebhookSMSReceivedTemplate = `{
+  "event": "{{event}}",
+  "from": "{{from}}",
+  "to": "{{to}}",
+  "text": "{{text}}",
+  "time": "{{time}}",
+  "source": "{{source}}",
+  "device_id": "{{device_id}}",
+  "device_name": "{{device_name}}"
+}`
+	DefaultWebhookIPRotatedTemplate = `{
+  "event": "{{event}}",
+  "device_id": "{{device_id}}",
+  "device_name": "{{device_name}}",
+  "old_ip": "{{old_ip}}",
+  "new_ip": "{{new_ip}}",
+  "duration": "{{duration}}",
+  "time": "{{time}}"
+}`
+	DefaultWebhookIncomingCallTemplate = `{
+  "event": "{{event}}",
+  "device_id": "{{device_id}}",
+  "device_name": "{{device_name}}",
+  "caller": "{{caller}}",
+  "callee": "{{callee}}",
+  "time": "{{time}}"
+}`
+	DefaultWebhookRawTemplate = `{
+  "event": "{{event}}",
+  "text": "{{text}}",
+  "time": "{{time}}"
+}`
 )
 
 func NormalizeESIMTransport(in string) string {
@@ -213,13 +249,27 @@ type QQConfig struct {
 }
 
 type WebhookConfig struct {
-	Enabled      bool              `mapstructure:"enabled"`
-	URLs         []string          `mapstructure:"urls"`
-	Secret       string            `mapstructure:"secret"`
-	TimeoutMs    int               `mapstructure:"timeout_ms"`
-	RetryMax     int               `mapstructure:"retry_max"`
-	TextTemplate string            `mapstructure:"text_template"`
-	Headers      map[string]string `mapstructure:"headers,omitempty" json:"headers,omitempty"`
+	Enabled   bool                          `mapstructure:"enabled"`
+	URLs      []string                      `mapstructure:"urls"`
+	Secret    string                        `mapstructure:"secret"`
+	TimeoutMs int                           `mapstructure:"timeout_ms"`
+	RetryMax  int                           `mapstructure:"retry_max"`
+	Headers   map[string]string             `mapstructure:"headers,omitempty" json:"headers,omitempty"`
+	Events    map[string]WebhookEventConfig `mapstructure:"events" json:"events"`
+}
+
+type WebhookEventConfig struct {
+	Enabled      bool   `mapstructure:"enabled" json:"enabled" yaml:"enabled"`
+	BodyTemplate string `mapstructure:"body_template" json:"body_template" yaml:"body_template"`
+}
+
+func DefaultWebhookEvents() map[string]WebhookEventConfig {
+	return map[string]WebhookEventConfig{
+		WebhookEventSMSReceived:  {Enabled: true, BodyTemplate: DefaultWebhookSMSReceivedTemplate},
+		WebhookEventIPRotated:    {Enabled: true, BodyTemplate: DefaultWebhookIPRotatedTemplate},
+		WebhookEventIncomingCall: {Enabled: true, BodyTemplate: DefaultWebhookIncomingCallTemplate},
+		WebhookEventRaw:          {Enabled: true, BodyTemplate: DefaultWebhookRawTemplate},
+	}
 }
 
 type BarkConfig struct {
@@ -256,7 +306,6 @@ func Load(path string) (*Config, error) {
 	viper.SetDefault("server.port", 7575)
 	viper.SetDefault("webhook.timeout_ms", 5000)
 	viper.SetDefault("webhook.retry_max", 3)
-	viper.SetDefault("webhook.text_template", DefaultWebhookTextTemplate)
 
 	viper.SetDefault("bark.enabled", false)
 	viper.SetDefault("bark.group", "vohive")
@@ -283,6 +332,9 @@ func Load(path string) (*Config, error) {
 	var cfg Config
 	if err := viper.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("解析配置文件失败: %w", err)
+	}
+	if cfg.Webhook.Events == nil {
+		cfg.Webhook.Events = DefaultWebhookEvents()
 	}
 
 	// 兼容旧版单值配置: feishu.chat_id

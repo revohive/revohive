@@ -19,6 +19,7 @@ type vowifiSMSRecordResult struct {
 	Stored     bool
 	Duplicate  bool
 	Suppressed bool
+	LocalPhone string
 }
 
 func RecordVoWiFiSMSSendFailure(p *Pool, deviceID, target, content string, at time.Time) error {
@@ -83,14 +84,14 @@ func (r vowifiSMSHistoryRecorder) RecordReceived(e eventhost.SMSReceived) (vowif
 		return vowifiSMSRecordResult{}, err
 	}
 	if dup {
-		return vowifiSMSRecordResult{Duplicate: true}, nil
+		return vowifiSMSRecordResult{Duplicate: true, LocalPhone: localPhone}, nil
 	}
 
 	err = db.SaveSMSWithLocalPhone(imsi, localPhone, strings.TrimSpace(e.Sender), localPhone, content, 1, 0, ts)
 	if err != nil {
 		return vowifiSMSRecordResult{}, err
 	}
-	return vowifiSMSRecordResult{Stored: true}, nil
+	return vowifiSMSRecordResult{Stored: true, LocalPhone: localPhone}, nil
 }
 
 func (r vowifiSMSHistoryRecorder) RecordSent(e eventhost.SMSSent) error {

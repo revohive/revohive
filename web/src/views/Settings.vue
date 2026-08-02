@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { useSettingsStore } from '../stores/settings'
+import { DEFAULT_WEBHOOK_EVENTS, useSettingsStore } from '../stores/settings'
+import type { WebhookEventName } from '../services/system'
 import PageHeader from '../components/PageHeader.vue'
 import FieldRow from '../components/FieldRow.vue'
 import { 
@@ -19,7 +20,20 @@ const settingsStore = useSettingsStore()
 const { systemInfo, loadingNotifications, savingNotifications, testingWebhook, testingBark, testingEmail, changingPassword, passwordForm, telegramForm, feishuForm, qqForm, webhookSettings, barkSettings, emailForm, pushplusForm } = storeToRefs(settingsStore)
 const activeNotifyTab = ref('telegram')
 
+const WEBHOOK_EVENT_DEFINITIONS: Array<{
+  name: WebhookEventName
+  label: string
+  description: string
+  fields: string[]
+}> = [
+  { name: 'sms_received', label: '收到短信', description: '收到蜂窝或 VoWiFi 短信时触发', fields: ['from', 'to', 'text', 'source'] },
+  { name: 'ip_rotated', label: 'IP 切换', description: '设备公网 IP 切换完成时触发', fields: ['old_ip', 'new_ip', 'duration'] },
+  { name: 'incoming_call', label: '来电', description: '收到 VoWiFi 来电时触发', fields: ['caller', 'callee'] },
+  { name: 'raw', label: '普通通知', description: '系统产生未单独分类的文本通知时触发', fields: ['text'] }
+]
 
+const WEBHOOK_COMMON_FIELDS = ['event', 'time', 'device_id', 'device_name', 'device_label', 'message']
+const WEBHOOK_PLACEHOLDER_PATTERN = /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g
 
 const hasValidWebhookURLs = computed(() => {
   if (!Array.isArray(webhookSettings.value.urls)) {
@@ -92,6 +106,11 @@ function openAPIDocs() {
 
 async function saveNotifications() {
   try {
+    const templateError = firstWebhookTemplateError()
+    if (templateError) throw new Error(templateError)
+    if (webhookSettings.value.enabled && !WEBHOOK_EVENT_DEFINITIONS.some(({ name }) => webhookSettings.value.events[name].enabled)) {
+      throw new Error('Webhook 启用时至少需要启用一个 event')
+    }
     const result = await settingsStore.saveNotificationsFromForms()
     if (!result.ok) throw new Error(result.error.message || '通知配置保存失败')
     const applied = result.data.applied
@@ -106,9 +125,11 @@ async function saveNotifications() {
   }
 }
 
-async function testWebhookNotification() {
+async function testWebhookNotification(eventName: WebhookEventName) {
   try {
-    const result = await settingsStore.testWebhookFromForm()
+    const templateError = getWebhookTemplateError(eventName)
+    if (templateError) throw new Error(templateError)
+    const result = await settingsStore.testWebhookFromForm(eventName)
     if (!result.ok) {
       throw new Error(result.error.message || 'Webhook 测试失败')
     }
@@ -125,6 +146,66 @@ async function testWebhookNotification() {
   } catch (e: unknown) {
     ElMessage.error(e instanceof Error ? e.message : 'Webhook 测试失败')
   }
+}
+
+function resetWebhookTemplate(eventName: WebhookEventName) {
+  webhookSettings.value.events[eventName].body_template = DEFAULT_WEBHOOK_EVENTS[eventName].body_template
+}
+
+function formatWebhookPlaceholder(field: string): string {
+  return `{{${field}}}`
+}
+
+function getWebhookTemplateError(eventName: WebhookEventName): string {
+  const template = String(webhookSettings.value.events[eventName]?.body_template || '').trim()
+  if (!template) return `${eventName} 的请求体模板不能为空`
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(template)
+  } catch (error) {
+    return `${eventName} 不是合法 JSON：${error instanceof Error ? error.message : '解析失败'}`
+  }
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+    return `${eventName} 的模板根节点必须是 JSON 对象`
+  }
+
+  const allowed = new Set([...WEBHOOK_COMMON_FIELDS, ...WEBHOOK_EVENT_DEFINITIONS.find(item => item.name === eventName)!.fields])
+  const validate = (value: unknown): string | null => {
+    if (typeof value === 'string') {
+      const matches = [...value.matchAll(WEBHOOK_PLACEHOLDER_PATTERN)]
+      for (const match of matches) {
+        if (!allowed.has(match[1])) return `占位符 {{${match[1]}}} 不适用于 event ${eventName}`
+      }
+      const remaining = value.replace(WEBHOOK_PLACEHOLDER_PATTERN, '')
+      if (remaining.includes('{{') || remaining.includes('}}')) return `${eventName} 中存在格式错误的占位符`
+      return null
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const error = validate(item)
+        if (error) return error
+      }
+      return null
+    }
+    if (value && typeof value === 'object') {
+      for (const [key, item] of Object.entries(value)) {
+        if (key.includes('{{') || key.includes('}}')) return '不支持在 JSON 字段名中使用占位符'
+        const error = validate(item)
+        if (error) return error
+      }
+    }
+    return null
+  }
+  return validate(parsed) || ''
+}
+
+function firstWebhookTemplateError(): string {
+  for (const { name } of WEBHOOK_EVENT_DEFINITIONS) {
+    const error = getWebhookTemplateError(name)
+    if (error) return error
+  }
+  return ''
 }
 
 function addWebhookUrl() {
@@ -726,16 +807,6 @@ onBeforeUnmount(() => {
                     <div class="font-bold text-gray-800 dark:text-gray-100">启用 Webhook 推送</div>
                   </div>
                   <div class="flex items-center gap-2">
-                    <el-button
-                      size="small"
-                      type="primary"
-                      plain
-                      :loading="testingWebhook"
-                      :disabled="!webhookSettings.enabled || !hasValidWebhookURLs"
-                      @click="testWebhookNotification"
-                    >
-                      测试通知
-                    </el-button>
                     <el-switch v-model="webhookSettings.enabled" />
                   </div>
                 </div>
@@ -805,17 +876,71 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
 
-                  <div class="space-y-1">
-                    <label class="text-xs font-bold text-gray-500 uppercase tracking-wider">文本模板 (Text Template)</label>
-                    <el-input
-                      v-model="webhookSettings.text_template"
-                      :disabled="!webhookSettings.enabled"
-                      type="textarea"
-                      :rows="2"
-                      placeholder="{{device_label}} {{text}}"
-                    />
-                    <div class="text-[10px] text-gray-400 mt-1">
-                      支持占位符：<code v-pre>{{text}}</code>、<code v-pre>{{event}}</code>、<code v-pre>{{timestamp}}</code>、<code v-pre>{{device_id}}</code>、<code v-pre>{{device_name}}</code>、<code v-pre>{{device_label}}</code>。留空则直接发送原始 text。
+                  <div class="space-y-3">
+                    <div>
+                      <label class="text-xs font-bold text-gray-500 uppercase tracking-wider">事件与 JSON 请求体模板</label>
+                      <div class="text-[10px] text-gray-400 mt-1">
+                        只有启用的 event 会自动发送；每个 event 使用独立模板。测试操作不会受 event 开关限制。
+                      </div>
+                    </div>
+
+                    <div
+                      v-for="eventDefinition in WEBHOOK_EVENT_DEFINITIONS"
+                      :key="eventDefinition.name"
+                      class="rounded-xl border border-gray-200 dark:border-white/10 bg-gray-50/40 dark:bg-white/[0.03] p-4 space-y-3"
+                    >
+                      <div class="flex items-start justify-between gap-3">
+                        <div>
+                          <div class="flex items-center gap-2">
+                            <span class="font-semibold text-sm text-gray-800 dark:text-gray-100">{{ eventDefinition.label }}</span>
+                            <code class="text-xs text-primary-600 dark:text-primary-400">{{ eventDefinition.name }}</code>
+                          </div>
+                          <div class="text-[11px] text-gray-400 mt-1">{{ eventDefinition.description }}</div>
+                        </div>
+                        <el-switch
+                          v-model="webhookSettings.events[eventDefinition.name].enabled"
+                          :disabled="!webhookSettings.enabled"
+                        />
+                      </div>
+
+                      <el-input
+                        v-model="webhookSettings.events[eventDefinition.name].body_template"
+                        :disabled="!webhookSettings.enabled"
+                        type="textarea"
+                        :rows="9"
+                        resize="vertical"
+                        class="[&_.el-textarea__inner]:font-mono [&_.el-textarea__inner]:text-xs"
+                      />
+
+                      <div
+                        v-if="getWebhookTemplateError(eventDefinition.name)"
+                        class="text-xs text-red-500 dark:text-red-400"
+                      >
+                        {{ getWebhookTemplateError(eventDefinition.name) }}
+                      </div>
+                      <div class="text-[10px] text-gray-400 leading-5">
+                        公共字段：
+                        <code v-for="field in WEBHOOK_COMMON_FIELDS" :key="field" class="mr-1">{{ formatWebhookPlaceholder(field) }}</code>
+                        <br />
+                        事件字段：
+                        <code v-for="field in eventDefinition.fields" :key="field" class="mr-1">{{ formatWebhookPlaceholder(field) }}</code>
+                      </div>
+
+                      <div class="flex justify-end gap-2">
+                        <el-button size="small" plain @click="resetWebhookTemplate(eventDefinition.name)">
+                          恢复默认
+                        </el-button>
+                        <el-button
+                          size="small"
+                          type="primary"
+                          plain
+                          :loading="testingWebhook === eventDefinition.name"
+                          :disabled="!webhookSettings.enabled || !hasValidWebhookURLs || !!getWebhookTemplateError(eventDefinition.name)"
+                          @click="testWebhookNotification(eventDefinition.name)"
+                        >
+                          测试此模板
+                        </el-button>
+                      </div>
                     </div>
                   </div>
                   

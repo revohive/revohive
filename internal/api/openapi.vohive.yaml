@@ -2320,8 +2320,35 @@ components:
           type: integer
         retry_max:
           type: integer
-        text_template:
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        events:
+          $ref: '#/components/schemas/WebhookEvents'
+
+    WebhookEventConfig:
+      type: object
+      required: [enabled, body_template]
+      properties:
+        enabled:
+          type: boolean
+        body_template:
           type: string
+          description: JSON object template. Placeholders must be used inside JSON string values.
+
+    WebhookEvents:
+      type: object
+      properties:
+        sms_received:
+          $ref: '#/components/schemas/WebhookEventConfig'
+        ip_rotated:
+          $ref: '#/components/schemas/WebhookEventConfig'
+        incoming_call:
+          $ref: '#/components/schemas/WebhookEventConfig'
+        raw:
+          $ref: '#/components/schemas/WebhookEventConfig'
+      additionalProperties: false
 
     WeixinSettings:
       type: object
@@ -2355,7 +2382,7 @@ components:
 
     TestWebhookRequest:
       type: object
-      required: [enabled, urls, timeout_ms, retry_max]
+      required: [enabled, urls, timeout_ms, retry_max, events, template_event]
       properties:
         enabled:
           type: boolean
@@ -2369,8 +2396,15 @@ components:
           type: integer
         retry_max:
           type: integer
-        text_template:
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        events:
+          $ref: '#/components/schemas/WebhookEvents'
+        template_event:
           type: string
+          enum: [sms_received, ip_rotated, incoming_call, raw]
 
     TestWebhookResponse:
       type: object

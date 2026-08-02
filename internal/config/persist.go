@@ -43,14 +43,21 @@ func UpdateNotificationInFile(path string, telegram TelegramConfig, feishu Feish
 		"direct_ids": qq.DirectIDs,
 	}
 
+	webhookEvents := make(map[string]any, len(webhook.Events))
+	for eventName, eventConfig := range webhook.Events {
+		webhookEvents[eventName] = map[string]any{
+			"enabled":       eventConfig.Enabled,
+			"body_template": eventConfig.BodyTemplate,
+		}
+	}
 	root["webhook"] = map[string]any{
-		"enabled":       webhook.Enabled,
-		"urls":          webhook.URLs,
-		"secret":        webhook.Secret,
-		"timeout_ms":    webhook.TimeoutMs,
-		"retry_max":     webhook.RetryMax,
-		"text_template": webhook.TextTemplate,
-		"headers":       webhook.Headers,
+		"enabled":    webhook.Enabled,
+		"urls":       webhook.URLs,
+		"secret":     webhook.Secret,
+		"timeout_ms": webhook.TimeoutMs,
+		"retry_max":  webhook.RetryMax,
+		"headers":    webhook.Headers,
+		"events":     webhookEvents,
 	}
 
 	root["bark"] = map[string]any{

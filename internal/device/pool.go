@@ -364,11 +364,14 @@ func (p *Pool) SetNotifier(n Notifier) {
 			notifier.NotifyRaw(msg)
 		})
 		app.SetSMSNotifier(func(deviceID, sender, content string, ts time.Time) {
-			if withSource, ok := notifier.(SMSSourceNotifier); ok {
-				withSource.NotifySMSWithSource(deviceID, sender, content, "VoWiFi", ts)
-				return
-			}
-			notifier.NotifySMS(deviceID, sender, content, ts)
+			notifier.NotifySMS(SMSNotification{
+				DeviceID: deviceID,
+				From:     sender,
+				To:       p.localPhoneForDevice(deviceID),
+				Text:     content,
+				Source:   "VoWiFi",
+				Time:     ts,
+			})
 		})
 	}
 }

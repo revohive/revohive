@@ -52,9 +52,18 @@ export type WebhookSettings = {
   secret: string
   timeout_ms: number
   retry_max: number
-  text_template: string
   headers: Record<string, string>
+  events: WebhookEventsSettings
 }
+
+export type WebhookEventName = 'sms_received' | 'ip_rotated' | 'incoming_call' | 'raw'
+
+export type WebhookEventSettings = {
+  enabled: boolean
+  body_template: string
+}
+
+export type WebhookEventsSettings = Record<WebhookEventName, WebhookEventSettings>
 
 export type BarkSettings = {
   enabled: boolean
@@ -136,8 +145,8 @@ export type SaveNotificationsPayload = {
     secret: string
     timeout_ms: number
     retry_max: number
-    text_template: string
     headers?: Record<string, string>
+    events: WebhookEventsSettings
   }
   bark: {
     enabled: boolean
@@ -159,8 +168,9 @@ export type TestWebhookPayload = {
   secret: string
   timeout_ms: number
   retry_max: number
-  text_template: string
   headers?: Record<string, string>
+  events: WebhookEventsSettings
+  template_event: WebhookEventName
 }
 
 export type TestWebhookResponse = {

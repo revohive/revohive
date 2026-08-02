@@ -53,8 +53,8 @@ type mbimInboxNotifierStub struct {
 	sms []backend.SMS
 }
 
-func (s *mbimInboxNotifierStub) NotifySMS(deviceID, sender, content string, timestamp time.Time) {
-	s.sms = append(s.sms, backend.SMS{Sender: sender, Content: content, Timestamp: timestamp})
+func (s *mbimInboxNotifierStub) NotifySMS(notification SMSNotification) {
+	s.sms = append(s.sms, backend.SMS{Sender: notification.From, Content: notification.Text, Timestamp: notification.Time})
 }
 func (s *mbimInboxNotifierStub) NotifyIPRotated(deviceID, oldIP, newIP string, duration time.Duration) {
 }

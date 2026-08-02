@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/iniwex5/vohive/internal/config"
+	"github.com/iniwex5/vohive/internal/notify"
 	"github.com/iniwex5/vohive/pkg/logger"
 
 	"github.com/gin-gonic/gin"
@@ -33,13 +34,13 @@ type notificationSettingsResponse struct {
 		DirectIDs string `json:"direct_ids"`
 	} `json:"qq"`
 	Webhook struct {
-		Enabled      bool              `json:"enabled"`
-		URLs         []string          `json:"urls"`
-		Secret       string            `json:"secret"`
-		TimeoutMs    int               `json:"timeout_ms"`
-		RetryMax     int               `json:"retry_max"`
-		TextTemplate string            `json:"text_template"`
-		Headers      map[string]string `json:"headers,omitempty"`
+		Enabled   bool                                 `json:"enabled"`
+		URLs      []string                             `json:"urls"`
+		Secret    string                               `json:"secret"`
+		TimeoutMs int                                  `json:"timeout_ms"`
+		RetryMax  int                                  `json:"retry_max"`
+		Headers   map[string]string                    `json:"headers,omitempty"`
+		Events    map[string]config.WebhookEventConfig `json:"events"`
 	} `json:"webhook"`
 	Weixin struct {
 		Enabled        bool     `json:"enabled"`
@@ -94,13 +95,13 @@ type updateNotificationSettingsRequest struct {
 		DirectIDs string `json:"direct_ids"`
 	} `json:"qq"`
 	Webhook struct {
-		Enabled      bool              `json:"enabled"`
-		URLs         []string          `json:"urls"`
-		Secret       string            `json:"secret"`
-		TimeoutMs    int               `json:"timeout_ms"`
-		RetryMax     int               `json:"retry_max"`
-		TextTemplate string            `json:"text_template"`
-		Headers      map[string]string `json:"headers,omitempty"`
+		Enabled   bool                                 `json:"enabled"`
+		URLs      []string                             `json:"urls"`
+		Secret    string                               `json:"secret"`
+		TimeoutMs int                                  `json:"timeout_ms"`
+		RetryMax  int                                  `json:"retry_max"`
+		Headers   map[string]string                    `json:"headers,omitempty"`
+		Events    map[string]config.WebhookEventConfig `json:"events"`
 	} `json:"webhook"`
 
 	Bark struct {
@@ -153,8 +154,11 @@ func (s *Server) handleGetNotificationSettings(c *gin.Context) {
 	resp.Webhook.Secret = s.fullCfg.Webhook.Secret
 	resp.Webhook.TimeoutMs = s.fullCfg.Webhook.TimeoutMs
 	resp.Webhook.RetryMax = s.fullCfg.Webhook.RetryMax
-	resp.Webhook.TextTemplate = s.fullCfg.Webhook.TextTemplate
 	resp.Webhook.Headers = s.fullCfg.Webhook.Headers
+	resp.Webhook.Events = s.fullCfg.Webhook.Events
+	if resp.Webhook.Events == nil {
+		resp.Webhook.Events = config.DefaultWebhookEvents()
+	}
 	resp.Bark.Enabled = s.fullCfg.Bark.Enabled
 	resp.Bark.URLs = s.fullCfg.Bark.URLs
 	resp.Bark.Group = s.fullCfg.Bark.Group
@@ -227,13 +231,13 @@ func (s *Server) handleUpdateNotificationSettings(c *gin.Context) {
 	}
 
 	wh := config.WebhookConfig{
-		Enabled:      req.Webhook.Enabled,
-		URLs:         whURLs,
-		Secret:       strings.TrimSpace(req.Webhook.Secret),
-		TimeoutMs:    req.Webhook.TimeoutMs,
-		RetryMax:     req.Webhook.RetryMax,
-		TextTemplate: req.Webhook.TextTemplate,
-		Headers:      req.Webhook.Headers,
+		Enabled:   req.Webhook.Enabled,
+		URLs:      whURLs,
+		Secret:    strings.TrimSpace(req.Webhook.Secret),
+		TimeoutMs: req.Webhook.TimeoutMs,
+		RetryMax:  req.Webhook.RetryMax,
+		Headers:   req.Webhook.Headers,
+		Events:    req.Webhook.Events,
 	}
 
 	barkURLs := make([]string, 0, len(req.Bark.URLs))
@@ -302,6 +306,26 @@ func (s *Server) handleUpdateNotificationSettings(c *gin.Context) {
 	if wh.Enabled && len(wh.URLs) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Webhook 启用时至少需要一个 URL"})
 		return
+	}
+	if wh.Events == nil {
+		wh.Events = config.DefaultWebhookEvents()
+	}
+	if err := notify.ValidateWebhookEvents(wh.Events); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Webhook 事件模板无效: " + err.Error()})
+		return
+	}
+	if wh.Enabled {
+		hasEnabledEvent := false
+		for _, eventConfig := range wh.Events {
+			if eventConfig.Enabled {
+				hasEnabledEvent = true
+				break
+			}
+		}
+		if !hasEnabledEvent {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Webhook 启用时至少需要启用一个 event"})
+			return
+		}
 	}
 
 	if barkCfg.Enabled && len(barkCfg.URLs) == 0 {

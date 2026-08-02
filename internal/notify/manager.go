@@ -25,6 +25,7 @@ type NotificationContext struct {
 	DeviceID   string
 	DeviceName string
 	Timestamp  time.Time
+	Fields     map[string]string
 }
 
 func (c NotificationContext) DeviceLabel() string {
@@ -248,30 +249,36 @@ func (m *Manager) UpdateConfig(cfg *config.Config) error {
 }
 
 // NotifySMS 实现 device.Notifier 接口 — 收到短信通知
-func (m *Manager) NotifySMS(deviceID, sender, content string, timestamp time.Time) {
-	m.NotifySMSWithSource(deviceID, sender, content, "蜂窝", timestamp)
-}
-
-func (m *Manager) NotifySMSWithSource(deviceID, sender, content, source string, timestamp time.Time) {
-	source = strings.TrimSpace(source)
+func (m *Manager) NotifySMS(sms device.SMSNotification) {
+	source := strings.TrimSpace(sms.Source)
 	if source == "" {
 		source = "蜂窝"
 	}
+	timestamp := sms.Time
+	if timestamp.IsZero() {
+		timestamp = time.Now()
+	}
 	msg := fmt.Sprintf("收到新短信 / %s\n设备  %s\n号码  %s\n时间  %s\n内容  %s",
-		source, deviceID, sender, timestamp.Format("2006-01-02 15:04:05"), content)
+		source, sms.DeviceID, sms.From, timestamp.Format("2006-01-02 15:04:05"), sms.Text)
 
 	logger.Info("开始发送短信通知",
 		"event", "sms_received",
-		"sms_device", deviceID,
+		"sms_device", sms.DeviceID,
 		"source", source,
 		"channel_count", len(m.channels))
 
 	m.broadcastWithContext(NotificationContext{
 		Event:      "sms_received",
 		Text:       msg,
-		DeviceID:   deviceID,
-		DeviceName: m.resolveDeviceName(deviceID),
+		DeviceID:   sms.DeviceID,
+		DeviceName: m.resolveDeviceName(sms.DeviceID),
 		Timestamp:  timestamp,
+		Fields: map[string]string{
+			"from":   strings.TrimSpace(sms.From),
+			"to":     strings.TrimSpace(sms.To),
+			"text":   sms.Text,
+			"source": source,
+		},
 	})
 }
 
@@ -281,6 +288,7 @@ func (m *Manager) NotifyRaw(msg string) {
 		Event:     "raw",
 		Text:      msg,
 		Timestamp: time.Now(),
+		Fields:    map[string]string{"text": msg},
 	})
 }
 
@@ -299,6 +307,11 @@ func (m *Manager) NotifyIPRotated(deviceID, oldIP, newIP string, duration time.D
 		DeviceID:   deviceID,
 		DeviceName: m.resolveDeviceName(deviceID),
 		Timestamp:  time.Now(),
+		Fields: map[string]string{
+			"old_ip":   strings.TrimSpace(oldIP),
+			"new_ip":   strings.TrimSpace(newIP),
+			"duration": duration.String(),
+		},
 	})
 }
 
@@ -319,6 +332,10 @@ func (m *Manager) NotifyIncomingCall(deviceID, caller, callee string) {
 		DeviceID:   deviceID,
 		DeviceName: m.resolveDeviceName(deviceID),
 		Timestamp:  time.Now(),
+		Fields: map[string]string{
+			"caller": strings.TrimSpace(caller),
+			"callee": strings.TrimSpace(callee),
+		},
 	})
 }
 

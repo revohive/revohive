@@ -8,6 +8,8 @@ import {
   type SaveNotificationsResponse,
   type SystemInfo,
   type TestWebhookResponse,
+  type WebhookEventName,
+  type WebhookEventsSettings,
   type WebhookSettings,
   type BarkSettings,
   type TestBarkResponse,
@@ -121,14 +123,69 @@ const DEFAULT_PUSHPLUS_FORM: PushplusForm = {
   channel: 'wechat'
 }
 
-const DEFAULT_WEBHOOK_SETTINGS: WebhookSettings = {
-  enabled: false,
-  urls: [],
-  secret: '',
-  timeout_ms: 5000,
-  retry_max: 3,
-  text_template: '{{device_label}} {{text}}',
-  headers: {}
+export const DEFAULT_WEBHOOK_EVENTS: WebhookEventsSettings = {
+  sms_received: {
+    enabled: true,
+    body_template: `{
+  "event": "{{event}}",
+  "from": "{{from}}",
+  "to": "{{to}}",
+  "text": "{{text}}",
+  "time": "{{time}}",
+  "source": "{{source}}",
+  "device_id": "{{device_id}}",
+  "device_name": "{{device_name}}"
+}`
+  },
+  ip_rotated: {
+    enabled: true,
+    body_template: `{
+  "event": "{{event}}",
+  "device_id": "{{device_id}}",
+  "device_name": "{{device_name}}",
+  "old_ip": "{{old_ip}}",
+  "new_ip": "{{new_ip}}",
+  "duration": "{{duration}}",
+  "time": "{{time}}"
+}`
+  },
+  incoming_call: {
+    enabled: true,
+    body_template: `{
+  "event": "{{event}}",
+  "device_id": "{{device_id}}",
+  "device_name": "{{device_name}}",
+  "caller": "{{caller}}",
+  "callee": "{{callee}}",
+  "time": "{{time}}"
+}`
+  },
+  raw: {
+    enabled: true,
+    body_template: `{
+  "event": "{{event}}",
+  "text": "{{text}}",
+  "time": "{{time}}"
+}`
+  }
+}
+
+function cloneWebhookEvents(events: WebhookEventsSettings): WebhookEventsSettings {
+  return Object.fromEntries(
+    Object.entries(events).map(([name, config]) => [name, { ...config }])
+  ) as WebhookEventsSettings
+}
+
+function defaultWebhookSettings(): WebhookSettings {
+  return {
+    enabled: false,
+    urls: [],
+    secret: '',
+    timeout_ms: 5000,
+    retry_max: 3,
+    headers: {},
+    events: cloneWebhookEvents(DEFAULT_WEBHOOK_EVENTS)
+  }
 }
 
 // 受保护的系统头（小写），与后端保持一致：自定义头不可覆盖这些
@@ -161,7 +218,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const telegramForm = ref<TelegramForm>({ ...DEFAULT_TELEGRAM_FORM })
   const feishuForm = ref<FeishuForm>({ ...DEFAULT_FEISHU_FORM })
   const qqForm = ref<QQForm>({ ...DEFAULT_QQ_FORM })
-  const webhookSettings = ref<WebhookSettings>({ ...DEFAULT_WEBHOOK_SETTINGS })
+  const webhookSettings = ref<WebhookSettings>(defaultWebhookSettings())
   const barkSettings = ref<BarkSettings>({ ...DEFAULT_BARK_SETTINGS })
   const emailForm = ref<EmailForm>({ ...DEFAULT_EMAIL_FORM })
   const pushplusForm = ref<PushplusForm>({ ...DEFAULT_PUSHPLUS_FORM })
@@ -169,7 +226,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const loadingSystemInfo = ref(false)
   const loadingNotifications = ref(false)
   const savingNotifications = ref(false)
-  const testingWebhook = ref(false)
+  const testingWebhook = ref<WebhookEventName | null>(null)
   const testingBark = ref(false)
   const testingEmail = ref(false)
   const changingPassword = ref(false)
@@ -225,8 +282,15 @@ export const useSettingsStore = defineStore('settings', () => {
         secret: webhook.secret || '',
         timeout_ms: webhook.timeout_ms ?? 5000,
         retry_max: webhook.retry_max ?? 3,
-        text_template: webhook.text_template ?? '{{device_label}} {{text}}',
-        headers: webhook.headers && typeof webhook.headers === 'object' ? { ...webhook.headers } : {}
+        headers: webhook.headers && typeof webhook.headers === 'object' ? { ...webhook.headers } : {},
+        events: Object.fromEntries(
+          (Object.keys(DEFAULT_WEBHOOK_EVENTS) as WebhookEventName[]).map((eventName) => {
+            const saved = webhook.events?.[eventName]
+            return [eventName, saved
+              ? { enabled: !!saved.enabled, body_template: String(saved.body_template || DEFAULT_WEBHOOK_EVENTS[eventName].body_template) }
+              : { enabled: false, body_template: DEFAULT_WEBHOOK_EVENTS[eventName].body_template }]
+          })
+        ) as WebhookEventsSettings
       }
       const bark = result.data.bark || {}
       barkSettings.value = {
@@ -321,8 +385,8 @@ export const useSettingsStore = defineStore('settings', () => {
         secret: webhookSettings.value.secret || '',
         timeout_ms: Number(webhookSettings.value.timeout_ms) || 5000,
         retry_max: Number(webhookSettings.value.retry_max) || 3,
-        text_template: String(webhookSettings.value.text_template || ''),
-        headers: sanitizeWebhookHeaders(webhookSettings.value.headers)
+        headers: sanitizeWebhookHeaders(webhookSettings.value.headers),
+        events: cloneWebhookEvents(webhookSettings.value.events)
       },
       bark: {
         enabled: !!barkSettings.value.enabled,
@@ -338,8 +402,8 @@ export const useSettingsStore = defineStore('settings', () => {
     return saveNotifications(buildNotificationsPayload())
   }
 
-  async function testWebhookFromForm() {
-    testingWebhook.value = true
+  async function testWebhookFromForm(templateEvent: WebhookEventName) {
+    testingWebhook.value = templateEvent
     const payload = {
       enabled: !!webhookSettings.value.enabled,
       urls: (Array.isArray(webhookSettings.value.urls) ? webhookSettings.value.urls : [])
@@ -348,14 +412,15 @@ export const useSettingsStore = defineStore('settings', () => {
       secret: webhookSettings.value.secret || '',
       timeout_ms: Number(webhookSettings.value.timeout_ms) || 5000,
       retry_max: Number(webhookSettings.value.retry_max) || 3,
-      text_template: String(webhookSettings.value.text_template || ''),
-      headers: sanitizeWebhookHeaders(webhookSettings.value.headers)
+      headers: sanitizeWebhookHeaders(webhookSettings.value.headers),
+      events: cloneWebhookEvents(webhookSettings.value.events),
+      template_event: templateEvent
     }
     const result = await systemService.testWebhook(payload)
     if (!result.ok) {
       error.value = result.error
     }
-    testingWebhook.value = false
+    testingWebhook.value = null
     return result as { ok: true; data: TestWebhookResponse } | { ok: false; error: AppError }
   }
 

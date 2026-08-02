@@ -55,11 +55,14 @@ func (d poolVoWiFiRuntimeDispatcher) Dispatch(ctx context.Context, e eventhost.E
 			return
 		}
 		content := sms.Content.DisplayText()
-		if withSource, ok := notifier.(SMSSourceNotifier); ok {
-			withSource.NotifySMSWithSource(sms.DevID, sms.Sender, content, "VoWiFi", sms.Time)
-		} else {
-			notifier.NotifySMS(sms.DevID, sms.Sender, content, sms.Time)
-		}
+		notifier.NotifySMS(SMSNotification{
+			DeviceID: sms.DevID,
+			From:     sms.Sender,
+			To:       strings.TrimSpace(recordResult.LocalPhone),
+			Text:     content,
+			Source:   "VoWiFi",
+			Time:     sms.Time,
+		})
 	}
 
 	logNotify, ok := e.(eventhost.LogNotify)

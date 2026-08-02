@@ -112,25 +112,19 @@ func TestWebhookPayloadFormat(t *testing.T) {
 		t.Fatalf("Send 失败: %v", err)
 	}
 
-	var payload webhookPayload
+	var payload map[string]any
 	if err := json.Unmarshal(receivedBody, &payload); err != nil {
 		t.Fatalf("解析 payload 失败: %v", err)
 	}
 
-	if payload.Event != "notification" {
-		t.Errorf("event 字段错误: %s", payload.Event)
+	if payload["event"] != "raw" {
+		t.Errorf("event 字段错误: %v", payload["event"])
 	}
-	if payload.Text != testText {
-		t.Errorf("text 字段错误: %s", payload.Text)
+	if payload["text"] != testText {
+		t.Errorf("text 字段错误: %v", payload["text"])
 	}
-	if payload.Timestamp == "" {
-		t.Error("timestamp 字段为空")
-	}
-	if payload.Meta.Event != payload.Event {
-		t.Errorf("meta.event 错误: %s", payload.Meta.Event)
-	}
-	if payload.Meta.DeviceLabel == "" {
-		t.Error("meta.device_label 不能为空")
+	if payload["time"] == "" {
+		t.Error("time 字段为空")
 	}
 }
 
@@ -324,8 +318,8 @@ func TestWebhookCustomHeadersCannotOverrideProtected(t *testing.T) {
 	}
 }
 
-func TestWebhookTextTemplateRendersDeviceLabel(t *testing.T) {
-	var payload webhookPayload
+func TestWebhookEventTemplateRendersStructuredSMSAndEscapesJSON(t *testing.T) {
+	var payload map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(body, &payload)
@@ -334,91 +328,157 @@ func TestWebhookTextTemplateRendersDeviceLabel(t *testing.T) {
 	defer srv.Close()
 
 	ch, err := NewWebhookChannel(config.WebhookConfig{
-		Enabled:      true,
-		URLs:         []string{srv.URL},
-		TextTemplate: "[{{device_label}}] {{text}}",
+		Enabled: true,
+		URLs:    []string{srv.URL},
+		Events: map[string]config.WebhookEventConfig{
+			config.WebhookEventSMSReceived: {
+				Enabled: true,
+				BodyTemplate: `{
+  "sender": "{{from}}",
+  "recipient": "{{to}}",
+  "content": "prefix {{text}}",
+  "received_at": "{{time}}",
+  "device": {"label": "{{device_label}}"}
+}`,
+			},
+		},
 	})
 	if err != nil {
 		t.Fatalf("创建 WebhookChannel 失败: %v", err)
 	}
 
 	err = ch.SendWithContext(NotificationContext{
-		Event:      "sms_received",
-		Text:       "收到新短信",
+		Event:      config.WebhookEventSMSReceived,
+		Text:       "格式化通知",
 		DeviceID:   "wwan0",
 		DeviceName: "客厅主卡",
-		Timestamp:  time.Now(),
+		Timestamp:  time.Date(2026, 7, 12, 10, 30, 0, 0, time.UTC),
+		Fields: map[string]string{
+			"from": "+8613800000000",
+			"to":   "+8613900000000",
+			"text": "验证码 \"1234\"\n第二行",
+		},
 	})
 	if err != nil {
 		t.Fatalf("SendWithContext 失败: %v", err)
 	}
 
-	if payload.Text != "[客厅主卡 (wwan0)] 收到新短信" {
-		t.Fatalf("text=%q", payload.Text)
+	if payload["sender"] != "+8613800000000" || payload["recipient"] != "+8613900000000" {
+		t.Fatalf("号码字段错误: %+v", payload)
 	}
-	if payload.Meta.DeviceLabel != "客厅主卡 (wwan0)" {
-		t.Fatalf("meta.device_label=%q", payload.Meta.DeviceLabel)
+	if payload["content"] != "prefix 验证码 \"1234\"\n第二行" {
+		t.Fatalf("content=%q", payload["content"])
+	}
+	devicePayload, ok := payload["device"].(map[string]any)
+	if !ok || devicePayload["label"] != "客厅主卡 (wwan0)" {
+		t.Fatalf("device=%+v", payload["device"])
 	}
 }
 
-func TestWebhookTemplateEmptyFallsBackToRawText(t *testing.T) {
-	var payload webhookPayload
+func TestWebhookDisabledEventIsNotSent(t *testing.T) {
+	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &payload)
+		calls.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 
 	ch, err := NewWebhookChannel(config.WebhookConfig{
-		Enabled:      true,
-		URLs:         []string{srv.URL},
-		TextTemplate: "",
+		Enabled: true,
+		URLs:    []string{srv.URL},
+		Events: map[string]config.WebhookEventConfig{
+			config.WebhookEventRaw: {Enabled: false, BodyTemplate: config.DefaultWebhookRawTemplate},
+		},
 	})
 	if err != nil {
 		t.Fatalf("创建 WebhookChannel 失败: %v", err)
 	}
 
-	if err := ch.SendWithContext(NotificationContext{
-		Event:     "raw",
-		Text:      "原始消息",
-		Timestamp: time.Now(),
-	}); err != nil {
-		t.Fatalf("SendWithContext 失败: %v", err)
+	if err := ch.Send("不会发送"); err != nil {
+		t.Fatalf("Send 失败: %v", err)
 	}
-
-	if payload.Text != "原始消息" {
-		t.Fatalf("text=%q", payload.Text)
+	if calls.Load() != 0 {
+		t.Fatalf("disabled event calls=%d want=0", calls.Load())
 	}
 }
 
-func TestWebhookTemplateKeepsUnknownPlaceholder(t *testing.T) {
-	var payload webhookPayload
+func TestWebhookEventsUseIndependentTemplates(t *testing.T) {
+	var payloads []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		var payload map[string]any
 		_ = json.Unmarshal(body, &payload)
+		payloads = append(payloads, payload)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 
 	ch, err := NewWebhookChannel(config.WebhookConfig{
-		Enabled:      true,
-		URLs:         []string{srv.URL},
-		TextTemplate: "[{{unknown_key}}] {{text}}",
+		Enabled: true,
+		URLs:    []string{srv.URL},
+		Events: map[string]config.WebhookEventConfig{
+			config.WebhookEventRaw:       {Enabled: true, BodyTemplate: `{"kind":"raw","body":"{{text}}"}`},
+			config.WebhookEventIPRotated: {Enabled: true, BodyTemplate: `{"kind":"ip","value":"{{new_ip}}"}`},
+		},
 	})
 	if err != nil {
 		t.Fatalf("创建 WebhookChannel 失败: %v", err)
 	}
 
-	if err := ch.SendWithContext(NotificationContext{
-		Event:     "raw",
-		Text:      "hello",
-		Timestamp: time.Now(),
-	}); err != nil {
-		t.Fatalf("SendWithContext 失败: %v", err)
+	if err := ch.Send("hello"); err != nil {
+		t.Fatalf("Send(raw) 失败: %v", err)
+	}
+	if err := ch.SendWithContext(NotificationContext{Event: config.WebhookEventIPRotated, Text: "ip changed", Timestamp: time.Now(), Fields: map[string]string{"new_ip": "203.0.113.8"}}); err != nil {
+		t.Fatalf("Send(ip_rotated) 失败: %v", err)
+	}
+	if len(payloads) != 2 || payloads[0]["kind"] != "raw" || payloads[1]["kind"] != "ip" {
+		t.Fatalf("payloads=%+v", payloads)
+	}
+}
+
+func TestWebhookTimeUsesCurrentTimezone(t *testing.T) {
+	template, err := parseWebhookBodyTemplate(config.WebhookEventRaw, `{"time":"{{time}}"}`)
+	if err != nil {
+		t.Fatalf("parseWebhookBodyTemplate() error = %v", err)
+	}
+	timestamp := time.Date(2026, 7, 12, 4, 30, 0, 0, time.FixedZone("source", -5*60*60))
+	body, err := renderWebhookBody(template, webhookTemplateValues(NotificationContext{
+		Event:     config.WebhookEventRaw,
+		Text:      "timezone test",
+		Timestamp: timestamp,
+		Fields:    map[string]string{"text": "timezone test"},
+	}))
+	if err != nil {
+		t.Fatalf("renderWebhookBody() error = %v", err)
 	}
 
-	if payload.Text != "[{{unknown_key}}] hello" {
-		t.Fatalf("text=%q", payload.Text)
+	var payload map[string]string
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	if got, want := payload["time"], timestamp.In(time.Local).Format(time.RFC3339); got != want {
+		t.Fatalf("time=%q want=%q", got, want)
+	}
+}
+
+func TestValidateWebhookEventsRejectsInvalidJSONAndPlaceholder(t *testing.T) {
+	tests := []struct {
+		name     string
+		template string
+	}{
+		{name: "invalid json", template: `{"text":`},
+		{name: "unknown placeholder", template: `{"text":"{{unknown}}"}`},
+		{name: "cross event placeholder", template: `{"text":"{{caller}}"}`},
+		{name: "non object root", template: `["{{text}}"]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateWebhookEvents(map[string]config.WebhookEventConfig{
+				config.WebhookEventRaw: {Enabled: true, BodyTemplate: tt.template},
+			})
+			if err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
 	}
 }

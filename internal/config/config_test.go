@@ -43,6 +43,12 @@ vowifi:
 	if cfg == nil {
 		t.Fatalf("expected non-nil config")
 	}
+	if len(cfg.Webhook.Events) != 4 {
+		t.Fatalf("default webhook events=%d want=4", len(cfg.Webhook.Events))
+	}
+	if event := cfg.Webhook.Events[WebhookEventSMSReceived]; !event.Enabled || !strings.Contains(event.BodyTemplate, "{{from}}") {
+		t.Fatalf("default sms_received event=%+v", event)
+	}
 }
 
 func TestLoadDecodesVoWiFiSIPDiagnostics(t *testing.T) {
@@ -181,9 +187,9 @@ webhook:
 			DirectIDs: "U456",
 		},
 		WebhookConfig{
-			Enabled:      true,
-			URLs:         []string{"https://example.com/webhook"},
-			TextTemplate: "{{device_label}} {{text}}",
+			Enabled: true,
+			URLs:    []string{"https://example.com/webhook"},
+			Events:  DefaultWebhookEvents(),
 		},
 		BarkConfig{},
 		EmailConfig{},
@@ -205,8 +211,9 @@ webhook:
 		"app_secret: secret",
 		"group_ids: G123",
 		"direct_ids: U456",
-		"text_template:",
-		"{{device_label}}",
+		"events:",
+		"body_template:",
+		"sms_received:",
 		"{{text}}",
 	} {
 		if !strings.Contains(text, want) {

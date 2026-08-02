@@ -440,13 +440,22 @@ func (w *Worker) processSMS(message smscodec.DeliverMessage) {
 			imsi = w.Modem.GetIMSI()
 		}
 	}
+	localPhone := ""
 	if imsi != "" {
-		if err := db.SaveSMS(imsi, message.Sender, "", content, 1, 0, message.Timestamp); err != nil {
+		localPhone, _ = db.GetSIMCardPhoneNumberByIMSI(imsi)
+		if err := db.SaveSMSWithLocalPhone(imsi, localPhone, message.Sender, localPhone, content, 1, 0, message.Timestamp); err != nil {
 			logger.Warn(fmt.Sprintf("[%s] 保存短信到数据库失败", w.ID), "err", err)
 		}
 	}
 
 	if notifier := w.Pool.getNotifier(); notifier != nil {
-		notifier.NotifySMS(w.ID, message.Sender, content, message.Timestamp)
+		notifier.NotifySMS(SMSNotification{
+			DeviceID: w.ID,
+			From:     message.Sender,
+			To:       strings.TrimSpace(localPhone),
+			Text:     content,
+			Source:   "蜂窝",
+			Time:     message.Timestamp,
+		})
 	}
 }

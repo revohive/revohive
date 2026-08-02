@@ -250,14 +250,12 @@ func TestVoWiFiSMSHistoryRecorderSkipsDuplicateReceivedSMS(t *testing.T) {
 type countingVoWiFiNotifier struct {
 	smsCount int
 	rawCount int
+	lastSMS  SMSNotification
 }
 
-func (n *countingVoWiFiNotifier) NotifySMS(deviceID, sender, content string, timestamp time.Time) {
+func (n *countingVoWiFiNotifier) NotifySMS(notification SMSNotification) {
 	n.smsCount++
-}
-
-func (n *countingVoWiFiNotifier) NotifySMSWithSource(deviceID, sender, content, source string, timestamp time.Time) {
-	n.smsCount++
+	n.lastSMS = notification
 }
 
 func (n *countingVoWiFiNotifier) NotifyRaw(msg string) {
@@ -289,6 +287,9 @@ func TestVoWiFiRuntimeDispatcherSkipsDuplicateReceivedNotification(t *testing.T)
 
 	if notifier.smsCount != 1 {
 		t.Fatalf("sms notification count=%d want 1", notifier.smsCount)
+	}
+	if notifier.lastSMS.To != "+8613900000000" || notifier.lastSMS.From != "+447751284582" {
+		t.Fatalf("sms notification=%+v", notifier.lastSMS)
 	}
 	var count int64
 	if err := db.DB.Model(&db.SMS{}).Where("imsi = ? AND type = ?", "imsi-vowifi-dispatch-dup", 1).Count(&count).Error; err != nil {
