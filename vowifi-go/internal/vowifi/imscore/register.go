@@ -52,6 +52,11 @@ func (s *Service) Register(ctx context.Context) error {
 	}
 	s.registerMu.Lock()
 	defer s.registerMu.Unlock()
+	if s.contactRegistered.Load() {
+		// RFC 6223 requires a registration keep-alive to be renegotiated by
+		// every refresh. Stop the previous schedule as soon as refresh begins.
+		s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
+	}
 	res, err := s.exchangeREGISTER(ctx, s.expiresSeconds, true)
 	if err != nil {
 		return err
@@ -66,6 +71,7 @@ func (s *Service) deregister(ctx context.Context) error {
 	}
 	s.registerMu.Lock()
 	defer s.registerMu.Unlock()
+	s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
 	res, err := s.exchangeREGISTER(ctx, 0, false)
 	if err != nil {
 		return err
@@ -338,7 +344,7 @@ func (s *Service) buildREGISTERWithExpires(authorization string, cseq uint32, ex
 			headers = append(headers, sipkit.Header{Name: "Security-Verify", Value: securityVerify})
 		}
 	}
-	return sipkit.BuildIMSRequest(sipkit.IMSRequestConfig{
+	req, err := sipkit.BuildIMSRequest(sipkit.IMSRequestConfig{
 		Method:        sip.REGISTER,
 		RequestURI:    requestURI,
 		From:          sipkit.SIPURI(user, domain),
@@ -351,6 +357,18 @@ func (s *Service) buildREGISTERWithExpires(authorization string, cseq uint32, ex
 		Transport:     s.transport,
 		Headers:       headers,
 	})
+	if err != nil {
+		return nil, err
+	}
+	// The bootstrap REGISTER is sent over UDP, where RFC 5626 would require
+	// STUN keep-alives. Only advertise the CRLF capability on the protected
+	// TCP registration flow that this implementation can actually maintain.
+	if expires > 0 && strings.EqualFold(req.Transport(), "tcp") {
+		if via := req.Via(); via != nil {
+			via.Params.Add("keep", "")
+		}
+	}
+	return req, nil
 }
 
 func (s *Service) registerContactParams() sip.HeaderParams {
@@ -459,6 +477,7 @@ func (s *Service) registerRouteHeaderValue() string {
 func (s *Service) acceptREGISTER200(ctx context.Context, res *sip.Response) {
 	s.recordRegisterSuccess(res)
 	s.contactRegistered.Store(true)
+	s.configureRegistrationKeepalive(res)
 	first := !s.registered.Swap(true)
 	for _, h := range associatedNumberHeaders(res) {
 		number := imsheaders.ExtractPhoneFromAssociatedMSISDN(h.Value())
@@ -598,6 +617,7 @@ func (s *Service) logREGISTERRequest(cseq uint32, auth bool, req *sip.Request) {
 	)
 	if req != nil {
 		securityClient := registerHeaderValueForLog(req, "Security-Client")
+		_, viaKeepRequested := requestViaParam(req, "keep")
 		fields = append(fields,
 			zap.String("request_uri", req.Recipient.String()),
 			zap.Int("wire_len", len(req.String())),
@@ -609,12 +629,27 @@ func (s *Service) logREGISTERRequest(cseq uint32, auth bool, req *sip.Request) {
 			zap.Bool("user_agent_present", req.GetHeader("User-Agent") != nil),
 			zap.Bool("route_present", req.GetHeader("Route") != nil),
 			zap.String("route", registerHeaderValueForLog(req, "Route")),
+			zap.Bool("via_keep_requested", viaKeepRequested),
 			zap.String("security_client", securityClient),
 			zap.Int("security_client_len", len(securityClient)),
 			zap.Strings("header_order", registerHeaderOrder(req)),
 		)
 	}
 	s.logger.Info("IMS REGISTER 发送", fields...)
+}
+
+func requestViaParam(req *sip.Request, name string) (string, bool) {
+	if req == nil || req.Via() == nil {
+		return "", false
+	}
+	return headerParamFold(req.Via().Params, name)
+}
+
+func responseViaParam(res *sip.Response, name string) (string, bool) {
+	if res == nil || res.Via() == nil {
+		return "", false
+	}
+	return headerParamFold(res.Via().Params, name)
 }
 
 func registerHeaderValueForLog(req *sip.Request, name string) string {
@@ -652,6 +687,7 @@ func (s *Service) logREGISTERResponse(cseq uint32, auth bool, res *sip.Response,
 		zap.Int64("elapsed_ms", elapsed.Milliseconds()),
 	)
 	if res != nil {
+		viaKeep, viaKeepPresent := responseViaParam(res, "keep")
 		fields = append(fields,
 			zap.Int("code", res.StatusCode),
 			zap.String("reason", strings.TrimSpace(res.Reason)),
@@ -659,6 +695,9 @@ func (s *Service) logREGISTERResponse(cseq uint32, auth bool, res *sip.Response,
 			zap.Bool("proxy_authenticate_present", res.GetHeader("Proxy-Authenticate") != nil),
 			zap.Bool("security_server_present", len(res.GetHeaders("Security-Server")) > 0),
 			zap.Int("expires_seconds", registerExpiresSeconds(res)),
+			zap.Bool("via_keep_present", viaKeepPresent),
+			zap.String("via_keep", strings.TrimSpace(viaKeep)),
+			zap.Bool("via_keep_negotiated", viaKeepPresent && strings.TrimSpace(viaKeep) != ""),
 		)
 		// On non-success, dump the full response (status line + headers + body) so the
 		// P-CSCF's actual rejection reason (e.g. Warning header, Security-Server offer, or

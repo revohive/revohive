@@ -2,16 +2,21 @@ package imscore
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/emiago/sipgo/sip"
-	"github.com/iniwex5/vowifi-go/internal/vowifi/imsheaders"
-	"github.com/iniwex5/vowifi-go/internal/vowifi/sipkit"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"go.uber.org/zap"
+)
+
+const (
+	defaultSIPKeepalivePongTimeout = 10 * time.Second
+	defaultSIPKeepaliveMinInterval = 95 * time.Second
+	defaultSIPKeepaliveMaxInterval = 120 * time.Second
 )
 
 type sipServerFlowMonitor interface {
@@ -19,170 +24,194 @@ type sipServerFlowMonitor interface {
 	ServerFlowReady() bool
 }
 
-func (s *Service) optionsLoop(ctx context.Context) {
-	interval := s.optionsPingInterval
-	if interval <= 0 {
-		interval = defaultOptionsPingInterval
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	failures := 0
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		if !s.IsRegistered() || s.closing.Load() || s.reconnectTriggering.Load() {
-			failures = 0
-			continue
-		}
-		if err := s.sendOPTIONS(ctx); err != nil {
-			if ctx.Err() != nil || s.closing.Load() {
-				return
-			}
-			failures++
-			s.logger.Warn("IMS OPTIONS 健康检查失败",
-				zap.String("trace_id", s.traceID),
-				zap.String("device_id", s.deviceID),
-				zap.Int("consecutive_failures", failures),
-				zap.Error(err),
-			)
-			threshold := s.optionsFailureThreshold
-			if threshold <= 0 {
-				threshold = defaultOptionsFailureThreshold
-			}
-			if failures >= threshold {
-				failures = 0
-				s.TriggerFastReconnect("options_failed")
-			}
-			continue
-		}
-		if failures > 0 {
-			s.logger.Info("IMS OPTIONS 健康检查已恢复",
-				zap.String("trace_id", s.traceID),
-				zap.String("device_id", s.deviceID),
-				zap.Int("previous_failures", failures),
-			)
-		}
-		failures = 0
-	}
+type sipCRLFKeepaliveTransport interface {
+	SendCRLFKeepalive(context.Context) error
 }
 
-func (s *Service) sendOPTIONS(ctx context.Context) error {
-	if s == nil || s.sipTx == nil {
-		return ErrNoSIPTransport
+type sipKeepalivePolicy struct {
+	minInterval time.Duration
+	maxInterval time.Duration
+}
+
+func (p sipKeepalivePolicy) enabled() bool {
+	return p.minInterval > 0 && p.maxInterval >= p.minInterval
+}
+
+func (p sipKeepalivePolicy) nextDelay() time.Duration {
+	if !p.enabled() || p.minInterval == p.maxInterval {
+		return p.maxInterval
 	}
-	req, err := s.buildOPTIONS(s.nextSIPCSeq())
+	return p.minInterval + time.Duration(mathrand.Int64N(int64(p.maxInterval-p.minInterval)+1))
+}
+
+func (s *Service) configureRegistrationKeepalive(res *sip.Response) {
+	policy, negotiated, err := registrationKeepalivePolicy(res)
 	if err != nil {
-		return err
+		s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
+		s.logger.Warn("IMS REGISTER 返回无效 Via keep 参数，未启用 SIP keepalive",
+			zap.String("trace_id", s.traceID),
+			zap.String("device_id", s.deviceID),
+			zap.Error(err),
+		)
+		return
 	}
-	timeout := s.optionsTransactionTimeout
-	if timeout <= 0 {
-		timeout = defaultOptionsTransactionTimeout
+	if !negotiated {
+		s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
+		s.logger.Debug("IMS SIP keepalive 未由网络协商启用",
+			zap.String("trace_id", s.traceID),
+			zap.String("device_id", s.deviceID),
+		)
+		return
 	}
-	txCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	startedAt := time.Now()
-	res, err := s.sipTx.Do(txCtx, req)
-	if err != nil {
-		return err
+	if !strings.EqualFold(strings.TrimSpace(s.transport), "tcp") {
+		s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
+		s.logger.Warn("IMS Via keep 已协商但当前注册流不是 TCP",
+			zap.String("trace_id", s.traceID),
+			zap.String("device_id", s.deviceID),
+			zap.String("transport", s.transport),
+		)
+		return
 	}
-	if res == nil {
-		return errors.New("IMS OPTIONS empty response")
+	if _, ok := s.sipTx.(sipCRLFKeepaliveTransport); !ok {
+		s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
+		s.logger.Warn("IMS Via keep 已协商但 SIP transport 不支持 CRLF keepalive",
+			zap.String("trace_id", s.traceID),
+			zap.String("device_id", s.deviceID),
+		)
+		return
 	}
-	if !res.IsSuccess() {
-		return fmt.Errorf("IMS OPTIONS failed: %d %s", res.StatusCode, strings.TrimSpace(res.Reason))
-	}
-	s.logger.Debug("IMS OPTIONS 健康检查成功",
+	s.setSIPKeepalivePolicy(policy)
+	s.logger.Info("IMS SIP keepalive 已通过 REGISTER Via keep 协商",
 		zap.String("trace_id", s.traceID),
 		zap.String("device_id", s.deviceID),
-		zap.Int("code", res.StatusCode),
-		zap.Duration("elapsed", time.Since(startedAt)),
+		zap.Duration("min_interval", policy.minInterval),
+		zap.Duration("max_interval", policy.maxInterval),
+		zap.Duration("pong_timeout", defaultSIPKeepalivePongTimeout),
 	)
-	return nil
 }
 
-func (s *Service) buildOPTIONS(cseq uint32) (*sip.Request, error) {
-	if s == nil {
-		return nil, ErrNotRegistered
+func registrationKeepalivePolicy(res *sip.Response) (sipKeepalivePolicy, bool, error) {
+	if res == nil || res.Via() == nil {
+		return sipKeepalivePolicy{}, false, nil
 	}
-	aor, err := s.registrationPublicAOR()
+	value, present := headerParamFold(res.Via().Params, "keep")
+	value = strings.TrimSpace(value)
+	if !present || value == "" {
+		return sipKeepalivePolicy{}, false, nil
+	}
+	seconds, err := strconv.ParseUint(value, 10, 31)
 	if err != nil {
-		return nil, err
+		return sipKeepalivePolicy{}, false, fmt.Errorf("invalid Via keep value %q: %w", value, err)
 	}
-	localHost := strings.Trim(strings.TrimSpace(s.localHost), "[]")
-	if localHost == "" {
-		return nil, errors.New("IMS OPTIONS local host unavailable")
+	if seconds == 0 {
+		return sipKeepalivePolicy{
+			minInterval: defaultSIPKeepaliveMinInterval,
+			maxInterval: defaultSIPKeepaliveMaxInterval,
+		}, true, nil
 	}
-	localPort := s.localPort
-	contactPort := s.registerContactPort()
-	transport := strings.TrimSpace(s.transport)
-	protectedMode := false
-	if protected, ok := s.protectedSIPRoute(); ok {
-		localPort = protected.LocalPortC
-		contactPort = protected.LocalPortS
-		transport = "tcp"
-		protectedMode = true
-	}
-	if localPort <= 0 {
-		return nil, errors.New("IMS OPTIONS local client port unavailable")
-	}
-	if transport == "" {
-		transport = "udp"
-	}
+	maxInterval := time.Duration(seconds) * time.Second
+	return sipKeepalivePolicy{
+		minInterval: maxInterval * 4 / 5,
+		maxInterval: maxInterval,
+	}, true, nil
+}
 
-	contact := sipkit.SIPURI(s.registerContactUser(), localHost)
-	contact.Port = contactPort
-	contact.UriParams = registerContactURIParams(transport)
-	contactParams := sip.NewParams()
-	if imei := s.imeiForSIPInstance(); imei != "" {
-		contactParams.Add("+sip.instance", quoteContactParamValue(imsheaders.NormalizeSipInstance(imei)))
+func headerParamFold(params sip.HeaderParams, name string) (string, bool) {
+	for _, param := range params {
+		if strings.EqualFold(param.K, name) {
+			return param.V, true
+		}
 	}
+	return "", false
+}
 
-	headers := make([]sipkit.Header, 0, 10)
-	if route := s.subscriptionRouteHeaderValue(); route != "" {
-		headers = append(headers, sipkit.Header{Name: "Route", Value: route})
+func (s *Service) setSIPKeepalivePolicy(policy sipKeepalivePolicy) {
+	if s == nil {
+		return
 	}
-	if protectedMode {
-		headers = append(headers,
-			sipkit.Header{Name: "Require", Value: "sec-agree"},
-			sipkit.Header{Name: "Proxy-Require", Value: "sec-agree"},
+	s.sipKeepaliveMu.Lock()
+	s.sipKeepalivePolicy = policy
+	s.sipKeepaliveMu.Unlock()
+	select {
+	case s.sipKeepaliveWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) currentSIPKeepalivePolicy() sipKeepalivePolicy {
+	if s == nil {
+		return sipKeepalivePolicy{}
+	}
+	s.sipKeepaliveMu.RLock()
+	defer s.sipKeepaliveMu.RUnlock()
+	return s.sipKeepalivePolicy
+}
+
+func (s *Service) sipKeepaliveLoop(ctx context.Context) {
+	for {
+		policy := s.currentSIPKeepalivePolicy()
+		if !policy.enabled() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.sipKeepaliveWake:
+				continue
+			}
+		}
+
+		timer := time.NewTimer(policy.nextDelay())
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		case <-s.sipKeepaliveWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			continue
+		case <-timer.C:
+		}
+
+		if !s.IsRegistered() || s.closing.Load() || s.reconnectTriggering.Load() {
+			continue
+		}
+		transport, ok := s.sipTx.(sipCRLFKeepaliveTransport)
+		if !ok {
+			s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
+			continue
+		}
+		pingCtx, cancel := context.WithTimeout(ctx, defaultSIPKeepalivePongTimeout)
+		startedAt := time.Now()
+		err := transport.SendCRLFKeepalive(pingCtx)
+		cancel()
+		if err == nil {
+			s.logger.Debug("IMS SIP CRLF keepalive 成功",
+				zap.String("trace_id", s.traceID),
+				zap.String("device_id", s.deviceID),
+				zap.Duration("elapsed", time.Since(startedAt)),
+			)
+			continue
+		}
+		if ctx.Err() != nil || s.closing.Load() {
+			return
+		}
+		s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
+		s.logger.Warn("IMS SIP CRLF keepalive 失败",
+			zap.String("trace_id", s.traceID),
+			zap.String("device_id", s.deviceID),
+			zap.Duration("elapsed", time.Since(startedAt)),
+			zap.Error(err),
 		)
+		s.TriggerFastReconnect("sip_keepalive_failed")
 	}
-	if pani := s.pAccessNetworkInfo(); pani != "" {
-		headers = append(headers, sipkit.Header{Name: "P-Access-Network-Info", Value: pani})
-	}
-	headers = append(headers, sipkit.Header{Name: "P-Preferred-Identity", Value: "<" + aor.String() + ">"})
-	if verify := strings.TrimSpace(s.securityVerifyHeader); protectedMode && verify != "" {
-		headers = append(headers, sipkit.Header{Name: "Security-Verify", Value: verify})
-	}
-	if userAgent := strings.TrimSpace(s.userAgent); userAgent != "" {
-		headers = append(headers, sipkit.Header{Name: "User-Agent", Value: userAgent})
-	}
-	supported := defaultSMSMESSAGESupportedHeader
-	if protectedMode {
-		supported += ", sec-agree"
-	}
-	headers = append(headers,
-		sipkit.Header{Name: "Supported", Value: supported},
-		sipkit.Header{Name: "Allow", Value: defaultSMSMESSAGEAllowHeader},
-	)
-
-	return sipkit.BuildIMSRequest(sipkit.IMSRequestConfig{
-		Method:        sip.OPTIONS,
-		RequestURI:    aor,
-		From:          aor,
-		To:            aor,
-		Contact:       contact,
-		ContactParams: contactParams,
-		CSeq:          cseq,
-		LocalHost:     localHost,
-		LocalPort:     localPort,
-		Transport:     transport,
-		Headers:       headers,
-	})
 }
 
 func (s *Service) handleServerFlowState(ready bool, err error) {
@@ -207,6 +236,7 @@ func (s *Service) TriggerFastReconnect(reason string) {
 	if reason == "" {
 		reason = "ims_health_failed"
 	}
+	s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
 	s.registered.Store(false)
 	s.smsReady.Store(false)
 	s.lifecycleMu.Lock()

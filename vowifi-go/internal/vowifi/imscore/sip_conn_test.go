@@ -1,9 +1,12 @@
 package imscore
 
 import (
+	"context"
+	"errors"
 	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSIPFramingConnCoalescesShortCRLF(t *testing.T) {
@@ -34,6 +37,75 @@ func TestSIPFramingConnCoalescesShortCRLF(t *testing.T) {
 	}
 	if err := <-writeErr; err != nil {
 		t.Fatalf("Write: %v", err)
+	}
+}
+
+func TestSIPFramingConnCRLFKeepaliveRoundTrip(t *testing.T) {
+	left, right := net.Pipe()
+	defer right.Close()
+	conn, err := wrapStableSIPConn(left)
+	if err != nil {
+		t.Fatalf("wrapStableSIPConn: %v", err)
+	}
+	defer conn.Close()
+
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, err := conn.Read(buf)
+		readDone <- err
+	}()
+	pingDone := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	go func() { pingDone <- conn.SendCRLFKeepalive(ctx) }()
+
+	ping := make([]byte, 4)
+	if _, err := right.Read(ping); err != nil {
+		t.Fatalf("read ping: %v", err)
+	}
+	if got := string(ping); got != "\r\n\r\n" {
+		t.Fatalf("ping=%q", got)
+	}
+	if _, err := right.Write([]byte("\r\n")); err != nil {
+		t.Fatalf("write pong: %v", err)
+	}
+	select {
+	case err := <-pingDone:
+		if err != nil {
+			t.Fatalf("SendCRLFKeepalive: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("keepalive did not accept pong")
+	}
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("Read pong: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("framing reader did not consume pong")
+	}
+}
+
+func TestSIPFramingConnCRLFKeepaliveTimesOutWithoutPong(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	conn, err := wrapStableSIPConn(left)
+	if err != nil {
+		t.Fatalf("wrapStableSIPConn: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- conn.SendCRLFKeepalive(ctx) }()
+	ping := make([]byte, 4)
+	if _, err := right.Read(ping); err != nil {
+		t.Fatalf("read ping: %v", err)
+	}
+	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SendCRLFKeepalive error=%v", err)
 	}
 }
 

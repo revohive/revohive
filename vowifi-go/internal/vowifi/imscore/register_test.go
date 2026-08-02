@@ -446,6 +446,11 @@ func TestServiceRegisterAddsSecurityClientAndVerify(t *testing.T) {
 	}
 	if via := tx.requests[1].Via(); via == nil || !strings.EqualFold(via.Transport, "tcp") || via.Port != 53520 {
 		t.Fatalf("authenticated REGISTER Via=%v", via)
+	} else if value, ok := via.Params.Get("keep"); !ok || value != "" {
+		t.Fatalf("authenticated REGISTER Via keep=%q present=%t", value, ok)
+	}
+	if via := tx.requests[0].Via(); via != nil && via.Params.Has("keep") {
+		t.Fatalf("UDP bootstrap REGISTER unexpectedly advertises Via keep: %v", via)
 	}
 	if wire := tx.requests[1].String(); !strings.Contains(wire, "192.0.2.10:5064;transport=tcp") {
 		t.Fatalf("authenticated REGISTER Contact did not switch to protected server port:\n%s", wire)

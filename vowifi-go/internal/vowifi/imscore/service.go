@@ -82,9 +82,6 @@ type Config struct {
 	SIP                       SIPMessageConfig
 	RegisterRetryInterval     time.Duration
 	RegistrationRecoveryDelay time.Duration
-	OptionsPingInterval       time.Duration
-	OptionsTransactionTimeout time.Duration
-	OptionsFailureThreshold   int
 	DeregisterTimeout         time.Duration
 	SubmitReportTimeout       time.Duration
 	Now                       func() time.Time
@@ -144,9 +141,6 @@ type Service struct {
 	securityInstallMu           sync.Mutex
 	registerRetryInterval       time.Duration
 	registrationRecoveryDelay   time.Duration
-	optionsPingInterval         time.Duration
-	optionsTransactionTimeout   time.Duration
-	optionsFailureThreshold     int
 	deregisterTimeout           time.Duration
 	submitReportTimeout         time.Duration
 	registerErrorHandler        func(error)
@@ -167,6 +161,9 @@ type Service struct {
 	registerRefreshAt           time.Time
 	subscription                registrationEventSubscription
 	lifecycleWake               chan struct{}
+	sipKeepaliveMu              sync.RWMutex
+	sipKeepalivePolicy          sipKeepalivePolicy
+	sipKeepaliveWake            chan struct{}
 	startMu                     sync.Mutex
 	runCtx                      context.Context
 	cancel                      context.CancelFunc
@@ -274,9 +271,6 @@ func NewService(cfg Config) *Service {
 		remoteAddr:                strings.TrimSpace(sipCfg.RemoteAddr),
 		registerRetryInterval:     cfg.RegisterRetryInterval,
 		registrationRecoveryDelay: recoveryDelay,
-		optionsPingInterval:       cfg.OptionsPingInterval,
-		optionsTransactionTimeout: cfg.OptionsTransactionTimeout,
-		optionsFailureThreshold:   cfg.OptionsFailureThreshold,
 		deregisterTimeout:         cfg.DeregisterTimeout,
 		submitReportTimeout:       submitReportTimeout,
 		registerErrorHandler:      cfg.RegisterErrorHandler,
@@ -284,6 +278,7 @@ func NewService(cfg Config) *Service {
 		now:                       now,
 		newID:                     newID,
 		lifecycleWake:             make(chan struct{}, 1),
+		sipKeepaliveWake:          make(chan struct{}, 1),
 		businessCtx:               businessCtx,
 		businessCancel:            businessCancel,
 		closeDone:                 make(chan struct{}),

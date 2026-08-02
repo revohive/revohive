@@ -113,6 +113,19 @@ func (n *Network) Close() error {
 }
 
 func (n *Network) DialContext(ctx context.Context, network string, localAddr, remoteAddr net.Addr) (net.Conn, error) {
+	return n.dialContext(ctx, network, localAddr, remoteAddr, 0)
+}
+
+// DialContextKeepalive enables native TCP keepalive on the connected
+// userspace socket before the gVisor endpoint is hidden behind net.Conn.
+func (n *Network) DialContextKeepalive(ctx context.Context, network string, localAddr, remoteAddr net.Addr, period time.Duration) (net.Conn, error) {
+	if period < 0 {
+		return nil, errors.New("netstack: TCP keepalive period must not be negative")
+	}
+	return n.dialContext(ctx, network, localAddr, remoteAddr, period)
+}
+
+func (n *Network) dialContext(ctx context.Context, network string, localAddr, remoteAddr net.Addr, keepalivePeriod time.Duration) (net.Conn, error) {
 	if n == nil || n.stack == nil {
 		return nil, net.ErrClosed
 	}
@@ -134,7 +147,7 @@ func (n *Network) DialContext(ctx context.Context, network string, localAddr, re
 	if proto != remoteProto {
 		return nil, errors.New("netstack: local and remote address families differ")
 	}
-	return gonet.DialTCPWithBind(ctx, n.stack, local, remote, proto)
+	return dialTCPWithKeepalive(ctx, n.stack, local, remote, proto, keepalivePeriod)
 }
 
 func (n *Network) ListenTCP(_ context.Context, addr *net.TCPAddr) (net.Listener, error) {

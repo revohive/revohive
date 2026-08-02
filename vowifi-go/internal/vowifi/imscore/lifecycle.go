@@ -11,11 +11,8 @@ import (
 )
 
 const (
-	defaultRegisterRetryInterval     = 30 * time.Second
-	defaultOptionsPingInterval       = 45 * time.Second
-	defaultOptionsTransactionTimeout = 5 * time.Second
-	defaultOptionsFailureThreshold   = 3
-	defaultDeregisterTimeout         = 5 * time.Second
+	defaultRegisterRetryInterval = 30 * time.Second
+	defaultDeregisterTimeout     = 5 * time.Second
 )
 
 func (s *Service) Start(ctx context.Context) error {
@@ -161,7 +158,7 @@ func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Dur
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		s.keepaliveLoop(ctx, registerInterval)
+		s.registrationLoop(ctx, registerInterval)
 	}()
 	go func() {
 		defer wg.Done()
@@ -169,12 +166,12 @@ func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Dur
 	}()
 	go func() {
 		defer wg.Done()
-		s.optionsLoop(ctx)
+		s.sipKeepaliveLoop(ctx)
 	}()
 	wg.Wait()
 }
 
-func (s *Service) keepaliveLoop(ctx context.Context, interval time.Duration) {
+func (s *Service) registrationLoop(ctx context.Context, interval time.Duration) {
 	for {
 		if s.registrationDue(time.Now()) {
 			if err := s.Register(ctx); err != nil && ctx.Err() == nil {

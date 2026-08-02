@@ -1,13 +1,16 @@
 package netstack
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -99,6 +102,58 @@ func configureTCPKeepalive(ep tcpip.Endpoint, period time.Duration) error {
 		return errors.New(err.String())
 	}
 	return nil
+}
+
+func dialTCPWithKeepalive(
+	ctx context.Context,
+	s *stack.Stack,
+	localAddr, remoteAddr tcpip.FullAddress,
+	network tcpip.NetworkProtocolNumber,
+	period time.Duration,
+) (*gonet.TCPConn, error) {
+	var wq waiter.Queue
+	ep, tcpErr := s.NewEndpoint(tcp.ProtocolNumber, network, &wq)
+	if tcpErr != nil {
+		return nil, errors.New(tcpErr.String())
+	}
+	fail := func(err error) (*gonet.TCPConn, error) {
+		ep.Close()
+		return nil, err
+	}
+
+	entry, notify := waiter.NewChannelEntry(waiter.WritableEvents)
+	wq.EventRegister(&entry)
+	defer wq.EventUnregister(&entry)
+	select {
+	case <-ctx.Done():
+		return fail(ctx.Err())
+	default:
+	}
+	if localAddr != (tcpip.FullAddress{}) {
+		if tcpErr = ep.Bind(localAddr); tcpErr != nil {
+			return fail(fmt.Errorf("bind %v: %s", tcpFullAddress(localAddr), tcpErr))
+		}
+	}
+	tcpErr = ep.Connect(remoteAddr)
+	if _, started := tcpErr.(*tcpip.ErrConnectStarted); started {
+		select {
+		case <-ctx.Done():
+			return fail(ctx.Err())
+		case <-notify:
+		}
+		tcpErr = ep.LastError()
+	}
+	if tcpErr != nil {
+		return fail(&net.OpError{
+			Op: "connect", Net: "tcp", Addr: tcpFullAddress(remoteAddr), Err: errors.New(tcpErr.String()),
+		})
+	}
+	if err := configureTCPKeepalive(ep, period); err != nil {
+		return fail(&net.OpError{
+			Op: "connect", Net: "tcp", Source: tcpFullAddress(localAddr), Addr: tcpFullAddress(remoteAddr), Err: err,
+		})
+	}
+	return gonet.NewTCPConn(&wq, ep), nil
 }
 
 func (l *tcpListener) Close() error {

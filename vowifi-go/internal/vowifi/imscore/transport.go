@@ -19,7 +19,7 @@ import (
 
 const (
 	sipTransportReadyTimeout = time.Second
-	serverTCPKeepalivePeriod = 30 * time.Second
+	sipTCPKeepalivePeriod    = 30 * time.Second
 )
 
 type SIPNetworkTransportConfig struct {
@@ -61,6 +61,7 @@ type SIPNetworkTransport struct {
 	serveCancel        context.CancelFunc
 	bootstrapServeDone chan struct{}
 	protectedConn      net.Conn
+	protectedKeepalive *sipFramingConn
 	protectedFeedDone  chan struct{}
 	protectedServeDone chan struct{}
 	installCleanup     func() error
@@ -335,7 +336,7 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 		return nil, err
 	}
 
-	inboundListener, err := t.network.ListenTCPKeepalive(ctx, &net.TCPAddr{IP: t.localIP, Port: policy.FlowS.LocalPort}, serverTCPKeepalivePeriod)
+	inboundListener, err := t.network.ListenTCPKeepalive(ctx, &net.TCPAddr{IP: t.localIP, Port: policy.FlowS.LocalPort}, sipTCPKeepalivePeriod)
 	if err != nil {
 		return fail(err, nil, nil, nil)
 	}
@@ -354,9 +355,10 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 		}
 	}()
 
-	protectedConn, err := t.network.DialContext(ctx, tcpNetworkForIP(t.localIP),
+	protectedConn, err := t.network.DialContextKeepalive(ctx, tcpNetworkForIP(t.localIP),
 		&net.TCPAddr{IP: t.localIP, Port: policy.FlowC.LocalPort},
 		&net.TCPAddr{IP: t.remoteIP, Port: policy.FlowC.RemotePort},
+		sipTCPKeepalivePeriod,
 	)
 	if err != nil {
 		return fail(err, nil, nil, inboundListener)
@@ -410,6 +412,7 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 			t.activeRemoteAddr = ""
 			t.activeNetwork = ""
 			t.inboundAddr = ""
+			t.protectedKeepalive = nil
 			t.mu.Unlock()
 			_ = feed.Close()
 			cleanupErr = errors.Join(cleanupErr, inboundListener.Close())
@@ -426,6 +429,7 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 		return nil, net.ErrClosed
 	}
 	t.protectedConn = protectedConn
+	t.protectedKeepalive = stableConn
 	t.protectedFeedDone = feedDone
 	t.protectedServeDone = inboundDone
 	t.activeClient = protectedClient
@@ -438,6 +442,26 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 	go t.monitorTCPServe("server_flow_listener", inboundErrCh)
 	go t.monitorTCPServe("client_flow_reader", feedErrCh)
 	return cleanup, nil
+}
+
+// SendCRLFKeepalive sends an RFC 5626 double-CRLF ping on the protected
+// client flow and waits for the peer's single-CRLF pong.
+func (t *SIPNetworkTransport) SendCRLFKeepalive(ctx context.Context) error {
+	if t == nil {
+		return ErrNoSIPTransport
+	}
+	t.mu.RLock()
+	conn := t.protectedKeepalive
+	closed := t.closed
+	installed := t.installed
+	t.mu.RUnlock()
+	if closed {
+		return net.ErrClosed
+	}
+	if !installed || conn == nil {
+		return errors.New("IMS protected SIP client flow unavailable")
+	}
+	return conn.SendCRLFKeepalive(ctx)
 }
 
 func (t *SIPNetworkTransport) NetworkStats() imsnet.BridgeStats {
@@ -496,7 +520,7 @@ func (t *SIPNetworkTransport) observeServerFlow(conn net.Conn) net.Conn {
 		zap.Uint64("flow_id", flowID),
 		zap.String("local", local),
 		zap.String("remote", remote),
-		zap.Duration("tcp_keepalive_period", serverTCPKeepalivePeriod),
+		zap.Duration("tcp_keepalive_period", sipTCPKeepalivePeriod),
 	)
 	if handler != nil {
 		handler(true, nil)

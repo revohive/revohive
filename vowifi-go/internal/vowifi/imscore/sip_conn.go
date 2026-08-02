@@ -1,7 +1,9 @@
 package imscore
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -20,12 +22,12 @@ type stableSIPConn struct {
 	closeErr   error
 }
 
-func wrapStableSIPConn(conn net.Conn) (net.Conn, error) {
+func wrapStableSIPConn(conn net.Conn) (*sipFramingConn, error) {
 	if conn == nil {
 		return nil, errors.New("IMS SIP signaling connection unavailable")
 	}
-	if _, ok := conn.(*sipFramingConn); ok {
-		return conn, nil
+	if framed, ok := conn.(*sipFramingConn); ok {
+		return framed, nil
 	}
 	localAddr := conn.LocalAddr()
 	remoteAddr := conn.RemoteAddr()
@@ -58,12 +60,15 @@ func (c *stableSIPConn) Close() error {
 	return c.closeErr
 }
 
-// sipFramingConn joins a standalone TCP CR/LF keepalive fragment with a SIP
-// message that follows immediately. This mirrors the original binary and keeps
-// sipgo's stream parser from treating the keepalive fragment as a SIP frame.
+// sipFramingConn coalesces short CR/LF fragments for sipgo, serializes SIP and
+// keepalive writes, and publishes single-CRLF pongs to the active ping waiter.
 type sipFramingConn struct {
 	net.Conn
-	mu         sync.Mutex
+	readMu     sync.Mutex
+	writeMu    sync.Mutex
+	pingMu     sync.Mutex
+	pongMu     sync.Mutex
+	pongWaiter chan struct{}
 	pending    []byte
 	pendingErr error
 	lastByte   byte
@@ -71,13 +76,12 @@ type sipFramingConn struct {
 }
 
 func (c *sipFramingConn) Read(buf []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	if len(c.pending) > 0 {
 		n := copy(buf, c.pending)
 		c.pending = c.pending[n:]
-		c.rememberLastByte(buf[:n])
-		return n, nil
+		return c.finishRead(buf[:n], nil)
 	}
 	if c.pendingErr != nil {
 		err := c.pendingErr
@@ -87,8 +91,7 @@ func (c *sipFramingConn) Read(buf []byte) (int, error) {
 
 	n, err := c.Conn.Read(buf)
 	if n <= 0 || err != nil || !c.shouldCoalesceShortCRLF(buf[:n]) {
-		c.rememberLastByte(buf[:n])
-		return n, err
+		return c.finishRead(buf[:n], err)
 	}
 	extra := buf[n:]
 	if len(extra) == 0 {
@@ -110,8 +113,94 @@ func (c *sipFramingConn) Read(buf []byte) (int, error) {
 			c.pendingErr = nextErr
 		}
 	}
-	c.rememberLastByte(buf[:n])
-	return n, nil
+	return c.finishRead(buf[:n], nil)
+}
+
+func (c *sipFramingConn) Write(buf []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.Conn.Write(buf)
+}
+
+func (c *sipFramingConn) SendCRLFKeepalive(ctx context.Context) error {
+	if c == nil {
+		return net.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.pingMu.Lock()
+	defer c.pingMu.Unlock()
+
+	pong := make(chan struct{}, 1)
+	c.pongMu.Lock()
+	c.pongWaiter = pong
+	c.pongMu.Unlock()
+	defer func() {
+		c.pongMu.Lock()
+		if c.pongWaiter == pong {
+			c.pongWaiter = nil
+		}
+		c.pongMu.Unlock()
+	}()
+
+	if err := c.writeKeepalive(ctx, []byte("\r\n\r\n")); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-pong:
+		return nil
+	}
+}
+
+func (c *sipFramingConn) writeKeepalive(ctx context.Context, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := c.Conn.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
+		defer c.Conn.SetWriteDeadline(time.Time{})
+	}
+	for len(payload) > 0 {
+		n, err := c.Conn.Write(payload)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		payload = payload[n:]
+	}
+	return nil
+}
+
+func (c *sipFramingConn) finishRead(buf []byte, err error) (int, error) {
+	c.observeKeepalive(buf)
+	c.rememberLastByte(buf)
+	return len(buf), err
+}
+
+func (c *sipFramingConn) observeKeepalive(buf []byte) {
+	if len(buf) < 2 || buf[0] != '\r' || buf[1] != '\n' {
+		return
+	}
+	// A double CRLF is a peer ping. sipgo answers it. A single leading CRLF
+	// is the pong for the one outstanding client-flow ping.
+	if len(buf) >= 4 && buf[2] == '\r' && buf[3] == '\n' {
+		return
+	}
+	c.pongMu.Lock()
+	pong := c.pongWaiter
+	c.pongMu.Unlock()
+	if pong != nil {
+		select {
+		case pong <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (c *sipFramingConn) shouldCoalesceShortCRLF(buf []byte) bool {

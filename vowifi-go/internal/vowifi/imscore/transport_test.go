@@ -173,6 +173,9 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 		} else {
 			res = sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
 			res.AppendHeader(sip.NewHeader("Expires", "600"))
+			if via := res.Via(); via != nil && via.Params.Has("keep") {
+				via.Params.Add("keep", "1")
+			}
 		}
 		if err := tx.Respond(res); err != nil {
 			responseErrors <- err
@@ -267,6 +270,13 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	if !svc.IsRegistered() || !svc.IPSec3GPPInstalled() {
 		t.Fatalf("registered=%t ipsec=%t", svc.IsRegistered(), svc.IPSec3GPPInstalled())
 	}
+	policy := svc.currentSIPKeepalivePolicy()
+	if policy.minInterval != 800*time.Millisecond || policy.maxInterval != time.Second {
+		t.Fatalf("negotiated keepalive policy=%+v", policy)
+	}
+	if err := tx.SendCRLFKeepalive(ctx); err != nil {
+		t.Fatalf("protected client flow CRLF keepalive: %v", err)
+	}
 	for _, event := range dispatch.snapshot() {
 		if event.Type() == eventhost.EventTypeSMSReady {
 			t.Fatal("SMSReady was published before the reverse server flow existed")
@@ -290,7 +300,8 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 		t.Fatalf("authenticated REGISTER transport=%q source=%q", second.transport, second.source)
 	}
 	for _, want := range []string{
-		"SIP/2.0/TCP [2001:db8::10]:53520",
+		"SIP/2.0/TCP [2001:db8::10]:53520;branch=",
+		";rport;keep",
 		"[2001:db8::10]:50366;transport=tcp",
 		"Security-Verify: " + securityServer,
 	} {

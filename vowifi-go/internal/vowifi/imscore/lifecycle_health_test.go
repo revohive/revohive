@@ -17,10 +17,12 @@ import (
 )
 
 type healthTestSIPTransport struct {
-	mu       sync.Mutex
-	requests []*sip.Request
-	closed   bool
-	handle   func(context.Context, int, *sip.Request) (*sip.Response, error)
+	mu             sync.Mutex
+	requests       []*sip.Request
+	keepaliveCalls int
+	closed         bool
+	handle         func(context.Context, int, *sip.Request) (*sip.Response, error)
+	keepalive      func(context.Context) error
 }
 
 type blockingSMSTransport struct {
@@ -56,10 +58,27 @@ func (t *healthTestSIPTransport) Close() error {
 	return nil
 }
 
+func (t *healthTestSIPTransport) SendCRLFKeepalive(ctx context.Context) error {
+	t.mu.Lock()
+	t.keepaliveCalls++
+	keepalive := t.keepalive
+	t.mu.Unlock()
+	if keepalive == nil {
+		return nil
+	}
+	return keepalive(ctx)
+}
+
 func (t *healthTestSIPTransport) snapshot() ([]*sip.Request, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return append([]*sip.Request(nil), t.requests...), t.closed
+}
+
+func (t *healthTestSIPTransport) keepaliveCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.keepaliveCalls
 }
 
 func TestServiceCloseDeregistersAuthenticatedContactBeforeTransportClose(t *testing.T) {
@@ -122,6 +141,9 @@ func TestServiceCloseDeregistersAuthenticatedContactBeforeTransportClose(t *test
 		}
 		if got := strings.Replace(contact.Value(), ";expires=0", "", 1); got != activeContact {
 			t.Fatalf("deregister Contact=%q want active Contact %q plus expires=0", contact.Value(), activeContact)
+		}
+		if via := req.Via(); via != nil && via.Params.Has("keep") {
+			t.Fatalf("deregister request %d unexpectedly negotiates Via keep:\n%s", index+1, req.String())
 		}
 	}
 	auth := requests[3].GetHeader("Authorization")
@@ -213,26 +235,20 @@ func TestServiceCloseTearsDownAfterDeregisterTimeoutAndWarns(t *testing.T) {
 	}
 }
 
-func TestOptionsFailuresTriggerFastReconnectAfterThreeAttempts(t *testing.T) {
+func TestUnnegotiatedRegistrationDoesNotProbeOrReconnect(t *testing.T) {
 	reconnect := make(chan string, 1)
 	tx := &healthTestSIPTransport{}
 	tx.handle = func(_ context.Context, _ int, req *sip.Request) (*sip.Response, error) {
-		if req.Method == sip.OPTIONS {
-			return sip.NewResponseFromRequest(req, sip.StatusServiceUnavailable, "Service Unavailable", nil), nil
-		}
 		if req.Method == sip.REGISTER && firstHeaderValue(req, "Expires") == "0" {
 			return sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil), nil
 		}
 		return nil, errors.New("unexpected SIP method " + string(req.Method))
 	}
 	svc := NewService(Config{
-		DeviceID:                  "dev-options",
-		IMSI:                      "001010123456789",
-		SIPTransport:              tx,
-		OptionsPingInterval:       5 * time.Millisecond,
-		OptionsTransactionTimeout: 50 * time.Millisecond,
-		OptionsFailureThreshold:   3,
-		RegisterRetryInterval:     time.Hour,
+		DeviceID:              "dev-no-keep",
+		IMSI:                  "001010123456789",
+		SIPTransport:          tx,
+		RegisterRetryInterval: time.Hour,
 		ReconnectHandler: func(reason string) {
 			reconnect <- reason
 		},
@@ -253,32 +269,140 @@ func TestOptionsFailuresTriggerFastReconnectAfterThreeAttempts(t *testing.T) {
 	if err := svc.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	time.Sleep(30 * time.Millisecond)
 	select {
 	case reason := <-reconnect:
-		if reason != "options_failed" {
-			t.Fatalf("reconnect reason=%q", reason)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("OPTIONS failures did not trigger reconnect")
+		t.Fatalf("unnegotiated registration triggered reconnect: %q", reason)
+	default:
+	}
+	if got := tx.keepaliveCount(); got != 0 {
+		t.Fatalf("unnegotiated CRLF keepalive calls=%d want 0", got)
 	}
 	if err := svc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
 	requests, _ := tx.snapshot()
-	options := 0
 	for _, req := range requests {
-		if req.Method != sip.OPTIONS {
-			continue
-		}
-		options++
-		if req.Recipient.String() != "sip:001010123456789@ims.example" || !strings.EqualFold(req.Transport(), "tcp") {
-			t.Fatalf("OPTIONS request shape:\n%s", req.String())
+		if req.Method == sip.OPTIONS {
+			t.Fatalf("service sent removed OPTIONS health check:\n%s", req.String())
 		}
 	}
-	if options != 3 {
-		t.Fatalf("OPTIONS attempts=%d want 3", options)
+}
+
+func TestNegotiatedCRLFKeepaliveFailureTriggersFastReconnect(t *testing.T) {
+	reconnect := make(chan string, 1)
+	pinged := make(chan struct{}, 1)
+	tx := &healthTestSIPTransport{
+		keepalive: func(context.Context) error {
+			select {
+			case pinged <- struct{}{}:
+			default:
+			}
+			return errors.New("pong timeout")
+		},
 	}
+	tx.handle = func(_ context.Context, _ int, req *sip.Request) (*sip.Response, error) {
+		if req.Method == sip.REGISTER && firstHeaderValue(req, "Expires") == "0" {
+			return sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil), nil
+		}
+		return nil, errors.New("unexpected SIP method " + string(req.Method))
+	}
+	svc := NewService(Config{
+		DeviceID:              "dev-via-keep",
+		IMSI:                  "001010123456789",
+		SIPTransport:          tx,
+		RegisterRetryInterval: time.Hour,
+		ReconnectHandler: func(reason string) {
+			reconnect <- reason
+		},
+		SIP: SIPMessageConfig{
+			Domain:       "ims.example",
+			LocalHost:    "192.0.2.10",
+			LocalPort:    5090,
+			Transport:    "tcp",
+			SecAgreeMode: "off",
+		},
+	})
+	svc.registered.Store(true)
+	svc.contactRegistered.Store(true)
+	svc.lifecycleMu.Lock()
+	svc.registerRefreshAt = time.Now().Add(time.Hour)
+	svc.subscription.RefreshAt = time.Now().Add(time.Hour)
+	svc.lifecycleMu.Unlock()
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	svc.setSIPKeepalivePolicy(sipKeepalivePolicy{minInterval: 5 * time.Millisecond, maxInterval: 5 * time.Millisecond})
+	select {
+	case <-pinged:
+	case <-time.After(time.Second):
+		t.Fatal("negotiated CRLF keepalive was not sent")
+	}
+	select {
+	case reason := <-reconnect:
+		if reason != "sip_keepalive_failed" {
+			t.Fatalf("reconnect reason=%q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("CRLF pong failure did not trigger reconnect")
+	}
+	if svc.IsRegistered() || svc.currentSIPKeepalivePolicy().enabled() {
+		t.Fatal("failed keepalive did not clear registration health state")
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestRegistrationKeepalivePolicy(t *testing.T) {
+	tests := []struct {
+		name       string
+		value      *string
+		negotiated bool
+		min        time.Duration
+		max        time.Duration
+		wantErr    bool
+	}{
+		{name: "missing"},
+		{name: "bare", value: keepaliveValue("")},
+		{name: "discretionary", value: keepaliveValue("0"), negotiated: true, min: 95 * time.Second, max: 120 * time.Second},
+		{name: "recommended", value: keepaliveValue("60"), negotiated: true, min: 48 * time.Second, max: 60 * time.Second},
+		{name: "invalid", value: keepaliveValue("fast"), wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res := sip.NewResponse(sip.StatusOK, "OK")
+			params := sip.NewParams()
+			params.Add("branch", "z9hG4bK-keepalive-test")
+			if tc.value != nil {
+				params.Add("KeEp", *tc.value)
+			}
+			res.AppendHeader(&sip.ViaHeader{
+				ProtocolName: "SIP", ProtocolVersion: "2.0", Transport: "TCP",
+				Host: "192.0.2.10", Port: 5090, Params: params,
+			})
+			policy, negotiated, err := registrationKeepalivePolicy(res)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error=%v wantErr=%t", err, tc.wantErr)
+			}
+			if negotiated != tc.negotiated || policy.minInterval != tc.min || policy.maxInterval != tc.max {
+				t.Fatalf("policy=%+v negotiated=%t", policy, negotiated)
+			}
+			if policy.enabled() {
+				for range 100 {
+					delay := policy.nextDelay()
+					if delay < tc.min || delay > tc.max {
+						t.Fatalf("random delay=%v outside [%v,%v]", delay, tc.min, tc.max)
+					}
+				}
+			}
+		})
+	}
+}
+
+func keepaliveValue(value string) *string {
+	return &value
 }
 
 func lifecycleREGISTERChallenge(req *sip.Request, nonce string) *sip.Response {
