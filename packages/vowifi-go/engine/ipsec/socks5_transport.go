@@ -17,6 +17,9 @@ type Socks5Transport struct {
 
 	peerMu sync.RWMutex
 	peer   proxytransport.Address
+	peers  []proxytransport.Address
+	next   int
+	pinned bool
 
 	mu          sync.RWMutex
 	association *proxytransport.Association
@@ -35,6 +38,8 @@ type Socks5Transport struct {
 
 	receivedIKE uint64
 	receivedESP uint64
+	receivedUDP uint64
+	rejectedUDP uint64
 	droppedIKE  uint64
 	droppedESP  uint64
 	sentIKE     uint64
@@ -49,6 +54,7 @@ func NewSocks5Transport(cfg Socks5Config, remoteAddr string) (*Socks5Transport, 
 	return &Socks5Transport{
 		Config:     cfg,
 		peer:       peer,
+		peers:      []proxytransport.Address{peer},
 		ikePackets: make(chan Packet, 16),
 		espPackets: make(chan Packet, 16),
 		done:       make(chan struct{}),
@@ -79,11 +85,7 @@ func (t *Socks5Transport) Start(ctx context.Context) error {
 	t.started = true
 	t.mu.Unlock()
 
-	association, err := proxytransport.DialUDP(ctx, proxytransport.Config{
-		Addr:     t.Config.Addr,
-		Username: t.Config.Username,
-		Password: t.Config.Password,
-	})
+	association, err := t.dialAssociation(ctx)
 	if err != nil {
 		t.setTerminal(err)
 		t.finish()
@@ -101,13 +103,39 @@ func (t *Socks5Transport) Start(ctx context.Context) error {
 			t.finish()
 			return resolveErr
 		}
-		peer.Host = resolved.IP.String()
-		t.peerMu.Lock()
-		t.peer = peer
-		t.peerMu.Unlock()
+		peers := make([]proxytransport.Address, 0, len(resolved.All))
+		seen := make(map[string]struct{}, len(resolved.All))
+		for _, ip := range resolved.All {
+			if ip == nil {
+				continue
+			}
+			candidate := proxytransport.Address{Host: ip.String(), Port: peer.Port}
+			if _, ok := seen[candidate.String()]; ok {
+				continue
+			}
+			seen[candidate.String()] = struct{}{}
+			peers = append(peers, candidate)
+		}
+		if len(peers) == 0 {
+			peers = append(peers, proxytransport.Address{Host: resolved.IP.String(), Port: peer.Port})
+		}
+		t.setPeers(peers)
 		t.mu.Lock()
 		t.dnsServer = resolved.Server
 		t.mu.Unlock()
+
+		// Keep resolver traffic out of the long-lived IKE/ESP association. Some
+		// SOCKS5 relays bind a UDP association's outbound mapping to its first
+		// destination; reusing the DNS mapping for ePDG traffic then blackholes IKE.
+		// A fresh association also prevents delayed DNS replies from entering the
+		// IKE/ESP demultiplexer.
+		_ = association.Close()
+		association, err = t.dialAssociation(ctx)
+		if err != nil {
+			t.setTerminal(err)
+			t.finish()
+			return err
+		}
 	}
 
 	loopCtx, cancel := context.WithCancel(context.Background())
@@ -124,6 +152,14 @@ func (t *Socks5Transport) Start(ctx context.Context) error {
 	t.mu.Unlock()
 	go t.readLoop(loopCtx)
 	return nil
+}
+
+func (t *Socks5Transport) dialAssociation(ctx context.Context) (*proxytransport.Association, error) {
+	return proxytransport.DialUDP(ctx, proxytransport.Config{
+		Addr:     t.Config.Addr,
+		Username: t.Config.Username,
+		Password: t.Config.Password,
+	})
 }
 
 func (t *Socks5Transport) Stop() error {
@@ -149,7 +185,7 @@ func (t *Socks5Transport) Stop() error {
 }
 
 func (t *Socks5Transport) SendIKE(data []byte) error {
-	peer, association, err := t.sendState()
+	peer, association, err := t.sendState(true)
 	if err != nil {
 		return err
 	}
@@ -162,7 +198,7 @@ func (t *Socks5Transport) SendIKE(data []byte) error {
 }
 
 func (t *Socks5Transport) SendESP(data []byte) error {
-	peer, association, err := t.sendState()
+	peer, association, err := t.sendState(false)
 	if err != nil {
 		return err
 	}
@@ -175,7 +211,7 @@ func (t *Socks5Transport) SendESP(data []byte) error {
 }
 
 func (t *Socks5Transport) SendNATKeepalive() error {
-	peer, association, err := t.sendState()
+	peer, association, err := t.sendState(false)
 	if err != nil {
 		return err
 	}
@@ -200,6 +236,11 @@ func (t *Socks5Transport) SetRemotePort(port int) {
 	}
 	t.peerMu.Lock()
 	t.peer.Port = port
+	if !t.pinned {
+		for i := range t.peers {
+			t.peers[i].Port = port
+		}
+	}
 	t.peerMu.Unlock()
 }
 
@@ -248,11 +289,21 @@ func (t *Socks5Transport) Stats() map[string]any {
 		"remote":       net.JoinHostPort(t.RemoteIP().String(), fmt.Sprint(t.RemotePort())),
 		"received_ike": atomic.LoadUint64(&t.receivedIKE),
 		"received_esp": atomic.LoadUint64(&t.receivedESP),
+		"received_udp": atomic.LoadUint64(&t.receivedUDP),
+		"rejected_udp": atomic.LoadUint64(&t.rejectedUDP),
 		"dropped_ike":  atomic.LoadUint64(&t.droppedIKE),
 		"dropped_esp":  atomic.LoadUint64(&t.droppedESP),
 		"sent_ike":     atomic.LoadUint64(&t.sentIKE),
 		"sent_esp":     atomic.LoadUint64(&t.sentESP),
 	}
+	t.peerMu.RLock()
+	candidates := make([]string, 0, len(t.peers))
+	for _, peer := range t.peers {
+		candidates = append(candidates, peer.String())
+	}
+	stats["remote_candidates"] = candidates
+	stats["remote_pinned"] = t.pinned
+	t.peerMu.RUnlock()
 	if association := t.associationSnapshot(); association != nil {
 		if relay := association.RelayAddr(); relay != nil {
 			stats["relay"] = relay.String()
@@ -294,20 +345,20 @@ func (t *Socks5Transport) readLoop(ctx context.Context) {
 			}
 			return
 		}
-		peer := t.peerSnapshot()
-		remoteIP := net.ParseIP(strings.Trim(remote.Host, "[]"))
-		peerIP := net.ParseIP(strings.Trim(peer.Host, "[]"))
-		if remoteIP == nil || peerIP == nil || !remoteIP.Equal(peerIP) {
-			continue
-		}
-		if remote.Port != peer.Port && remote.Port > 0 {
-			t.SetRemotePort(remote.Port)
-		}
+		atomic.AddUint64(&t.receivedUDP, 1)
 		if isNATKeepalivePayload(data) {
 			continue
 		}
 		if ike, ok := parseIKEPayload(data); ok {
+			if !t.pinPeer(remote) {
+				atomic.AddUint64(&t.rejectedUDP, 1)
+				continue
+			}
 			t.deliver(Packet{Addr: remoteUDPAddr(remote), Data: ike}, t.ikePackets, &t.receivedIKE, &t.droppedIKE)
+			continue
+		}
+		if !t.updatePinnedPeer(remote) {
+			atomic.AddUint64(&t.rejectedUDP, 1)
 			continue
 		}
 		esp := data
@@ -327,7 +378,7 @@ func (t *Socks5Transport) deliver(packet Packet, channel chan Packet, received, 
 	}
 }
 
-func (t *Socks5Transport) sendState() (proxytransport.Address, *proxytransport.Association, error) {
+func (t *Socks5Transport) sendState(rotate bool) (proxytransport.Address, *proxytransport.Association, error) {
 	if t == nil {
 		return proxytransport.Address{}, nil, net.ErrClosed
 	}
@@ -339,6 +390,9 @@ func (t *Socks5Transport) sendState() (proxytransport.Address, *proxytransport.A
 	association := t.associationSnapshot()
 	if association == nil {
 		return proxytransport.Address{}, nil, errors.New("SOCKS5 association not started")
+	}
+	if rotate {
+		return t.nextPeer(), association, nil
 	}
 	return t.peerSnapshot(), association, nil
 }
@@ -356,6 +410,66 @@ func (t *Socks5Transport) peerSnapshot() proxytransport.Address {
 	t.peerMu.RLock()
 	defer t.peerMu.RUnlock()
 	return t.peer
+}
+
+func (t *Socks5Transport) setPeers(peers []proxytransport.Address) {
+	if t == nil || len(peers) == 0 {
+		return
+	}
+	t.peerMu.Lock()
+	t.peers = append(t.peers[:0], peers...)
+	t.peer = t.peers[0]
+	t.next = 0
+	t.pinned = false
+	t.peerMu.Unlock()
+}
+
+// nextPeer rotates IKE retransmissions across all DNS answers until one ePDG
+// responds. Once readLoop pins a responder, every later IKE/ESP packet stays on
+// that endpoint so one IKE SA can never straddle multiple ePDGs.
+func (t *Socks5Transport) nextPeer() proxytransport.Address {
+	t.peerMu.Lock()
+	defer t.peerMu.Unlock()
+	if !t.pinned && len(t.peers) > 0 {
+		t.peer = t.peers[t.next%len(t.peers)]
+		t.next = (t.next + 1) % len(t.peers)
+	}
+	return t.peer
+}
+
+func (t *Socks5Transport) pinPeer(remote proxytransport.Address) bool {
+	remoteIP := net.ParseIP(strings.Trim(remote.Host, "[]"))
+	if remoteIP == nil {
+		return false
+	}
+	t.peerMu.Lock()
+	defer t.peerMu.Unlock()
+	if t.pinned {
+		peerIP := net.ParseIP(strings.Trim(t.peer.Host, "[]"))
+		if peerIP == nil || !remoteIP.Equal(peerIP) {
+			return false
+		}
+		if remote.Port > 0 {
+			t.peer.Port = remote.Port
+		}
+		return true
+	}
+	for _, candidate := range t.peers {
+		candidateIP := net.ParseIP(strings.Trim(candidate.Host, "[]"))
+		if candidateIP != nil && remoteIP.Equal(candidateIP) {
+			t.peer = remote
+			t.pinned = true
+			return true
+		}
+	}
+	return false
+}
+
+func (t *Socks5Transport) updatePinnedPeer(remote proxytransport.Address) bool {
+	t.peerMu.RLock()
+	pinned := t.pinned
+	t.peerMu.RUnlock()
+	return pinned && t.pinPeer(remote)
 }
 
 func (t *Socks5Transport) setTerminal(err error) {

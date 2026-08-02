@@ -71,8 +71,8 @@ func (s *Session) stopSessionRuntime() {
 }
 
 // ensureTaskManager lazily creates the session TaskManager bound to the IKE
-// transport's SendIKE. Mirrors the binary's NewTaskManager (0x135dfa0) with
-// windowSize 5 and the default RetryConfig.
+// transport's SendIKE. It keeps the binary's windowSize 5 and uses the product
+// default RetryConfig.
 func (s *Session) ensureTaskManager(ctx context.Context) {
 	s.mu.RLock()
 	if s.taskMgr != nil {

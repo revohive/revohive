@@ -18,7 +18,7 @@ import (
 const retransmitTick = 500 * time.Millisecond
 
 // RetryConfig governs IKE request retransmission. Zero values fall back to the
-// binary defaults via DefaultRetryConfig.
+// product defaults via DefaultRetryConfig.
 type RetryConfig struct {
 	MaxRetries     int
 	InitialTimeout time.Duration
@@ -26,13 +26,15 @@ type RetryConfig struct {
 	BackoffFactor  float64
 }
 
-// DefaultRetryConfig returns the binary's defaults (NewTaskManager 0x135dfa0):
-// 5 retries, 4 s initial timeout, ×1.8 backoff, no cap.
+// DefaultRetryConfig keeps six total send attempts while bounding one silent
+// IKE exchange to about 18 seconds. This matches the effective timeout observed
+// from the reference runtime and avoids holding startup or liveness recovery for
+// the 165 seconds produced by an uncapped 4-second exponential schedule.
 func DefaultRetryConfig() RetryConfig {
 	return RetryConfig{
 		MaxRetries:     5,
-		InitialTimeout: 4 * time.Second,
-		MaxTimeout:     0,
+		InitialTimeout: time.Second,
+		MaxTimeout:     4 * time.Second,
 		BackoffFactor:  1.8,
 	}
 }
@@ -93,7 +95,7 @@ type TaskManager struct {
 
 // NewTaskManager creates a manager over ctx and starts its retransmission loop.
 // windowSize <= 0 defaults to 5 (the value connectOnce passes in the binary).
-// A zero-value cfg uses the binary defaults.
+// A zero-value cfg uses the product defaults.
 func NewTaskManager(ctx context.Context, cfg RetryConfig, windowSize int, sendFunc func([]byte) error) *TaskManager {
 	return newTaskManager(ctx, cfg, windowSize, sendFunc, retransmitTick)
 }

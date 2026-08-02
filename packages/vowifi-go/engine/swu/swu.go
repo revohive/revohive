@@ -203,7 +203,7 @@ type Config struct {
 	OnSessionDown               func()
 	OnInnerNetworkChange        func(context.Context, InnerNetworkChange) error
 	// RetryConfig overrides the IKE TaskManager retransmission parameters. A zero
-	// value falls back to the binary defaults (DefaultRetryConfig); tests use a
+	// value falls back to the product defaults (DefaultRetryConfig); tests use a
 	// short timeout to exercise the retransmission path quickly.
 	RetryConfig RetryConfig
 	// RetransmitTick overrides the TaskManager's retransmission ticker interval
@@ -417,6 +417,7 @@ func (s *Session) handshake(ctx context.Context) error {
 			s.logger.Warn("IKE SA_INIT 阶段失败",
 				s.swuLogFields(
 					zap.Int64("elapsed_ms", time.Since(initStartedAt).Milliseconds()),
+					zap.Any("outer_transport", s.outerTransportStats()),
 					zap.Error(err),
 				)...,
 			)
@@ -425,7 +426,10 @@ func (s *Session) handshake(ctx context.Context) error {
 	}
 	if s.logger != nil {
 		s.logger.Info("IKE SA_INIT 阶段完成",
-			s.swuLogFields(zap.Int64("elapsed_ms", time.Since(initStartedAt).Milliseconds()))...,
+			s.swuLogFields(
+				zap.Int64("elapsed_ms", time.Since(initStartedAt).Milliseconds()),
+				zap.Any("outer_transport", s.outerTransportStats()),
+			)...,
 		)
 	}
 	authStartedAt := time.Now()
@@ -4561,6 +4565,13 @@ func (s *Session) swuLogFields(fields ...zap.Field) []zap.Field {
 		)
 	}
 	return append(out, fields...)
+}
+
+func (s *Session) outerTransportStats() map[string]any {
+	if socket := s.Socket(); socket != nil {
+		return socket.Stats()
+	}
+	return nil
 }
 
 func (s *Session) logIKESAInitProposalProfile(retryProfile int, proposals []string, sa *ikev2.EncryptedPayloadSA, remoteIP net.IP, remotePort uint16) {

@@ -73,7 +73,75 @@ func TestSocks5TransportCarriesDNSIKEESPAndKeepalive(t *testing.T) {
 	}
 }
 
+func TestSocks5TransportRotatesResolvedPeersUntilIKEReply(t *testing.T) {
+	proxyAddr, serverDone := startRotatingIPsecSOCKS5Server(t)
+	transport, err := NewSocks5Transport(Socks5Config{
+		ID:         "proxy-rotate",
+		Addr:       proxyAddr,
+		DNSServers: []string{"192.0.2.53:53"},
+	}, "epdg.example.test:500")
+	if err != nil {
+		t.Fatalf("NewSocks5Transport: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := transport.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer transport.Stop()
+
+	ike := makeFakeIKEHeader()
+	if err := transport.SendIKE(ike); err != nil {
+		t.Fatalf("first SendIKE: %v", err)
+	}
+	if err := transport.SendIKE(ike); err != nil {
+		t.Fatalf("second SendIKE: %v", err)
+	}
+	response, err := transport.ReceiveIKE(ctx)
+	if err != nil || !bytes.Equal(response.Data, ike) {
+		t.Fatalf("ReceiveIKE = %x, %v", response.Data, err)
+	}
+	if got := transport.RemoteIP(); !got.Equal(net.IPv4(198, 51, 100, 77)) {
+		t.Fatalf("pinned RemoteIP = %v, want 198.51.100.77", got)
+	}
+	stats := transport.Stats()
+	if pinned, ok := stats["remote_pinned"].(bool); !ok || !pinned {
+		t.Fatalf("remote_pinned = %#v", stats["remote_pinned"])
+	}
+	if candidates, ok := stats["remote_candidates"].([]string); !ok || len(candidates) != 2 {
+		t.Fatalf("remote_candidates = %#v", stats["remote_candidates"])
+	}
+	if err := transport.SendIKE(ike); err != nil {
+		t.Fatalf("pinned SendIKE: %v", err)
+	}
+
+	select {
+	case err := <-serverDone:
+		if err != nil {
+			t.Fatalf("fake SOCKS5 server: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("fake SOCKS5 server did not finish")
+	}
+}
+
 func startIPsecSOCKS5Server(t *testing.T) (string, <-chan error) {
+	t.Helper()
+	return startDualAssociationSOCKS5Server(t,
+		[][4]byte{{198, 51, 100, 77}},
+		serveIPsecDataSOCKS5,
+	)
+}
+
+func startRotatingIPsecSOCKS5Server(t *testing.T) (string, <-chan error) {
+	t.Helper()
+	return startDualAssociationSOCKS5Server(t,
+		[][4]byte{{198, 51, 100, 10}, {198, 51, 100, 77}},
+		serveRotatingIPsecDataSOCKS5,
+	)
+}
+
+func startDualAssociationSOCKS5Server(t *testing.T, dnsIPs [][4]byte, serveData func(net.Conn, *net.UDPConn) error) (string, <-chan error) {
 	t.Helper()
 	control, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -90,18 +158,30 @@ func startIPsecSOCKS5Server(t *testing.T) (string, <-chan error) {
 	})
 	done := make(chan error, 1)
 	go func() {
-		conn, err := control.Accept()
+		resolver, err := control.Accept()
 		if err != nil {
 			done <- err
 			return
 		}
-		defer conn.Close()
-		done <- serveIPsecSOCKS5(conn, relay)
+		defer resolver.Close()
+		err = serveIPsecDNSAssociation(resolver, relay, dnsIPs)
+		if err != nil {
+			done <- err
+			return
+		}
+
+		data, err := control.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer data.Close()
+		done <- serveData(data, relay)
 	}()
 	return control.Addr().String(), done
 }
 
-func serveIPsecSOCKS5(control net.Conn, relay *net.UDPConn) error {
+func serveIPsecDNSAssociation(control net.Conn, relay *net.UDPConn, ips [][4]byte) error {
 	if err := acceptNoAuthSOCKS5(control); err != nil {
 		return err
 	}
@@ -112,18 +192,68 @@ func serveIPsecSOCKS5(control net.Conn, relay *net.UDPConn) error {
 		return err
 	}
 
-	dnsSource, dnsQuery, client, err := readSOCKS5UDP(relay)
+	dnsSource, query, client, err := readSOCKS5UDP(relay)
 	if err != nil {
 		return err
 	}
 	if !dnsSource.Equal(proxytransport.Address{Host: "192.0.2.53", Port: 53}) {
 		return fmt.Errorf("DNS destination = %v", dnsSource)
 	}
-	dnsResponse, err := buildIPsecDNSResponse(dnsQuery)
+	dnsResponse, err := buildIPsecDNSResponseWithIPs(query, ips...)
 	if err != nil {
 		return err
 	}
-	if err := writeSOCKS5UDP(relay, client, dnsSource, dnsResponse); err != nil {
+	return writeSOCKS5UDP(relay, client, dnsSource, dnsResponse)
+}
+
+func serveRotatingIPsecDataSOCKS5(control net.Conn, relay *net.UDPConn) error {
+	if err := acceptNoAuthSOCKS5(control); err != nil {
+		return err
+	}
+	if err := acceptUDPAssociation(control, relay.LocalAddr().(*net.UDPAddr)); err != nil {
+		return err
+	}
+	if err := relay.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	deadPeer, firstIKE, client, err := readSOCKS5UDP(relay)
+	if err != nil {
+		return err
+	}
+	if !deadPeer.Equal(proxytransport.Address{Host: "198.51.100.10", Port: 500}) {
+		return fmt.Errorf("first IKE destination = %v", deadPeer)
+	}
+	livePeer, secondIKE, client, err := readSOCKS5UDP(relay)
+	if err != nil {
+		return err
+	}
+	if !livePeer.Equal(proxytransport.Address{Host: "198.51.100.77", Port: 500}) {
+		return fmt.Errorf("second IKE destination = %v", livePeer)
+	}
+	if !bytes.Equal(firstIKE, secondIKE) {
+		return fmt.Errorf("IKE retransmission changed")
+	}
+	if err := writeSOCKS5UDP(relay, client, livePeer, secondIKE); err != nil {
+		return err
+	}
+	pinnedPeer, _, _, err := readSOCKS5UDP(relay)
+	if err != nil {
+		return err
+	}
+	if !pinnedPeer.Equal(livePeer) {
+		return fmt.Errorf("pinned IKE destination = %v, want %v", pinnedPeer, livePeer)
+	}
+	return nil
+}
+
+func serveIPsecDataSOCKS5(control net.Conn, relay *net.UDPConn) error {
+	if err := acceptNoAuthSOCKS5(control); err != nil {
+		return err
+	}
+	if err := acceptUDPAssociation(control, relay.LocalAddr().(*net.UDPAddr)); err != nil {
+		return err
+	}
+	if err := relay.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		return err
 	}
 
@@ -216,7 +346,7 @@ func writeSOCKS5UDP(relay *net.UDPConn, client *net.UDPAddr, source proxytranspo
 	return err
 }
 
-func buildIPsecDNSResponse(query []byte) ([]byte, error) {
+func buildIPsecDNSResponseWithIPs(query []byte, ips ...[4]byte) ([]byte, error) {
 	var parser dnsmessage.Parser
 	header, err := parser.Start(query)
 	if err != nil {
@@ -237,9 +367,11 @@ func buildIPsecDNSResponse(query []byte) ([]byte, error) {
 	if err := builder.StartAnswers(); err != nil {
 		return nil, err
 	}
-	resource := dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}
-	if err := builder.AResource(resource, dnsmessage.AResource{A: [4]byte{198, 51, 100, 77}}); err != nil {
-		return nil, err
+	for _, ip := range ips {
+		resource := dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}
+		if err := builder.AResource(resource, dnsmessage.AResource{A: ip}); err != nil {
+			return nil, err
+		}
 	}
 	return builder.Finish()
 }

@@ -14,7 +14,7 @@ func fastRetryConfig() RetryConfig {
 }
 
 func TestRetryExhaustionBudget(t *testing.T) {
-	if got, want := retryExhaustionBudget(RetryConfig{}), 165*time.Second+61*time.Millisecond+120*time.Microsecond; got != want {
+	if got, want := retryExhaustionBudget(RetryConfig{}), 18*time.Second+40*time.Millisecond; got != want {
 		t.Fatalf("default retry exhaustion budget = %s, want %s", got, want)
 	}
 	capped := RetryConfig{MaxRetries: 3, InitialTimeout: time.Second, MaxTimeout: 2 * time.Second, BackoffFactor: 3}
