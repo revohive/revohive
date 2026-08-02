@@ -236,6 +236,7 @@ func (s *Service) handleInboundNOTIFYFromTransport(ctx context.Context, req *sip
 	}
 
 	if ownContactTerminated {
+		s.contactRegistered.Store(false)
 		s.logger.Warn("IMS 注册事件显示本机 Contact 已终止，将重新注册",
 			zap.String("trace_id", s.traceID),
 			zap.String("device_id", s.deviceID),

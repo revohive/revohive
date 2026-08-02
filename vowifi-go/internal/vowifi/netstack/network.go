@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/iniwex5/vowifi-go/internal/vowifi/ipsec3gpp"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -137,14 +138,12 @@ func (n *Network) DialContext(ctx context.Context, network string, localAddr, re
 }
 
 func (n *Network) ListenTCP(_ context.Context, addr *net.TCPAddr) (net.Listener, error) {
-	if n == nil || n.stack == nil {
-		return nil, net.ErrClosed
-	}
-	full, proto, err := n.fullAddress(addr, "tcp")
-	if err != nil {
-		return nil, err
-	}
-	return gonet.ListenTCP(n.stack, full, proto)
+	return n.listenTCP(addr, 0)
+}
+
+// ListenTCPKeepalive enables keepalive on each accepted userspace TCP socket.
+func (n *Network) ListenTCPKeepalive(_ context.Context, addr *net.TCPAddr, period time.Duration) (net.Listener, error) {
+	return n.listenTCP(addr, period)
 }
 
 func (n *Network) ListenPacket(_ context.Context, network string, addr net.Addr) (net.PacketConn, error) {

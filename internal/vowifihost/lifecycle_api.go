@@ -39,14 +39,22 @@ func (m *Manager) Disable(ctx context.Context, deviceID, reason string, restoreR
 }
 
 func (m *Manager) Restart(ctx context.Context, deviceID string) error {
+	return m.restart(ctx, deviceID, "restart")
+}
+
+func (m *Manager) restart(ctx context.Context, deviceID, reason string) error {
 	deviceID = strings.TrimSpace(deviceID)
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "restart"
+	}
 	if deviceID != "" {
-		m.InvalidateRuntime(deviceID, "restart")
+		m.InvalidateRuntime(deviceID, reason)
 	}
 	return m.SubmitLifecycle(ctx, LifecycleCommand{
 		DeviceID: deviceID,
 		Kind:     LifecycleCommandRestart,
-		Reason:   "restart",
+		Reason:   reason,
 	})
 }
 

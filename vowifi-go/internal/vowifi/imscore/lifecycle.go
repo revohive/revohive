@@ -2,6 +2,7 @@ package imscore
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -9,7 +10,13 @@ import (
 	"go.uber.org/zap"
 )
 
-const defaultRegisterRetryInterval = 30 * time.Second
+const (
+	defaultRegisterRetryInterval     = 30 * time.Second
+	defaultOptionsPingInterval       = 45 * time.Second
+	defaultOptionsTransactionTimeout = 5 * time.Second
+	defaultOptionsFailureThreshold   = 3
+	defaultDeregisterTimeout         = 5 * time.Second
+)
 
 func (s *Service) Start(ctx context.Context) error {
 	if s == nil {
@@ -17,6 +24,9 @@ func (s *Service) Start(ctx context.Context) error {
 	}
 	if s.sipTx == nil {
 		return nil
+	}
+	if s.closing.Load() {
+		return ErrNotRegistered
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -27,16 +37,23 @@ func (s *Service) Start(ctx context.Context) error {
 		return nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	inboundCtx, inboundCancel := context.WithCancel(context.WithoutCancel(ctx))
 	s.runCtx = runCtx
 	s.cancel = cancel
+	s.inboundCancel = inboundCancel
 	s.done = make(chan struct{})
+	if monitor, ok := s.sipTx.(sipServerFlowMonitor); ok {
+		monitor.SetServerFlowHandler(s.handleServerFlowState)
+	}
 	if inbound, ok := s.sipTx.(SIPInboundTransport); ok {
 		inbound.SetInboundHandler(sip.MESSAGE, s.handleInboundMESSAGEFromTransport)
 		inbound.SetInboundHandler(sip.NOTIFY, s.handleInboundNOTIFYFromTransport)
-		if err := inbound.StartInbound(runCtx); err != nil {
+		if err := inbound.StartInbound(inboundCtx); err != nil {
 			cancel()
+			inboundCancel()
 			s.runCtx = nil
 			s.cancel = nil
+			s.inboundCancel = nil
 			s.done = nil
 			return err
 		}
@@ -50,14 +67,40 @@ func (s *Service) Start(ctx context.Context) error {
 }
 
 func (s *Service) Close() error {
+	return s.CloseContext(context.Background())
+}
+
+func (s *Service) CloseContext(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.closeOnce.Do(func() {
+		s.closeErr = s.shutdown(ctx)
+		if s.closeDone != nil {
+			close(s.closeDone)
+		}
+	})
+	if s.closeDone != nil {
+		<-s.closeDone
+	}
+	return s.closeErr
+}
+
+func (s *Service) shutdown(ctx context.Context) error {
+	s.closing.Store(true)
+	if s.businessCancel != nil {
+		s.businessCancel()
+	}
 	s.startMu.Lock()
 	cancel := s.cancel
+	inboundCancel := s.inboundCancel
 	done := s.done
 	s.runCtx = nil
 	s.cancel = nil
+	s.inboundCancel = nil
 	s.startMu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -70,13 +113,42 @@ func (s *Service) Close() error {
 		s.done = nil
 	}
 	s.startMu.Unlock()
-	if err := s.closeIPSec3GPP(); err != nil {
-		return err
+
+	// Stop new business transactions and wait for any in-flight MO SMS before
+	// withdrawing the Contact on the still-protected client flow.
+	s.smsSendMu.Lock()
+	var deregisterErr error
+	if s.contactRegistered.Load() && s.sipTx != nil {
+		timeout := s.deregisterTimeout
+		if timeout <= 0 {
+			timeout = defaultDeregisterTimeout
+		}
+		deregisterCtx, cancelDeregister := context.WithTimeout(ctx, timeout)
+		deregisterErr = s.deregister(deregisterCtx)
+		cancelDeregister()
+		if deregisterErr != nil {
+			s.logger.Warn("IMS 主动去注册失败，网络注册可能残留",
+				zap.String("trace_id", s.traceID),
+				zap.String("device_id", s.deviceID),
+				zap.Duration("timeout", timeout),
+				zap.Error(deregisterErr),
+			)
+		}
 	}
+	s.registered.Store(false)
+	s.contactRegistered.Store(false)
+	s.smsReady.Store(false)
+	s.smsSendMu.Unlock()
+
+	var cleanupErr error
 	if closer, ok := s.sipTx.(interface{ Close() error }); ok {
-		return closer.Close()
+		cleanupErr = closer.Close()
 	}
-	return nil
+	if inboundCancel != nil {
+		inboundCancel()
+	}
+	cleanupErr = errors.Join(cleanupErr, s.closeIPSec3GPP())
+	return errors.Join(deregisterErr, cleanupErr)
 }
 
 func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Duration, done chan struct{}) {
@@ -86,7 +158,7 @@ func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Dur
 		}
 	}()
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		s.keepaliveLoop(ctx, registerInterval)
@@ -94,6 +166,10 @@ func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Dur
 	go func() {
 		defer wg.Done()
 		s.fragmentCacheCleanupLoop(ctx, fragmentRecentWindow)
+	}()
+	go func() {
+		defer wg.Done()
+		s.optionsLoop(ctx)
 	}()
 	wg.Wait()
 }

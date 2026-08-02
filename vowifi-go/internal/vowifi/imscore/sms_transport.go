@@ -94,6 +94,9 @@ func (s *Service) smsReceiverReady() bool {
 	if s.smsTx != nil {
 		return true
 	}
+	if monitor, ok := s.sipTx.(sipServerFlowMonitor); ok {
+		return monitor.ServerFlowReady()
+	}
 	if tx, ok := s.sipTx.(interface{ InboundAddr() string }); ok {
 		return strings.TrimSpace(tx.InboundAddr()) != ""
 	}

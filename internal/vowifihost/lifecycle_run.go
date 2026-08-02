@@ -37,7 +37,7 @@ func (m *Manager) runLifecycleCommand(ctx context.Context, cmd LifecycleCommand)
 	case LifecycleCommandDisable:
 		return m.disableRuntime(ctx, cmd.DeviceID, cmd.Reason, cmd.RestoreRadio, cmd.RuntimeInvalidated)
 	case LifecycleCommandRestart:
-		return m.restartRuntime(ctx, cmd.DeviceID, cmd.Generation)
+		return m.restartRuntime(ctx, cmd.DeviceID, cmd.Reason, cmd.Generation)
 	case LifecycleCommandRecover:
 		return m.recoverRuntime(ctx, cmd.DeviceID, cmd.Reason, cmd.Generation, cmd.OverrideEPDG)
 	case LifecycleCommandSwitchBegin:
@@ -199,7 +199,7 @@ func (m *Manager) disableRuntime(ctx context.Context, reasonDeviceID, reason str
 	return nil
 }
 
-func (m *Manager) restartRuntime(ctx context.Context, deviceID string, generation uint64) error {
+func (m *Manager) restartRuntime(ctx context.Context, deviceID, reason string, generation uint64) error {
 	adapter := m.hostAdapter()
 	if adapter == nil {
 		return fmt.Errorf("vowifi host adapter is not configured")
@@ -208,15 +208,19 @@ func (m *Manager) restartRuntime(ctx context.Context, deviceID string, generatio
 	if deviceID == "" {
 		return fmt.Errorf("vowifi restart device_id is empty")
 	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "restart"
+	}
 	if !adapter.WorkerExists(deviceID) {
 		return fmt.Errorf("设备 %s 不存在，无法重启 VoWiFi", deviceID)
 	}
 
 	logger.Info("准备重启 VoWiFi 隧道...", "device", deviceID)
-	if err := m.disableRuntime(ctx, deviceID, "restart", false, false); err != nil {
+	if err := m.disableRuntime(ctx, deviceID, reason, false, false); err != nil {
 		logger.Warn("停用旧 VoWiFi 隧道时发生错误", "device", deviceID, "err", err)
 	}
-	if err := m.enableWhenReady(ctx, deviceID, lifecycleReadyTimeout, "restart", "", generation); err != nil {
+	if err := m.enableWhenReady(ctx, deviceID, lifecycleReadyTimeout, reason, "", generation); err != nil {
 		return fmt.Errorf("重启 VoWiFi 失败: %w", err)
 	}
 	logger.Info("VoWiFi 重启流程执行完成", "device", deviceID)

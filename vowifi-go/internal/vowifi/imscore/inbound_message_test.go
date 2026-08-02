@@ -71,6 +71,39 @@ func TestServiceHandleInboundMESSAGEReceivesSMSAndSendsRPACK(t *testing.T) {
 	if service := out.AckRequest.GetHeader("P-Preferred-Service"); service == nil || service.Value() != defaultSMSPPreferredService {
 		t.Fatalf("ack P-Preferred-Service=%v", service)
 	}
+	if got := out.AckRequest.Recipient.String(); got != "sip:smsc@ims.example" {
+		t.Fatalf("RP-ACK From fallback Request-URI=%q", got)
+	}
+}
+
+func TestRPAckRequestURIPrefersVodafonePAssertedIdentity(t *testing.T) {
+	svc := NewService(Config{
+		IMSI: "262022617582708",
+		SIP: SIPMessageConfig{
+			Domain:    "ims.mnc002.mcc262.3gppnetwork.org",
+			LocalHost: "192.0.2.10",
+			LocalPort: 5060,
+			Transport: "udp",
+		},
+	})
+	req := inboundSMSRequestForTest([]byte{smscodec.RPMessageTypeDataMT, 0x21}, "vodafone-mt-1")
+	req.RemoveHeader("From")
+	req.PrependHeader(&sip.FromHeader{Address: sip.Uri{
+		Scheme: "sip",
+		Host:   "ims.mnc002.mcc262.3gppnetwork.org",
+	}})
+	req.AppendHeader(sip.NewHeader("P-Asserted-Identity", "<sip:dtmd2smrsv002.ims.vodafone.de>"))
+
+	ack, err := svc.buildRPAckMESSAGE(req, 0x21)
+	if err != nil {
+		t.Fatalf("buildRPAckMESSAGE: %v", err)
+	}
+	if got, want := ack.Recipient.String(), "sip:dtmd2smrsv002.ims.vodafone.de"; got != want {
+		t.Fatalf("RP-ACK Request-URI=%q want %q", got, want)
+	}
+	if from := req.From(); from == nil || ack.Recipient.Host == from.Address.Host {
+		t.Fatalf("RP-ACK fell back to generic From: recipient=%s From=%v", ack.Recipient.String(), from)
+	}
 }
 
 func TestServiceHandleInboundMESSAGERetriesRPACKUntilAccepted(t *testing.T) {
@@ -114,6 +147,47 @@ func TestServiceHandleInboundMESSAGERetriesRPACKUntilAccepted(t *testing.T) {
 	}
 	if !bytes.Equal(ackTx.requests[1].Body(), smscodec.BuildRPAck(0x34)) {
 		t.Fatalf("ack body=% x", ackTx.requests[1].Body())
+	}
+}
+
+func TestRPAckRetryExhaustionTriggersIMSRecovery(t *testing.T) {
+	reconnect := make(chan string, 1)
+	attempts := 0
+	ackTx := &smsSIPTransport{handler: func(req *sip.Request) (*sip.Response, error) {
+		attempts++
+		return sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "Internal Server Error", nil), nil
+	}}
+	svc := NewService(Config{
+		DeviceID:     "dev-rp-ack-failure",
+		IMSI:         "001010123456789",
+		SIPTransport: ackTx,
+		ReconnectHandler: func(reason string) {
+			reconnect <- reason
+		},
+		SIP: SIPMessageConfig{
+			Domain:       "ims.example",
+			LocalHost:    "192.0.2.10",
+			LocalPort:    5060,
+			Transport:    "udp",
+			SecAgreeMode: "off",
+		},
+	})
+	deliver := buildDeliverTPDUForTest(t, "+15551230000", "ack failure")
+	req := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x35, deliver, "+15551239999"), "in-call-ack-failure")
+	out, err := svc.HandleInboundMESSAGE(context.Background(), req)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE: %v", err)
+	}
+	if attempts != 4 || out.AckError == "" || out.AckSIPCode != 0 {
+		t.Fatalf("RP-ACK attempts=%d code=%d error=%q", attempts, out.AckSIPCode, out.AckError)
+	}
+	select {
+	case reason := <-reconnect:
+		if reason != "mt_rp_ack_failed" {
+			t.Fatalf("reconnect reason=%q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RP-ACK exhaustion did not trigger IMS recovery")
 	}
 }
 

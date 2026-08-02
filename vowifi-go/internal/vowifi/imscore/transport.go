@@ -14,9 +14,13 @@ import (
 	"github.com/emiago/sipgo/sip"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/ipsec3gpp"
 	imsnet "github.com/iniwex5/vowifi-go/internal/vowifi/netstack"
+	"go.uber.org/zap"
 )
 
-const sipTransportReadyTimeout = time.Second
+const (
+	sipTransportReadyTimeout = time.Second
+	serverTCPKeepalivePeriod = 30 * time.Second
+)
 
 type SIPNetworkTransportConfig struct {
 	UserAgent           string
@@ -27,6 +31,7 @@ type SIPNetworkTransportConfig struct {
 	InnerPacketEndpoint imsnet.PacketEndpoint
 	LogSIPPlaintext     bool
 	SIPPlaintextLogPath string
+	Logger              *zap.Logger
 }
 
 // SIPNetworkTransport owns the single userspace IP stack attached to the SWu
@@ -61,6 +66,14 @@ type SIPNetworkTransport struct {
 	installCleanup     func() error
 	installed          bool
 	closed             bool
+	serverFlowHandler  func(bool, error)
+	serverFlowReady    bool
+	serverFlowID       uint64
+	serverFlowAccepted time.Time
+	serverFlowLastRead time.Time
+	serverFlowLastMsg  time.Time
+	serverFlowRemote   string
+	logger             *zap.Logger
 
 	closeOnce sync.Once
 	closeErr  error
@@ -152,6 +165,10 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		return nil, err
 	}
 	remoteAddr := net.JoinHostPort(remoteIP.String(), fmt.Sprint(remotePort))
+	logger := cfg.Logger
+	if logger == nil {
+		logger = zap.NewNop()
+	}
 	t := &SIPNetworkTransport{
 		ua:                  ua,
 		server:              server,
@@ -167,6 +184,7 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		sipDump:             sipDump,
 		bootstrapServeDone:  make(chan struct{}),
 		inboundHandlers:     make(map[sip.RequestMethod]SIPInboundHandler),
+		logger:              logger,
 	}
 	return t, nil
 }
@@ -317,7 +335,7 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 		return nil, err
 	}
 
-	inboundListener, err := t.network.ListenTCP(ctx, &net.TCPAddr{IP: t.localIP, Port: policy.FlowS.LocalPort})
+	inboundListener, err := t.network.ListenTCPKeepalive(ctx, &net.TCPAddr{IP: t.localIP, Port: policy.FlowS.LocalPort}, serverTCPKeepalivePeriod)
 	if err != nil {
 		return fail(err, nil, nil, nil)
 	}
@@ -325,11 +343,12 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 	if t.sipDump != nil {
 		inboundObserver = t.sipDump.observe
 	}
-	inboundListener = &observedListener{Listener: inboundListener, observer: inboundObserver}
+	inboundListener = &observedListener{Listener: inboundListener, observer: inboundObserver, onAccept: t.observeServerFlow}
 	inboundErrCh := make(chan error, 1)
 	inboundDone := make(chan struct{})
 	go func() {
 		defer close(inboundDone)
+		defer close(inboundErrCh)
 		if err := t.server.ServeTCP(inboundListener); err != nil {
 			inboundErrCh <- err
 		}
@@ -355,6 +374,7 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 	feedDone := make(chan struct{})
 	go func() {
 		defer close(feedDone)
+		defer close(feedErrCh)
 		if err := t.server.ServeTCP(feed); err != nil {
 			feedErrCh <- err
 		}
@@ -363,7 +383,10 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 		return fail(err, protectedConn, feed, inboundListener)
 	}
 	select {
-	case err := <-inboundErrCh:
+	case err, ok := <-inboundErrCh:
+		if !ok || err == nil {
+			err = errors.New("IMS SIP server TCP listener stopped during installation")
+		}
 		return fail(err, protectedConn, feed, inboundListener)
 	default:
 	}
@@ -412,6 +435,8 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 	t.installCleanup = cleanup
 	t.installed = true
 	t.mu.Unlock()
+	go t.monitorTCPServe("server_flow_listener", inboundErrCh)
+	go t.monitorTCPServe("client_flow_reader", feedErrCh)
 	return cleanup, nil
 }
 
@@ -420,6 +445,177 @@ func (t *SIPNetworkTransport) NetworkStats() imsnet.BridgeStats {
 		return imsnet.BridgeStats{}
 	}
 	return t.network.Stats()
+}
+
+func (t *SIPNetworkTransport) SetServerFlowHandler(handler func(bool, error)) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.serverFlowHandler = handler
+	ready := t.serverFlowReady
+	t.mu.Unlock()
+	if ready && handler != nil {
+		handler(true, nil)
+	}
+}
+
+func (t *SIPNetworkTransport) ServerFlowReady() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.serverFlowReady && !t.closed
+}
+
+func (t *SIPNetworkTransport) observeServerFlow(conn net.Conn) net.Conn {
+	if t == nil || conn == nil {
+		return conn
+	}
+	now := time.Now()
+	remote := ""
+	local := ""
+	if addr := conn.RemoteAddr(); addr != nil {
+		remote = addr.String()
+	}
+	if addr := conn.LocalAddr(); addr != nil {
+		local = addr.String()
+	}
+	t.mu.Lock()
+	t.serverFlowID++
+	flowID := t.serverFlowID
+	t.serverFlowReady = true
+	t.serverFlowAccepted = now
+	t.serverFlowLastRead = time.Time{}
+	t.serverFlowLastMsg = time.Time{}
+	t.serverFlowRemote = remote
+	handler := t.serverFlowHandler
+	t.mu.Unlock()
+	t.logger.Info("IMS server TCP flow 已建立",
+		zap.Uint64("flow_id", flowID),
+		zap.String("local", local),
+		zap.String("remote", remote),
+		zap.Duration("tcp_keepalive_period", serverTCPKeepalivePeriod),
+	)
+	if handler != nil {
+		handler(true, nil)
+	}
+	return &serverFlowConn{
+		Conn:   conn,
+		onRead: func(n int) { t.recordServerFlowRead(flowID, n) },
+		onEnd:  func(err error) { t.recordServerFlowEnd(flowID, err) },
+	}
+}
+
+func (t *SIPNetworkTransport) recordServerFlowRead(flowID uint64, bytes int) {
+	if t == nil || bytes <= 0 {
+		return
+	}
+	now := time.Now()
+	t.mu.Lock()
+	if flowID != t.serverFlowID {
+		t.mu.Unlock()
+		return
+	}
+	t.serverFlowLastRead = now
+	remote := t.serverFlowRemote
+	t.mu.Unlock()
+	t.logger.Debug("IMS server TCP flow 收到数据",
+		zap.Uint64("flow_id", flowID),
+		zap.String("remote", remote),
+		zap.Int("bytes", bytes),
+		zap.Time("last_read", now),
+	)
+}
+
+func (t *SIPNetworkTransport) recordServerFlowMESSAGE(req *sip.Request) {
+	if t == nil {
+		return
+	}
+	now := time.Now()
+	t.mu.Lock()
+	t.serverFlowLastMsg = now
+	flowID := t.serverFlowID
+	remote := t.serverFlowRemote
+	t.mu.Unlock()
+	callID := ""
+	if req != nil {
+		if header := req.GetHeader("Call-ID"); header != nil {
+			callID = strings.TrimSpace(header.Value())
+		}
+	}
+	t.logger.Info("IMS server TCP flow 收到 MT MESSAGE",
+		zap.Uint64("flow_id", flowID),
+		zap.String("remote", remote),
+		zap.String("call_id", callID),
+		zap.Time("last_message", now),
+	)
+}
+
+func (t *SIPNetworkTransport) recordServerFlowEnd(flowID uint64, flowErr error) {
+	if t == nil {
+		return
+	}
+	now := time.Now()
+	t.mu.Lock()
+	if flowID != t.serverFlowID {
+		t.mu.Unlock()
+		return
+	}
+	t.serverFlowReady = false
+	acceptedAt := t.serverFlowAccepted
+	lastRead := t.serverFlowLastRead
+	lastMessage := t.serverFlowLastMsg
+	remote := t.serverFlowRemote
+	closed := t.closed
+	handler := t.serverFlowHandler
+	t.mu.Unlock()
+	fields := []zap.Field{
+		zap.Uint64("flow_id", flowID),
+		zap.String("remote", remote),
+		zap.Time("closed_at", now),
+		zap.Time("accepted_at", acceptedAt),
+		zap.Time("last_read", lastRead),
+		zap.Time("last_message", lastMessage),
+	}
+	if flowErr != nil {
+		fields = append(fields, zap.Error(flowErr))
+	}
+	if closed {
+		t.logger.Info("IMS server TCP flow 已关闭", fields...)
+		return
+	}
+	t.logger.Warn("IMS server TCP flow 异常关闭", fields...)
+	if handler != nil {
+		handler(false, flowErr)
+	}
+}
+
+func (t *SIPNetworkTransport) monitorTCPServe(role string, errorsCh <-chan error) {
+	if t == nil || errorsCh == nil {
+		return
+	}
+	serveErr, ok := <-errorsCh
+	if !ok || serveErr == nil {
+		return
+	}
+	t.mu.Lock()
+	closed := t.closed
+	if role == "server_flow_listener" {
+		t.serverFlowReady = false
+	}
+	handler := t.serverFlowHandler
+	t.mu.Unlock()
+	fields := []zap.Field{zap.String("role", role), zap.Error(serveErr)}
+	if closed {
+		t.logger.Info("IMS TCP serve loop 已停止", fields...)
+		return
+	}
+	t.logger.Warn("IMS TCP serve loop 异常退出", fields...)
+	if handler != nil {
+		handler(false, fmt.Errorf("%s: %w", role, serveErr))
+	}
 }
 
 func (t *SIPNetworkTransport) Close() error {
@@ -477,6 +673,9 @@ func (t *SIPNetworkTransport) handleInboundRequest(req *sip.Request, tx sip.Serv
 	t.mu.RLock()
 	handler := t.inboundHandlers[req.Method]
 	t.mu.RUnlock()
+	if req.Method == sip.MESSAGE {
+		t.recordServerFlowMESSAGE(req)
+	}
 	var res *sip.Response
 	var err error
 	if handler == nil {
@@ -643,6 +842,7 @@ func (c *observedConn) Write(buf []byte) (int, error) {
 type observedListener struct {
 	net.Listener
 	observer func(sipPacketObservation)
+	onAccept func(net.Conn) net.Conn
 }
 
 func (l *observedListener) Accept() (net.Conn, error) {
@@ -650,7 +850,51 @@ func (l *observedListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	if l.onAccept != nil {
+		conn = l.onAccept(conn)
+		if conn == nil {
+			return nil, errors.New("IMS SIP server flow observer rejected connection")
+		}
+	}
 	return wrapStableSIPConn(&observedConn{Conn: conn, observer: l.observer})
+}
+
+type serverFlowConn struct {
+	net.Conn
+	onRead  func(int)
+	onEnd   func(error)
+	endOnce sync.Once
+}
+
+func (c *serverFlowConn) Read(buf []byte) (int, error) {
+	n, err := c.Conn.Read(buf)
+	if n > 0 && c.onRead != nil {
+		c.onRead(n)
+	}
+	if err != nil {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			c.finish(err)
+		}
+	}
+	return n, err
+}
+
+func (c *serverFlowConn) Close() error {
+	err := c.Conn.Close()
+	c.finish(err)
+	return err
+}
+
+func (c *serverFlowConn) finish(err error) {
+	if c == nil {
+		return
+	}
+	c.endOnce.Do(func() {
+		if c.onEnd != nil {
+			c.onEnd(err)
+		}
+	})
 }
 
 func observeSIPPacket(observer func(sipPacketObservation), direction, network string, source, destination net.Addr, payload []byte) {

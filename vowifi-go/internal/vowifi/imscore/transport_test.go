@@ -16,6 +16,7 @@ import (
 	"github.com/iniwex5/vowifi-go/internal/vowifi/ipsec3gpp"
 	imsnet "github.com/iniwex5/vowifi-go/internal/vowifi/netstack"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
+	"go.uber.org/zap"
 )
 
 type sipRegisterObservation struct {
@@ -68,6 +69,55 @@ func TestSIPNetworkTransportRejectsIncompleteConfiguration(t *testing.T) {
 				t.Fatal("NewSIPNetworkTransport unexpectedly succeeded")
 			}
 		})
+	}
+}
+
+func TestServerFlowClosePublishesHealthFailure(t *testing.T) {
+	tx := &SIPNetworkTransport{logger: zap.NewNop()}
+	type flowEvent struct {
+		ready bool
+		err   error
+	}
+	events := make(chan flowEvent, 2)
+	tx.SetServerFlowHandler(func(ready bool, err error) {
+		events <- flowEvent{ready: ready, err: err}
+	})
+	local, remote := net.Pipe()
+	conn := tx.observeServerFlow(local)
+	defer conn.Close()
+
+	select {
+	case event := <-events:
+		if !event.ready || event.err != nil || !tx.ServerFlowReady() {
+			t.Fatalf("accept event=%+v ready=%t", event, tx.ServerFlowReady())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server flow accept was not published")
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 1)
+		_, err := conn.Read(buf)
+		readDone <- err
+	}()
+	if err := remote.Close(); err != nil {
+		t.Fatalf("remote Close: %v", err)
+	}
+	select {
+	case err := <-readDone:
+		if err == nil {
+			t.Fatal("server flow read unexpectedly succeeded after peer close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server flow read did not observe peer close")
+	}
+	select {
+	case event := <-events:
+		if event.ready || event.err == nil || tx.ServerFlowReady() {
+			t.Fatalf("close event=%+v ready=%t", event, tx.ServerFlowReady())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server flow close was not published")
 	}
 }
 
@@ -205,6 +255,7 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	})
 	tx.SetInboundHandler(sip.MESSAGE, svc.handleInboundMESSAGEFromTransport)
 	tx.SetInboundHandler(sip.NOTIFY, svc.handleInboundNOTIFYFromTransport)
+	tx.SetServerFlowHandler(svc.handleServerFlowState)
 	if err := tx.StartInbound(ctx); err != nil {
 		t.Fatalf("StartInbound: %v", err)
 	}
@@ -215,6 +266,11 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	}
 	if !svc.IsRegistered() || !svc.IPSec3GPPInstalled() {
 		t.Fatalf("registered=%t ipsec=%t", svc.IsRegistered(), svc.IPSec3GPPInstalled())
+	}
+	for _, event := range dispatch.snapshot() {
+		if event.Type() == eventhost.EventTypeSMSReady {
+			t.Fatal("SMSReady was published before the reverse server flow existed")
+		}
 	}
 	first := receiveRegisterObservation(t, ctx, registers)
 	second := receiveRegisterObservation(t, ctx, registers)
@@ -281,6 +337,7 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 		t.Fatalf("dial protected inbound flow: %v", err)
 	}
 	defer reverseConn.Close()
+	waitForSMSReady(t, dispatch)
 	deliver := buildDeliverTPDUForTest(t, "+15551230000", "receiver")
 	inbound := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x55, deliver, "+15551239999"), "receiver-call-1")
 	inbound.SetTransport("TCP")
@@ -373,6 +430,20 @@ func waitForSMSReceived(t *testing.T, dispatch *fakeDispatcher, sender, content 
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("SMSReceived not dispatched: %+v", dispatch.snapshot())
+}
+
+func waitForSMSReady(t *testing.T, dispatch *fakeDispatcher) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, event := range dispatch.snapshot() {
+			if event.Type() == eventhost.EventTypeSMSReady {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("SMSReady not dispatched after server flow accept: %+v", dispatch.snapshot())
 }
 
 func sipTestIPSecPolicies(clientIP, serverIP net.IP) (ipsec3gpp.Policy, ipsec3gpp.Policy) {

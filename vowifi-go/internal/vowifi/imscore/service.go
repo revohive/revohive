@@ -77,10 +77,15 @@ type Config struct {
 	SIM                       swusim.AKAProvider
 	IPSec3GPPInstaller        IPSec3GPPInstaller
 	RegisterErrorHandler      func(error)
+	ReconnectHandler          func(string)
 	Logger                    *zap.Logger
 	SIP                       SIPMessageConfig
 	RegisterRetryInterval     time.Duration
 	RegistrationRecoveryDelay time.Duration
+	OptionsPingInterval       time.Duration
+	OptionsTransactionTimeout time.Duration
+	OptionsFailureThreshold   int
+	DeregisterTimeout         time.Duration
 	SubmitReportTimeout       time.Duration
 	Now                       func() time.Time
 	NewMessageID              func() string
@@ -139,13 +144,21 @@ type Service struct {
 	securityInstallMu           sync.Mutex
 	registerRetryInterval       time.Duration
 	registrationRecoveryDelay   time.Duration
+	optionsPingInterval         time.Duration
+	optionsTransactionTimeout   time.Duration
+	optionsFailureThreshold     int
+	deregisterTimeout           time.Duration
 	submitReportTimeout         time.Duration
 	registerErrorHandler        func(error)
+	reconnectHandler            func(string)
 	now                         func() time.Time
 	newID                       func() string
 	sipCSeq                     atomic.Uint32
 	registered                  atomic.Bool
+	contactRegistered           atomic.Bool
 	smsReady                    atomic.Bool
+	closing                     atomic.Bool
+	reconnectTriggering         atomic.Bool
 	registrationRecoveryPending atomic.Bool
 	smsSendMu                   sync.Mutex
 	registerMu                  sync.Mutex
@@ -157,7 +170,13 @@ type Service struct {
 	startMu                     sync.Mutex
 	runCtx                      context.Context
 	cancel                      context.CancelFunc
+	inboundCancel               context.CancelFunc
+	businessCtx                 context.Context
+	businessCancel              context.CancelFunc
 	done                        chan struct{}
+	closeOnce                   sync.Once
+	closeDone                   chan struct{}
+	closeErr                    error
 	pendingReportMu             sync.Mutex
 	pendingReportByCallID       map[string]*smsPendingReport
 	pendingReportByNormID       map[string]*smsPendingReport
@@ -207,6 +226,7 @@ func NewService(cfg Config) *Service {
 	if strings.EqualFold(strings.TrimSpace(sipCfg.ContactUserMode), "uuid") {
 		contactUser = newContactUUID()
 	}
+	businessCtx, businessCancel := context.WithCancel(context.Background())
 	return &Service{
 		deviceID:                  strings.TrimSpace(cfg.DeviceID),
 		traceID:                   strings.TrimSpace(cfg.TraceID),
@@ -254,11 +274,19 @@ func NewService(cfg Config) *Service {
 		remoteAddr:                strings.TrimSpace(sipCfg.RemoteAddr),
 		registerRetryInterval:     cfg.RegisterRetryInterval,
 		registrationRecoveryDelay: recoveryDelay,
+		optionsPingInterval:       cfg.OptionsPingInterval,
+		optionsTransactionTimeout: cfg.OptionsTransactionTimeout,
+		optionsFailureThreshold:   cfg.OptionsFailureThreshold,
+		deregisterTimeout:         cfg.DeregisterTimeout,
 		submitReportTimeout:       submitReportTimeout,
 		registerErrorHandler:      cfg.RegisterErrorHandler,
+		reconnectHandler:          cfg.ReconnectHandler,
 		now:                       now,
 		newID:                     newID,
 		lifecycleWake:             make(chan struct{}, 1),
+		businessCtx:               businessCtx,
+		businessCancel:            businessCancel,
+		closeDone:                 make(chan struct{}),
 	}
 }
 
@@ -268,9 +296,14 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 	}
 	s.smsSendMu.Lock()
 	defer s.smsSendMu.Unlock()
+	if s.closing.Load() || s.reconnectTriggering.Load() {
+		return messaging.SendOutcome{}, ErrNotRegistered
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, cancelTransaction := s.businessTransactionContext(ctx)
+	defer cancelTransaction()
 	to = strings.TrimSpace(to)
 	if to == "" {
 		return messaging.SendOutcome{}, errors.New("SMS target is empty")
@@ -463,6 +496,21 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 		state = "acked"
 	}
 	return messaging.SendOutcome{MessageID: messageID, PartsTotal: len(tpdus), DeliveryState: state}, nil
+}
+
+func (s *Service) businessTransactionContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if s == nil || s.businessCtx == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(s.businessCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (s *Service) SendUSSD(context.Context, string) (*messaging.USSDResult, error) {

@@ -241,21 +241,22 @@ func (a identityProviderAdapter) GetISIMIdentity() (identity.Identity, error) {
 }
 
 type StartRequest struct {
-	Mode          StartMode
-	DeviceID      string
-	TraceID       string
-	Profile       identity.Profile
-	Prepared      *identity.PreparedSession
-	NetworkMode   string
-	VoiceGateway  *voicehost.Gateway
-	SIM           SIMAdapter
-	Access        ModemAccess
-	Dataplane     DataplanePolicy
-	Proxy         *ProxyConfig
-	DeliveryStore messaging.DeliveryStore
-	Dispatch      eventhost.Dispatcher
-	BeforeStart   func(context.Context, SessionConfig) error
-	ShouldRun     func() bool
+	Mode             StartMode
+	DeviceID         string
+	TraceID          string
+	Profile          identity.Profile
+	Prepared         *identity.PreparedSession
+	NetworkMode      string
+	VoiceGateway     *voicehost.Gateway
+	SIM              SIMAdapter
+	Access           ModemAccess
+	Dataplane        DataplanePolicy
+	Proxy            *ProxyConfig
+	DeliveryStore    messaging.DeliveryStore
+	Dispatch         eventhost.Dispatcher
+	BeforeStart      func(context.Context, SessionConfig) error
+	ShouldRun        func() bool
+	ReconnectHandler func(string)
 }
 
 type Instance struct {
@@ -378,7 +379,8 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 				zap.Error(err),
 			)
 		},
-		SIP: sipCfg,
+		ReconnectHandler: req.ReconnectHandler,
+		SIP:              sipCfg,
 	}), nil
 }
 
@@ -446,7 +448,7 @@ func applyIMSRegisterTemplate(cfg *imscore.SIPMessageConfig, tpl carrier.IMSRegi
 	}
 }
 
-func defaultSIPTransportForStart(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, session *swu.Session, sipCfg imscore.SIPMessageConfig) (imscore.SIPTransport, error) {
+func defaultSIPTransportForStart(req StartRequest, _ *identity.PreparedSession, _ *swu.Config, session *swu.Session, sipCfg imscore.SIPMessageConfig) (imscore.SIPTransport, error) {
 	return imscore.NewSIPNetworkTransport(imscore.SIPNetworkTransportConfig{
 		UserAgent:           firstNonEmpty(sipCfg.UserAgent, imscore.ResolveUserAgentForModel(sipCfg.DeviceModel)),
 		LocalHost:           sipCfg.LocalHost,
@@ -456,6 +458,10 @@ func defaultSIPTransportForStart(_ StartRequest, _ *identity.PreparedSession, _ 
 		InnerPacketEndpoint: session.InnerPacketEndpoint(),
 		LogSIPPlaintext:     true,
 		SIPPlaintextLogPath: "logs/sipdump.log",
+		Logger: currentLogger().With(
+			zap.String("trace_id", req.TraceID),
+			zap.String("device_id", req.DeviceID),
+		),
 	})
 }
 
@@ -754,7 +760,7 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 	}
 	if starter, ok := service.(interface{ Start(context.Context) error }); ok {
 		if err := starter.Start(context.WithoutCancel(ctx)); err != nil {
-			closeIMSService(service)
+			_ = closeIMSService(context.Background(), service)
 			_ = session.Close()
 			inst.setError("imscore", err.Error(), "imscore_start_failed")
 			return inst, err
@@ -899,6 +905,7 @@ func (i *Instance) Stop(ctx context.Context) error {
 	session := i.swuSession
 	service := i.service
 	i.swuSession = nil
+	i.service = nil
 	i.state.Phase = PhaseStopped
 	i.state.TunnelReady = false
 	i.state.IMSReady = false
@@ -906,7 +913,7 @@ func (i *Instance) Stop(ctx context.Context) error {
 	i.state.UpdatedAt = time.Now()
 	i.state.LastReason = "stopped"
 	i.mu.Unlock()
-	closeIMSService(service)
+	serviceErr := closeIMSService(ctx, service)
 	if session != nil {
 		// §2.8 note4: Stop must honour ctx (the host uses a ~10s timeout). SWu
 		// teardown runs netlink/XFRM cleanup that can exceed that on a loaded
@@ -924,7 +931,7 @@ func (i *Instance) Stop(ctx context.Context) error {
 		}
 	}
 	i.publish(context.Background(), "state")
-	return nil
+	return serviceErr
 }
 
 func (i *Instance) StopShared(ctx context.Context) error {
@@ -1071,6 +1078,21 @@ func (i *Instance) applyIMSRuntimeEvent(ctx context.Context, e eventhost.Event) 
 			i.obs["status"] = i.state.LastReason
 			changed = true
 		}
+	case eventhost.EventTypeIMSRecoveryNeeded:
+		reason := eventhost.EventTypeIMSRecoveryNeeded
+		if recovery, ok := e.(eventhost.IMSRecoveryNeeded); ok && strings.TrimSpace(recovery.Reason) != "" {
+			reason = recovery.Reason
+		}
+		if i.state.IMSReady || i.state.SMSReady || i.state.LastReason != reason {
+			i.state.IMSReady = false
+			i.state.SMSReady = false
+			i.state.LastReason = reason
+			i.state.UpdatedAt = now
+			i.obs["ims_ready"] = false
+			i.obs["sms_ready"] = false
+			i.obs["status"] = reason
+			changed = true
+		}
 	}
 	i.mu.Unlock()
 	if changed {
@@ -1078,8 +1100,12 @@ func (i *Instance) applyIMSRuntimeEvent(ctx context.Context, e eventhost.Event) 
 	}
 }
 
-func closeIMSService(service messaging.Service) {
-	if closer, ok := service.(interface{ Close() error }); ok {
-		_ = closer.Close()
+func closeIMSService(ctx context.Context, service messaging.Service) error {
+	if closer, ok := service.(interface{ CloseContext(context.Context) error }); ok {
+		return closer.CloseContext(ctx)
 	}
+	if closer, ok := service.(interface{ Close() error }); ok {
+		return closer.Close()
+	}
+	return nil
 }

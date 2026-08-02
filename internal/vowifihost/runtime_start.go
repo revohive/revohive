@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iniwex5/vohive/pkg/logger"
 	swusim "github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/runtimehost"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
@@ -107,6 +108,15 @@ func (m *Manager) StartRuntime(ctx context.Context, req RuntimeStartRequest) (Ru
 		BeforeStart:   req.BeforeStart,
 		ShouldRun: func() bool {
 			return ctx.Err() == nil && m.ShouldRun(deviceID, req.Epoch)
+		},
+		ReconnectHandler: func(reason string) {
+			if !m.ShouldRun(deviceID, req.Epoch) {
+				return
+			}
+			logger.Warn("IMS 请求快速重连", "device", deviceID, "reason", reason)
+			if err := m.restart(context.Background(), deviceID, reason); err != nil {
+				logger.Warn("IMS 快速重连失败", "device", deviceID, "reason", reason, "err", err)
+			}
 		},
 	})
 	if err != nil {

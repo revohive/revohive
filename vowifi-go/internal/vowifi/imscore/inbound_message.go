@@ -11,7 +11,10 @@ import (
 	"github.com/iniwex5/vowifi-go/internal/smscodec"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
+	"go.uber.org/zap"
 )
+
+const rpAckTransactionTimeout = 5 * time.Second
 
 type InboundSMSResult struct {
 	Kind          string
@@ -181,7 +184,9 @@ func (s *Service) sendRPAck(ctx context.Context, ackReq *sip.Request) (*sip.Resp
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	res, err := s.sipTx.Do(ctx, ackReq)
+	txCtx, cancel := context.WithTimeout(ctx, rpAckTransactionTimeout)
+	defer cancel()
+	res, err := s.sipTx.Do(txCtx, ackReq)
 	if err != nil {
 		return nil, err
 	}
@@ -191,6 +196,14 @@ func (s *Service) sendRPAck(ctx context.Context, ackReq *sip.Request) (*sip.Resp
 	if !isPositiveSIPCode(res.StatusCode) {
 		return res, fmt.Errorf("IMS RP-ACK failed: %d %s", res.StatusCode, strings.TrimSpace(res.Reason))
 	}
+	s.logger.Info("IMS MT RP-ACK 已获网络确认",
+		zap.String("trace_id", s.traceID),
+		zap.String("device_id", s.deviceID),
+		zap.String("request_uri", ackReq.Recipient.String()),
+		zap.String("call_id", firstHeaderValue(ackReq, "Call-ID")),
+		zap.String("in_reply_to", firstHeaderValue(ackReq, "In-Reply-To")),
+		zap.Int("code", res.StatusCode),
+	)
 	return res, nil
 }
 
@@ -222,7 +235,31 @@ func (s *Service) sendRPAckWithRetry(ctx context.Context, ackReq *sip.Request) (
 	if lastErr == nil {
 		lastErr = errors.New("IMS RP-ACK failed")
 	}
+	s.reportRPAckFailure(ackReq, lastErr)
 	return nil, lastErr
+}
+
+func (s *Service) reportRPAckFailure(ackReq *sip.Request, err error) {
+	if s == nil || err == nil || s.closing.Load() {
+		return
+	}
+	requestURI := ""
+	callID := ""
+	inReplyTo := ""
+	if ackReq != nil {
+		requestURI = ackReq.Recipient.String()
+		callID = firstHeaderValue(ackReq, "Call-ID")
+		inReplyTo = firstHeaderValue(ackReq, "In-Reply-To")
+	}
+	s.logger.Error("IMS MT RP-ACK 重试耗尽",
+		zap.String("trace_id", s.traceID),
+		zap.String("device_id", s.deviceID),
+		zap.String("request_uri", requestURI),
+		zap.String("call_id", callID),
+		zap.String("in_reply_to", inReplyTo),
+		zap.Error(err),
+	)
+	s.TriggerFastReconnect("mt_rp_ack_failed")
 }
 
 func (s *Service) sendRPAckAsync(ctx context.Context, ackReq *sip.Request) {
@@ -282,11 +319,31 @@ func (s *Service) buildRPAckMESSAGE(inReplyTo *sip.Request, messageRef byte) (*s
 
 func inboundReplyRecipient(req *sip.Request) sip.Uri {
 	if req != nil {
+		for _, header := range req.GetHeaders("P-Asserted-Identity") {
+			if header == nil {
+				continue
+			}
+			if recipient, ok := parseIdentityURI(header.Value()); ok {
+				return recipient
+			}
+		}
 		if h := req.From(); h != nil && strings.TrimSpace(h.Address.Host) != "" {
 			return h.Address
 		}
 	}
 	return sip.Uri{}
+}
+
+func parseIdentityURI(raw string) (sip.Uri, bool) {
+	var uri sip.Uri
+	params := sip.NewParams()
+	if _, err := sip.ParseAddressValue(strings.TrimSpace(raw), &uri, &params); err != nil {
+		return sip.Uri{}, false
+	}
+	if strings.TrimSpace(uri.Host) == "" {
+		return sip.Uri{}, false
+	}
+	return uri, true
 }
 
 func headerContains(req *sip.Request, name, value string) bool {

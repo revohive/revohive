@@ -47,29 +47,66 @@ func (s *Service) Register(ctx context.Context) error {
 	if s == nil {
 		return ErrNotRegistered
 	}
+	if s.closing.Load() {
+		return ErrNotRegistered
+	}
 	s.registerMu.Lock()
 	defer s.registerMu.Unlock()
+	res, err := s.exchangeREGISTER(ctx, s.expiresSeconds, true)
+	if err != nil {
+		return err
+	}
+	s.acceptREGISTER200(ctx, res)
+	return nil
+}
+
+func (s *Service) deregister(ctx context.Context) error {
+	if s == nil || !s.contactRegistered.Load() {
+		return nil
+	}
+	s.registerMu.Lock()
+	defer s.registerMu.Unlock()
+	res, err := s.exchangeREGISTER(ctx, 0, false)
+	if err != nil {
+		return err
+	}
+	s.registered.Store(false)
+	s.contactRegistered.Store(false)
+	s.smsReady.Store(false)
+	s.lifecycleMu.Lock()
+	s.registerRefreshAt = time.Time{}
+	s.subscription = registrationEventSubscription{}
+	s.lifecycleMu.Unlock()
+	s.logger.Info("IMS 主动去注册成功",
+		zap.String("trace_id", s.traceID),
+		zap.String("device_id", s.deviceID),
+		zap.Int("code", res.StatusCode),
+	)
+	return nil
+}
+
+func (s *Service) exchangeREGISTER(ctx context.Context, expires int, installSecurity bool) (*sip.Response, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if s.sipTx == nil {
-		return ErrNoSIPTransport
+		return nil, ErrNoSIPTransport
 	}
 
 	initialCSeq := s.nextSIPCSeq()
-	req, err := s.buildREGISTER("", initialCSeq)
+	req, err := s.buildREGISTERWithExpires("", initialCSeq, expires)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	s.logREGISTERRequest(initialCSeq, false, req)
 	startedAt := time.Now()
 	res, err := s.sipTx.Do(ctx, req)
 	if err != nil {
 		s.logREGISTERError(initialCSeq, false, err, time.Since(startedAt))
-		return err
+		return nil, err
 	}
 	if res == nil {
-		return errors.New("IMS REGISTER empty response")
+		return nil, errors.New("IMS REGISTER empty response")
 	}
 	s.logREGISTERResponse(initialCSeq, false, res, time.Since(startedAt))
 	if res.IsSuccess() {
@@ -77,16 +114,15 @@ func (s *Service) Register(ctx context.Context) error {
 			s.securityVerifyHeader = verify
 		}
 		s.logREGISTERSuccess(res)
-		s.acceptREGISTER200(ctx, res)
-		return nil
+		return res, nil
 	}
 	if res.StatusCode != sip.StatusUnauthorized && res.StatusCode != sip.StatusProxyAuthRequired {
-		return fmt.Errorf("IMS REGISTER failed: %d %s", res.StatusCode, res.Reason)
+		return res, fmt.Errorf("IMS REGISTER failed: %d %s", res.StatusCode, res.Reason)
 	}
 
 	authHeaderName, challenge := authenticationChallenge(res)
 	if challenge == "" {
-		return errors.New("missing auth header in 401/407")
+		return res, errors.New("missing auth header in 401/407")
 	}
 	if verify := securityVerifyHeaderValue(res); verify != "" {
 		s.securityVerifyHeader = verify
@@ -100,15 +136,17 @@ func (s *Service) Register(ctx context.Context) error {
 		SIM:      s.sim,
 	})
 	if err != nil {
-		return err
+		return res, err
 	}
-	if err := s.installIPSec3GPP(ctx, auth); err != nil {
-		return err
+	if installSecurity {
+		if err := s.installIPSec3GPP(ctx, auth); err != nil {
+			return res, err
+		}
 	}
 	authCSeq := s.nextSIPCSeq()
-	authReq, err := s.buildREGISTER(auth.Authorization, authCSeq)
+	authReq, err := s.buildREGISTERWithExpires(auth.Authorization, authCSeq, expires)
 	if err != nil {
-		return err
+		return res, err
 	}
 	if authHeaderName == "Proxy-Authenticate" {
 		authReq.RemoveHeader("Authorization")
@@ -119,21 +157,20 @@ func (s *Service) Register(ctx context.Context) error {
 	authRes, err := s.sipTx.Do(ctx, authReq)
 	if err != nil {
 		s.logREGISTERError(authCSeq, true, err, time.Since(startedAt))
-		return err
+		return nil, err
 	}
 	if authRes == nil {
-		return errors.New("IMS REGISTER(auth) empty response")
+		return nil, errors.New("IMS REGISTER(auth) empty response")
 	}
 	s.logREGISTERResponse(authCSeq, true, authRes, time.Since(startedAt))
 	if !authRes.IsSuccess() {
-		return fmt.Errorf("IMS REGISTER(auth) failed: %d %s", authRes.StatusCode, authRes.Reason)
+		return authRes, fmt.Errorf("IMS REGISTER(auth) failed: %d %s", authRes.StatusCode, authRes.Reason)
 	}
 	if verify := securityVerifyHeaderValue(authRes); verify != "" {
 		s.securityVerifyHeader = verify
 	}
 	s.logREGISTERSuccess(authRes)
-	s.acceptREGISTER200(ctx, authRes)
-	return nil
+	return authRes, nil
 }
 
 func ProcessAKAChallenge(header string, in AKAChallengeInput) (AKAChallengeResult, error) {
@@ -224,6 +261,10 @@ func ProcessAKAChallenge(header string, in AKAChallengeInput) (AKAChallengeResul
 }
 
 func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request, error) {
+	return s.buildREGISTERWithExpires(authorization, cseq, s.expiresSeconds)
+}
+
+func (s *Service) buildREGISTERWithExpires(authorization string, cseq uint32, expires int) (*sip.Request, error) {
 	domain := s.registerRealm()
 	if domain == "" {
 		return nil, errors.New("IMS domain is empty")
@@ -240,6 +281,9 @@ func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request
 	contact.Port = s.registerContactPort()
 	contact.UriParams = registerContactURIParams(s.transport)
 	contactParams := s.registerContactParams()
+	if expires == 0 {
+		contactParams.Add("expires", "0")
+	}
 	// IMS AKA requires even the initial (unauthenticated) REGISTER to carry an
 	// Authorization header advertising the private identity (IMPI) with an empty
 	// response and nonce, so the S-CSCF can locate the subscriber and issue the
@@ -257,7 +301,7 @@ func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request
 	pani := s.pAccessNetworkInfo()
 
 	headers := make([]sipkit.Header, 0, 14)
-	headers = append(headers, sipkit.Header{Name: "Expires", Value: strconv.Itoa(s.expiresSeconds)})
+	headers = append(headers, sipkit.Header{Name: "Expires", Value: strconv.Itoa(expires)})
 	if s.secAgreeEnabled() {
 		headers = append(headers,
 			sipkit.Header{Name: "Require", Value: "sec-agree"},
@@ -414,6 +458,7 @@ func (s *Service) registerRouteHeaderValue() string {
 
 func (s *Service) acceptREGISTER200(ctx context.Context, res *sip.Response) {
 	s.recordRegisterSuccess(res)
+	s.contactRegistered.Store(true)
 	first := !s.registered.Swap(true)
 	for _, h := range associatedNumberHeaders(res) {
 		number := imsheaders.ExtractPhoneFromAssociatedMSISDN(h.Value())

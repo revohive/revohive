@@ -78,6 +78,18 @@ func TestManagerStartRuntimeBuildsRequestAndClaimsInstance(t *testing.T) {
 	if captured.NetworkMode != "LTE" || captured.Dataplane.Mode != "userspace" {
 		t.Fatalf("captured request network/dataplane = %q/%q", captured.NetworkMode, captured.Dataplane.Mode)
 	}
+	if captured.ReconnectHandler == nil {
+		t.Fatal("captured request is missing IMS fast-reconnect escalation")
+	}
+	var reconnectCommand LifecycleCommand
+	manager.SetLifecycleRunForTest(func(_ context.Context, cmd LifecycleCommand) error {
+		reconnectCommand = cmd
+		return nil
+	})
+	captured.ReconnectHandler("options_failed")
+	if reconnectCommand.Kind != LifecycleCommandRestart || reconnectCommand.DeviceID != deviceID || reconnectCommand.Reason != "options_failed" {
+		t.Fatalf("IMS reconnect command=%+v", reconnectCommand)
+	}
 }
 
 func TestManagerStartRuntimeStopsStaleStartedInstance(t *testing.T) {

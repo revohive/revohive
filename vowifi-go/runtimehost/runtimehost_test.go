@@ -423,3 +423,22 @@ func TestStartDoesNotWaitForIMSRegisterAndMarksReadyOnEvent(t *testing.T) {
 	}
 	t.Fatalf("state after IMS event = %+v", inst.State())
 }
+
+func TestIMSRecoveryEventClearsRuntimeReadiness(t *testing.T) {
+	inst := &Instance{
+		state: State{DeviceID: "dev-1", IMSReady: true, SMSReady: true, LastReason: eventhost.EventTypeSMSReady},
+		obs:   map[string]any{"ims_ready": true, "sms_ready": true},
+	}
+	inst.applyIMSRuntimeEvent(context.Background(), eventhost.IMSRecoveryNeeded{
+		DevID:  "dev-1",
+		Reason: "server_flow_closed",
+		Time:   time.Now(),
+	})
+	state := inst.State()
+	if state.IMSReady || state.SMSReady || state.LastReason != "server_flow_closed" {
+		t.Fatalf("state after recovery event=%+v", state)
+	}
+	if inst.obs["ims_ready"] != false || inst.obs["sms_ready"] != false {
+		t.Fatalf("observability after recovery event=%+v", inst.obs)
+	}
+}
