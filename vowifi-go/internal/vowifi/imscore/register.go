@@ -905,6 +905,9 @@ func (s *Service) logREGISTERResponse(op registerOperation, cseq uint32, auth bo
 			zap.Bool("www_authenticate_present", res.GetHeader("WWW-Authenticate") != nil),
 			zap.Bool("proxy_authenticate_present", res.GetHeader("Proxy-Authenticate") != nil),
 			zap.Bool("security_server_present", len(res.GetHeaders("Security-Server")) > 0),
+			zap.Int("warning_count", len(res.GetHeaders("Warning"))),
+			zap.Int("reason_header_count", len(res.GetHeaders("Reason"))),
+			zap.Int("body_bytes", len(res.Body())),
 			zap.Int("expires_seconds", registerExpiresSeconds(res)),
 			zap.Bool("via_keep_present", viaKeepPresent),
 			zap.String("via_keep", strings.TrimSpace(viaKeep)),
@@ -912,17 +915,6 @@ func (s *Service) logREGISTERResponse(op registerOperation, cseq uint32, auth bo
 			zap.Duration("retry_after", registerRetryAfter(res)),
 			zap.Int("min_expires", registerMinExpires(res)),
 		)
-		// On non-success, dump the full response (status line + headers + body) so the
-		// P-CSCF's actual rejection reason (e.g. Warning header, Security-Server offer, or
-		// body text) is visible. The inbound ESP is already decrypted in userspace, so this
-		// plaintext is already in-process — we just hadn't been logging it.
-		if res.StatusCode < 200 || res.StatusCode >= 300 {
-			raw := res.String()
-			if len(raw) > 2048 {
-				raw = raw[:2048] + "...(truncated)"
-			}
-			fields = append(fields, zap.String("res_raw", raw))
-		}
 	}
 	s.logger.Info("IMS REGISTER 响应", fields...)
 }
