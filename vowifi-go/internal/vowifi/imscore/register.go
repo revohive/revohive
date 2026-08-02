@@ -351,7 +351,7 @@ func registerContactPort(port int) int {
 }
 
 func (s *Service) registerContactPort() int {
-	if s != nil && s.securityClientFullParams {
+	if s != nil && s.secAgreeEnabled() {
 		s.ensureSecurityClientParameters()
 		if s.securityClientPortS > 0 {
 			return s.securityClientPortS

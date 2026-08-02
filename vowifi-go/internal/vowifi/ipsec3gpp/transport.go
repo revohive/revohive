@@ -63,22 +63,35 @@ type ipPacketInfo struct {
 }
 
 func NewTransport(policy Policy) (*Transport, error) {
-	localIP, remoteIP, _, err := normalizeIPPair(policy.LocalIP, policy.RemoteIP)
+	if policy.Replay <= 0 {
+		return nil, errors.New("ipsec3gpp: replay window unavailable")
+	}
+	localIP, remoteIP, err := normalizeIPPair(policy.LocalIP, policy.RemoteIP)
 	if err != nil {
 		return nil, err
 	}
 	policy.LocalIP = localIP
 	policy.RemoteIP = remoteIP
-	flow, err := newTransportFlow(policy)
+	flowC, err := newTransportFlow(policy.FlowC, policy.Replay)
+	if err != nil {
+		return nil, err
+	}
+	flowS, err := newTransportFlow(policy.FlowS, policy.Replay)
 	if err != nil {
 		return nil, err
 	}
 	t := &Transport{
 		policy:   policy,
-		outbound: []transportFlow{flow},
-		inbound:  make(map[uint32]*transportFlow, 1),
+		outbound: []transportFlow{flowC, flowS},
+		inbound:  make(map[uint32]*transportFlow, 2),
 	}
-	t.inbound[t.outbound[0].inboundSPI] = &t.outbound[0]
+	for i := range t.outbound {
+		flow := &t.outbound[i]
+		if _, exists := t.inbound[flow.inboundSPI]; exists {
+			return nil, fmt.Errorf("ipsec3gpp: duplicate inbound ESP SPI 0x%08x", flow.inboundSPI)
+		}
+		t.inbound[flow.inboundSPI] = flow
+	}
 	return t, nil
 }
 
@@ -180,42 +193,44 @@ func (t *Transport) matchOutbound(info ipPacketInfo) *transportFlow {
 	return nil
 }
 
-func newTransportFlow(policy Policy) (transportFlow, error) {
-	localPort := firstPositive(policy.LocalPort, policy.ServerOffer.PortC, 5060)
-	remotePort := firstPositive(policy.RemotePort, policy.ServerOffer.PortS, 5060)
-	if policy.OutboundSPI == 0 || policy.InboundSPI == 0 {
-		return transportFlow{}, fmt.Errorf("ipsec3gpp: policy SPI unavailable")
+func newTransportFlow(policy FlowPolicy, replay int) (transportFlow, error) {
+	if err := validateFlowPolicy(policy); err != nil {
+		return transportFlow{}, err
 	}
-	outSA, err := newSAForPolicy(policy.OutboundSPI, policy, false)
+	outSA, err := newSAForFlow(policy.OutboundSPI, policy, replay, false)
 	if err != nil {
 		return transportFlow{}, err
 	}
-	inSA, err := newSAForPolicy(policy.InboundSPI, policy, true)
+	inSA, err := newSAForFlow(policy.InboundSPI, policy, replay, true)
 	if err != nil {
 		return transportFlow{}, err
 	}
 	return transportFlow{
 		outboundSPI: policy.OutboundSPI,
 		inboundSPI:  policy.InboundSPI,
-		localPort:   localPort,
-		remotePort:  remotePort,
+		localPort:   policy.LocalPort,
+		remotePort:  policy.RemotePort,
 		outSA:       outSA,
 		inSA:        inSA,
 	}, nil
 }
 
-func newSAForPolicy(spi uint32, policy Policy, inbound bool) (*ipsec.SecurityAssociation, error) {
-	encAlg, err := espEncAlgLabel(policy.ServerOffer.EAlg)
+func newSAForFlow(spi uint32, policy FlowPolicy, replay int, inbound bool) (*ipsec.SecurityAssociation, error) {
+	authKey, encKey, err := DeriveSecureChannelKeys(policy.CK, policy.IK, policy.AuthAlg, policy.EncAlg)
 	if err != nil {
 		return nil, err
 	}
-	authAlg, err := espAuthAlgLabel(policy.ServerOffer.Alg)
+	encAlg, err := espEncAlgLabel(policy.EncAlg)
 	if err != nil {
 		return nil, err
 	}
-	sa := ipsec.NewSecurityAssociationCBC(spi, encAlg, policy.EncKey, authAlg, policy.AuthKey)
+	authAlg, err := espAuthAlgLabel(policy.AuthAlg)
+	if err != nil {
+		return nil, err
+	}
+	sa := ipsec.NewSecurityAssociationCBC(spi, encAlg, encKey, authAlg, authKey)
 	if inbound {
-		sa.ReplayWindow = ipsec.NewAntiReplayWindow(policy.Replay)
+		sa.ReplayWindow = ipsec.NewAntiReplayWindow(replay)
 	}
 	return sa, nil
 }

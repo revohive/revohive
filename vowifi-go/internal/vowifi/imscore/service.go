@@ -122,12 +122,10 @@ type Service struct {
 	securityClient            []SecurityMechanism
 	securityClientHeader      string
 	securityVerifyHeader      string
-	securityClientFullParams  bool
 	securityClientSPI         uint32
 	securityClientSPIs        uint32
 	securityClientPort        int
 	securityClientPortS       int
-	strictSecurityServer      bool
 	remoteAddr                string
 	ipsec3gppInstaller        IPSec3GPPInstaller
 	ipsec3gppCleanup          func() error
@@ -227,12 +225,10 @@ func NewService(cfg Config) *Service {
 		secAgreeMode:              strings.TrimSpace(sipCfg.SecAgreeMode),
 		usePlainDigestPlaceholder: sipCfg.UsePlainDigestPlaceholder,
 		securityClient:            append([]SecurityMechanism(nil), sipCfg.SecurityClientMechanisms...),
-		securityClientFullParams:  sipCfg.SecurityClientFullParams,
 		securityClientSPI:         sipCfg.SecurityClientSPI,
 		securityClientSPIs:        sipCfg.SecurityClientSPIs,
 		securityClientPort:        sipCfg.SecurityClientPort,
 		securityClientPortS:       sipCfg.SecurityClientPortS,
-		strictSecurityServer:      sipCfg.StrictSecurityServerOffer,
 		remoteAddr:                strings.TrimSpace(sipCfg.RemoteAddr),
 		registerRetryInterval:     cfg.RegisterRetryInterval,
 		submitReportTimeout:       submitReportTimeout,

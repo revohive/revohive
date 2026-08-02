@@ -36,52 +36,18 @@ func ParseSecurityMechanisms(raw string) ([]SecurityMechanism, error) {
 	return out, nil
 }
 
-func SelectSecurityMechanism(clientOffers, serverOffers []SecurityMechanism, strict bool) (SecurityMechanism, error) {
-	_, server, err := SelectSecurityMechanismPair(clientOffers, serverOffers, strict)
-	return server, err
-}
-
-func SelectSecurityMechanismPair(clientOffers, serverOffers []SecurityMechanism, strict bool) (SecurityMechanism, SecurityMechanism, error) {
+func SelectSecurityMechanismPair(clientOffers, serverOffers []SecurityMechanism) (SecurityMechanism, SecurityMechanism, error) {
 	for _, server := range serverOffers {
 		if !isIPSec3GPP(server) {
 			continue
 		}
 		for _, client := range clientOffers {
 			if securityMechanismCompatible(client, server) {
-				return client, completeServerMechanism(client, server), nil
+				return client, server, nil
 			}
 		}
-		if !strict {
-			return SecurityMechanism{}, completeServerMechanism(SecurityMechanism{}, server), nil
-		}
 	}
-	if strict {
-		return SecurityMechanism{}, SecurityMechanism{}, fmt.Errorf("ipsec3gpp: no Security-Server offer matches Security-Client")
-	}
-	return SecurityMechanism{}, SecurityMechanism{}, fmt.Errorf("ipsec3gpp: no ipsec-3gpp Security-Server offer")
-}
-
-func completeServerMechanism(client, server SecurityMechanism) SecurityMechanism {
-	out := server
-	if out.Alg == "" {
-		out.Alg = client.Alg
-	}
-	if out.EAlg == "" {
-		out.EAlg = client.EAlg
-	}
-	if out.Prot == "" {
-		out.Prot = client.Prot
-	}
-	if out.Mode == "" {
-		out.Mode = client.Mode
-	}
-	if out.SPIc == 0 {
-		out.SPIc = client.SPIc
-	}
-	if out.PortC == 0 {
-		out.PortC = client.PortC
-	}
-	return out
+	return SecurityMechanism{}, SecurityMechanism{}, fmt.Errorf("ipsec3gpp: no Security-Server offer matches Security-Client")
 }
 
 func securityMechanismCompatible(client, server SecurityMechanism) bool {
@@ -212,7 +178,7 @@ func parseIntParam(name, value string) (int, error) {
 
 func normalizeAuthAlg(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "", "hmac-sha-1-96", "hmac(sha1)", "hmac-sha1-96":
+	case "hmac-sha-1-96", "hmac(sha1)", "hmac-sha1-96":
 		return "hmac-sha-1-96"
 	case "hmac-md5-96", "hmac(md5)":
 		return "hmac-md5-96"
@@ -223,7 +189,7 @@ func normalizeAuthAlg(v string) string {
 
 func normalizeEncAlg(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "", "aes-cbc", "cbc(aes)":
+	case "aes-cbc", "cbc(aes)":
 		return "aes-cbc"
 	case "null", "cipher_null", "ecb(cipher_null)":
 		return "null"

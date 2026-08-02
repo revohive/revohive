@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"regexp"
 	"strings"
@@ -135,11 +136,12 @@ func TestServiceRegisterCompletesAKAChallenge(t *testing.T) {
 		SIM:          &fakeAKAProvider{res: swusim.AKAResult{RES: []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}}},
 		Dispatch:     dispatch,
 		SIP: SIPMessageConfig{
-			Domain:    "ims.example",
-			IMEI:      "356938031234561",
-			LocalHost: "192.0.2.10",
-			LocalPort: 5060,
-			Transport: "udp",
+			Domain:       "ims.example",
+			IMEI:         "356938031234561",
+			LocalHost:    "192.0.2.10",
+			LocalPort:    5060,
+			Transport:    "udp",
+			SecAgreeMode: "off",
 		},
 	})
 
@@ -205,7 +207,7 @@ func TestBuildREGISTERUsesDefaultBinaryTemplate(t *testing.T) {
 	}
 	wire := req.String()
 	for _, want := range []string{
-		`Contact: <sip:262022617582708@192.0.2.10:5060;transport=udp>`,
+		fmt.Sprintf(`Contact: <sip:262022617582708@192.0.2.10:%d;transport=udp>`, svc.securityClientPortS),
 		`+g.3gpp.accesstype="IEEE-802.11"`,
 		`+sip.instance="<urn:gsma:imei:86743505-108176-8>"`,
 		`;audio`,
@@ -215,14 +217,28 @@ func TestBuildREGISTERUsesDefaultBinaryTemplate(t *testing.T) {
 		"Proxy-Require: sec-agree\r\n",
 		"Supported: protected,sec-agree\r\n",
 		"Allow: " + defaultRegisterAllowHeader + "\r\n",
-		"Security-Client: ipsec-3gpp; alg=hmac-md5-96; ealg=des-ede3-cbc; prot=esp; ",
-		"ipsec-3gpp; alg=hmac-sha-1-96; ealg=null; prot=esp; ",
+		"Security-Client: ipsec-3gpp; alg=hmac-md5-96; ealg=des-ede3-cbc; spi-c=",
+		"ipsec-3gpp; alg=hmac-sha-1-96; ealg=null; spi-c=",
 		"P-Access-Network-Info: IEEE-802.11;country=DE\r\n",
 		"User-Agent: iOS/18.2.1 iPhone (iPhone15,4)\r\n",
 		"Route: <sip:[2a01:8f0:400:524::5]:5060;lr;transport=udp>\r\n",
 	} {
 		if !strings.Contains(wire, want) {
 			t.Fatalf("REGISTER missing %q:\n%s", want, wire)
+		}
+	}
+	securityClient := req.GetHeader("Security-Client")
+	if securityClient == nil {
+		t.Fatal("REGISTER missing Security-Client")
+	}
+	mechanisms, err := ipsec3gpp.ParseSecurityMechanisms(securityClient.Value())
+	if err != nil || len(mechanisms) != len(defaultRegisterSecurityMechanisms) {
+		t.Fatalf("Security-Client mechanisms=%+v err=%v", mechanisms, err)
+	}
+	for _, mechanism := range mechanisms {
+		if mechanism.SPIc == 0 || mechanism.SPIs == 0 || mechanism.SPIc == mechanism.SPIs ||
+			mechanism.PortC == 0 || mechanism.PortS == 0 || mechanism.PortC == mechanism.PortS {
+			t.Fatalf("incomplete Security-Client mechanism: %+v", mechanism)
 		}
 	}
 	// IMS AKA requires the initial REGISTER to advertise the IMPI via a bootstrap
@@ -285,7 +301,6 @@ func TestBuildREGISTERUsesUnpresetReferenceTemplate(t *testing.T) {
 			RegisterRouteMode:         "omit",
 			IncludePANIAuthenticated:  true,
 			UsePlainDigestPlaceholder: true,
-			SecurityClientFullParams:  true,
 			SecurityClientSPI:         2598682164,
 			SecurityClientSPIs:        4014258191,
 			SecurityClientPort:        50961,
@@ -372,7 +387,7 @@ func TestServiceRegisterAddsSecurityClientAndVerify(t *testing.T) {
 		nonceBytes[i] = byte(i)
 	}
 	nonce := base64.StdEncoding.EncodeToString(nonceBytes)
-	securityServer := "ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=11; spi-s=22; port-c=5060; port-s=5060"
+	securityServer := "ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=11; spi-s=22; port-c=5070; port-s=5080"
 	installer := &fakeIPSec3GPPInstaller{}
 	tx := &fakeSIPTransport{
 		challenge:         `Digest realm="ims.example", nonce="` + nonce + `", algorithm=AKAv1-MD5`,
@@ -390,12 +405,15 @@ func TestServiceRegisterAddsSecurityClientAndVerify(t *testing.T) {
 			IK:  bytes.Repeat([]byte{0xb2}, 16),
 		}},
 		SIP: SIPMessageConfig{
-			Domain:             "ims.example",
-			LocalHost:          "192.0.2.10",
-			RemoteAddr:         "198.51.100.20:5060",
-			SecAgreeMode:       "required",
-			SecurityClientSPI:  7,
-			SecurityClientPort: 5062,
+			Domain:              "ims.example",
+			LocalHost:           "192.0.2.10",
+			LocalPort:           53520,
+			RemoteAddr:          "198.51.100.20:5060",
+			SecAgreeMode:        "required",
+			SecurityClientSPI:   7,
+			SecurityClientSPIs:  8,
+			SecurityClientPort:  5062,
+			SecurityClientPortS: 5064,
 			SecurityClientMechanisms: []SecurityMechanism{{
 				Alg:  "hmac-sha-1-96",
 				EAlg: "aes-cbc",
@@ -415,13 +433,22 @@ func TestServiceRegisterAddsSecurityClientAndVerify(t *testing.T) {
 	if securityClient == nil {
 		t.Fatal("initial REGISTER missing Security-Client")
 	}
-	wantClient := "ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; prot=esp; spi-c=7; port-c=5062"
+	wantClient := "ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7; spi-s=8; port-c=5062; port-s=5064"
 	if securityClient.Value() != wantClient {
 		t.Fatalf("Security-Client=%q want %q", securityClient.Value(), wantClient)
 	}
 	securityVerify := tx.requests[1].GetHeader("Security-Verify")
 	if securityVerify == nil || securityVerify.Value() != securityServer {
 		t.Fatalf("Security-Verify=%v want %q", securityVerify, securityServer)
+	}
+	if !strings.EqualFold(tx.requests[1].Transport(), "tcp") {
+		t.Fatalf("authenticated REGISTER transport=%q", tx.requests[1].Transport())
+	}
+	if via := tx.requests[1].Via(); via == nil || !strings.EqualFold(via.Transport, "tcp") || via.Port != 53520 {
+		t.Fatalf("authenticated REGISTER Via=%v", via)
+	}
+	if wire := tx.requests[1].String(); !strings.Contains(wire, "192.0.2.10:5064;transport=tcp") {
+		t.Fatalf("authenticated REGISTER Contact did not switch to protected server port:\n%s", wire)
 	}
 	if tx.authBeforeInstall {
 		t.Fatal("auth REGISTER was sent before IPSec3GPP installer completed")
@@ -433,14 +460,21 @@ func TestServiceRegisterAddsSecurityClientAndVerify(t *testing.T) {
 	if !policy.LocalIP.Equal(netIP("192.0.2.10")) || !policy.RemoteIP.Equal(netIP("198.51.100.20")) {
 		t.Fatalf("policy IPs local=%v remote=%v", policy.LocalIP, policy.RemoteIP)
 	}
-	if policy.InboundSPI != 11 || policy.OutboundSPI != 22 || policy.LocalPort != 5060 || policy.RemotePort != 5060 {
-		t.Fatalf("policy SPI/ports in=%d out=%d local=%d remote=%d", policy.InboundSPI, policy.OutboundSPI, policy.LocalPort, policy.RemotePort)
+	if policy.FlowC.InboundSPI != 7 || policy.FlowC.OutboundSPI != 22 || policy.FlowC.LocalPort != 5062 || policy.FlowC.RemotePort != 5080 {
+		t.Fatalf("flow-c = %+v", policy.FlowC)
 	}
-	if len(policy.AuthKey) != 20 || !bytes.Equal(policy.AuthKey[:16], bytes.Repeat([]byte{0xb2}, 16)) {
-		t.Fatalf("auth key = % x", policy.AuthKey)
+	if policy.FlowS.InboundSPI != 8 || policy.FlowS.OutboundSPI != 11 || policy.FlowS.LocalPort != 5064 || policy.FlowS.RemotePort != 5070 {
+		t.Fatalf("flow-s = %+v", policy.FlowS)
 	}
-	if !bytes.Equal(policy.EncKey, bytes.Repeat([]byte{0xa1}, 16)) {
-		t.Fatalf("enc key = % x", policy.EncKey)
+	authKey, encKey, err := ipsec3gpp.DeriveSecureChannelKeys(policy.FlowC.CK, policy.FlowC.IK, policy.FlowC.AuthAlg, policy.FlowC.EncAlg)
+	if err != nil {
+		t.Fatalf("DeriveSecureChannelKeys: %v", err)
+	}
+	if len(authKey) != 20 || !bytes.Equal(authKey[:16], bytes.Repeat([]byte{0xb2}, 16)) {
+		t.Fatalf("auth key = % x", authKey)
+	}
+	if !bytes.Equal(encKey, bytes.Repeat([]byte{0xa1}, 16)) {
+		t.Fatalf("enc key = % x", encKey)
 	}
 	if err := svc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -472,8 +506,9 @@ func TestServiceStartRunsBackgroundRegister(t *testing.T) {
 		Dispatch:              chanDispatcher{ch: events},
 		RegisterRetryInterval: time.Hour,
 		SIP: SIPMessageConfig{
-			Domain:    "ims.example",
-			LocalHost: "192.0.2.10",
+			Domain:       "ims.example",
+			LocalHost:    "192.0.2.10",
+			SecAgreeMode: "off",
 		},
 	})
 	if err := svc.Start(context.Background()); err != nil {

@@ -54,10 +54,8 @@ type IMSRegisterTemplate struct {
 	RegisterRouteMode           string                       `yaml:"register_route_mode"`
 	SecAgreeMode                string                       `yaml:"sec_agree_mode"`
 	SecurityClientMechanisms    []IPSec3GPPSecurityMechanism `yaml:"security_client_mechanisms"`
-	SecurityClientFullParams    bool                         `yaml:"security_client_full_params"`
 	ContactParamOrder           []string                     `yaml:"contact_param_order"`
 	IncludePANIAuthenticated    bool                         `yaml:"include_pani_authenticated"`
-	StrictSecurityServerOffer   bool                         `yaml:"strict_security_server_offer"`
 	EnableInitialRejectFallback bool                         `yaml:"enable_initial_reject_fallback"`
 	UsePlainDigestPlaceholder   bool                         `yaml:"use_plain_digest_placeholder"`
 	RegisterPolicy              IMSRegisterPolicy            `yaml:"register_policy"`
@@ -415,17 +413,11 @@ func mergeIMSRegisterTemplate(dst *IMSRegisterTemplate, src IMSRegisterTemplate)
 	if len(src.SecurityClientMechanisms) > 0 {
 		dst.SecurityClientMechanisms = append([]IPSec3GPPSecurityMechanism(nil), src.SecurityClientMechanisms...)
 	}
-	if src.SecurityClientFullParams {
-		dst.SecurityClientFullParams = true
-	}
 	if len(src.ContactParamOrder) > 0 {
 		dst.ContactParamOrder = append([]string(nil), src.ContactParamOrder...)
 	}
 	if src.IncludePANIAuthenticated {
 		dst.IncludePANIAuthenticated = true
-	}
-	if src.StrictSecurityServerOffer {
-		dst.StrictSecurityServerOffer = true
 	}
 	if src.EnableInitialRejectFallback {
 		dst.EnableInitialRejectFallback = true

@@ -3,6 +3,7 @@ package imscore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -12,111 +13,183 @@ import (
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/ipsec3gpp"
+	imsnet "github.com/iniwex5/vowifi-go/internal/vowifi/netstack"
 )
 
-type SIPUDPTransportConfig struct {
+const sipTransportReadyTimeout = time.Second
+
+type SIPNetworkTransportConfig struct {
 	UserAgent           string
 	LocalHost           string
 	LocalPort           int
 	RemoteAddr          string
 	Timeout             time.Duration
-	InnerPacketEndpoint ipsec3gpp.PacketEndpoint
+	InnerPacketEndpoint imsnet.PacketEndpoint
 	LogSIPPlaintext     bool
 	SIPPlaintextLogPath string
 }
 
-type SIPUDPTransport struct {
-	ua         *sipgo.UserAgent
-	client     *sipgo.Client
-	server     *sipgo.Server
-	remoteAddr string
-	timeout    time.Duration
-	localHost  string
-	localPort  int
-	packetConn *ipsec3gpp.PacketConn
-	sipDump    *sipPlaintextLogger
+// SIPNetworkTransport owns the single userspace IP stack attached to the SWu
+// inner-packet endpoint. The initial REGISTER uses UDP. Once sec-agree has
+// selected a policy, the active SIP client is replaced with the protected TCP
+// flow and a second TCP listener is opened for network-originated requests.
+type SIPNetworkTransport struct {
+	ua      *sipgo.UserAgent
+	server  *sipgo.Server
+	network *imsnet.Network
 
-	inboundMu      sync.RWMutex
-	inboundHandler SIPInboundMESSAGEHandler
-	inboundCancel  context.CancelFunc
-	inboundDone    chan struct{}
-	inboundAddr    string
+	localIP             net.IP
+	remoteIP            net.IP
+	bootstrapRemoteAddr string
+	bootstrapConn       net.PacketConn
+	timeout             time.Duration
+	sipDump             *sipPlaintextLogger
+
+	mu                 sync.RWMutex
+	installMu          sync.Mutex
+	activeClient       *sipgo.Client
+	activeRemoteAddr   string
+	activeNetwork      string
+	inboundHandler     SIPInboundMESSAGEHandler
+	inboundAddr        string
+	started            bool
+	serveCancel        context.CancelFunc
+	bootstrapServeDone chan struct{}
+	protectedConn      net.Conn
+	protectedFeedDone  chan struct{}
+	protectedServeDone chan struct{}
+	installCleanup     func() error
+	installed          bool
+	closed             bool
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
-func NewSIPUDPTransport(cfg SIPUDPTransportConfig) (*SIPUDPTransport, error) {
-	localHost := strings.TrimSpace(cfg.LocalHost)
-	if localHost == "" {
-		localHost = "0.0.0.0"
+func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport, error) {
+	if cfg.InnerPacketEndpoint == nil {
+		return nil, errors.New("IMS SIP network packet endpoint unavailable")
 	}
 	uaName := strings.TrimSpace(cfg.UserAgent)
 	if uaName == "" {
-		uaName = "vowifi-go"
+		return nil, errors.New("IMS SIP user agent unavailable")
 	}
-	remoteAddr := normalizeSIPRemoteAddr(cfg.RemoteAddr)
-	localPort := cfg.LocalPort
-	if cfg.InnerPacketEndpoint != nil && localPort <= 0 {
-		localPort = 5060
+	localIP, err := parseRequiredSIPIP(cfg.LocalHost, "local")
+	if err != nil {
+		return nil, err
 	}
+	if cfg.LocalPort <= 0 || cfg.LocalPort > 65535 {
+		return nil, fmt.Errorf("IMS SIP invalid bootstrap local port %d", cfg.LocalPort)
+	}
+	remoteIP, remotePort, err := parseRequiredSIPAddr(cfg.RemoteAddr)
+	if err != nil {
+		return nil, err
+	}
+	if (localIP.To4() == nil) != (remoteIP.To4() == nil) {
+		return nil, errors.New("IMS SIP local and remote address families differ")
+	}
+
 	var sipDump *sipPlaintextLogger
-	var packetObserver ipsec3gpp.PacketObserver
-	if cfg.LogSIPPlaintext && cfg.InnerPacketEndpoint != nil {
-		var err error
+	if cfg.LogSIPPlaintext {
 		sipDump, err = newSIPPlaintextLogger(cfg.SIPPlaintextLogPath)
 		if err != nil {
 			return nil, err
 		}
-		packetObserver = sipDump.observe
 	}
-	packetConn, err := newSIPIPSec3GPPPacketConn(cfg.InnerPacketEndpoint, localHost, localPort, remoteAddr, packetObserver)
+
+	networkCfg := imsnet.Config{Endpoint: cfg.InnerPacketEndpoint}
+	if localIP.To4() != nil {
+		networkCfg.LocalIPv4 = localIP
+	} else {
+		networkCfg.LocalIPv6 = localIP
+	}
+	network, err := imsnet.NewNetwork(context.Background(), networkCfg)
 	if err != nil {
 		_ = closeSIPPlaintextLogger(sipDump)
 		return nil, err
 	}
+	bootstrapConn, err := network.ListenPacket(context.Background(), udpNetworkForIP(localIP), &net.UDPAddr{
+		IP: localIP, Port: cfg.LocalPort,
+	})
+	if err != nil {
+		_ = network.Close()
+		_ = closeSIPPlaintextLogger(sipDump)
+		return nil, err
+	}
+	if sipDump != nil {
+		bootstrapConn = &observedPacketConn{PacketConn: bootstrapConn, observer: sipDump.observe}
+	}
+
 	ua, err := sipgo.NewUA(
 		sipgo.WithUserAgent(uaName),
-		sipgo.WithUserAgentHostname(localHost),
+		sipgo.WithUserAgentHostname(localIP.String()),
 	)
 	if err != nil {
+		_ = bootstrapConn.Close()
+		_ = network.Close()
 		_ = closeSIPPlaintextLogger(sipDump)
 		return nil, err
 	}
-	opts := []sipgo.ClientOption{sipgo.WithClientHostname(localHost), sipgo.WithClientNAT()}
-	if localPort > 0 {
-		opts = append(opts, sipgo.WithClientPort(localPort))
-	}
-	if packetConn != nil {
-		opts = append(opts, sipgo.WithClientConnectionAddr(packetConn.LocalAddr().String()))
-	}
-	client, err := sipgo.NewClient(ua, opts...)
+	bootstrapClient, err := sipgo.NewClient(ua,
+		sipgo.WithClientHostname(localIP.String()),
+		sipgo.WithClientPort(cfg.LocalPort),
+		sipgo.WithClientConnectionAddr(bootstrapConn.LocalAddr().String()),
+		sipgo.WithClientNAT(),
+	)
 	if err != nil {
 		_ = ua.Close()
+		_ = bootstrapConn.Close()
+		_ = network.Close()
 		_ = closeSIPPlaintextLogger(sipDump)
 		return nil, err
-	}
-	tx := &SIPUDPTransport{
-		ua:         ua,
-		client:     client,
-		remoteAddr: remoteAddr,
-		timeout:    cfg.Timeout,
-		localHost:  localHost,
-		localPort:  localPort,
-		packetConn: packetConn,
-		sipDump:    sipDump,
 	}
 	server, err := sipgo.NewServer(ua)
 	if err != nil {
 		_ = ua.Close()
+		_ = bootstrapConn.Close()
+		_ = network.Close()
 		_ = closeSIPPlaintextLogger(sipDump)
 		return nil, err
 	}
-	tx.server = server
-	server.OnMessage(tx.handleInboundMESSAGE)
-	return tx, nil
+	remoteAddr := net.JoinHostPort(remoteIP.String(), fmt.Sprint(remotePort))
+	t := &SIPNetworkTransport{
+		ua:                  ua,
+		server:              server,
+		network:             network,
+		localIP:             append(net.IP(nil), localIP...),
+		remoteIP:            append(net.IP(nil), remoteIP...),
+		bootstrapRemoteAddr: remoteAddr,
+		bootstrapConn:       bootstrapConn,
+		activeClient:        bootstrapClient,
+		activeRemoteAddr:    remoteAddr,
+		activeNetwork:       "udp",
+		timeout:             cfg.Timeout,
+		sipDump:             sipDump,
+		bootstrapServeDone:  make(chan struct{}),
+	}
+	server.OnMessage(t.handleInboundMESSAGE)
+	return t, nil
 }
 
-func (t *SIPUDPTransport) Do(ctx context.Context, req *sip.Request) (*sip.Response, error) {
-	if t == nil || t.client == nil {
+func (t *SIPNetworkTransport) Do(ctx context.Context, req *sip.Request) (*sip.Response, error) {
+	if t == nil || req == nil {
 		return nil, ErrNoSIPTransport
+	}
+	t.mu.RLock()
+	client := t.activeClient
+	remoteAddr := t.activeRemoteAddr
+	network := t.activeNetwork
+	started := t.started
+	closed := t.closed
+	t.mu.RUnlock()
+	if closed || client == nil {
+		return nil, net.ErrClosed
+	}
+	if !started {
+		return nil, errors.New("IMS SIP network transport is not started")
+	}
+	if !strings.EqualFold(req.Transport(), network) {
+		return nil, fmt.Errorf("IMS SIP request transport %q does not match active %s path", req.Transport(), network)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -126,268 +199,279 @@ func (t *SIPUDPTransport) Do(ctx context.Context, req *sip.Request) (*sip.Respon
 		ctx, cancel = context.WithTimeout(ctx, t.timeout)
 		defer cancel()
 	}
-	if req != nil && t.remoteAddr != "" {
-		req.SetDestination(t.remoteAddr)
-	}
-	if err := t.ensurePacketConnServing(ctx); err != nil {
-		return nil, err
-	}
-	return t.client.Do(ctx, req)
+	req.SetDestination(remoteAddr)
+	return client.Do(ctx, req)
 }
 
-func (t *SIPUDPTransport) Close() error {
-	if t == nil {
-		return nil
-	}
-	t.inboundMu.Lock()
-	cancel := t.inboundCancel
-	done := t.inboundDone
-	t.inboundCancel = nil
-	t.inboundDone = nil
-	t.inboundAddr = ""
-	t.inboundMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if t.packetConn != nil {
-		_ = t.packetConn.Close()
-	}
-	if done != nil {
-		<-done
-	}
-	if t.server != nil {
-		_ = t.server.Close()
-	}
-	if t.client != nil {
-		_ = t.client.Close()
-	}
-	var closeErr error
-	if t.ua != nil {
-		closeErr = t.ua.Close()
-	}
-	if err := closeSIPPlaintextLogger(t.sipDump); closeErr == nil {
-		closeErr = err
-	}
-	return closeErr
-}
-
-func (t *SIPUDPTransport) SetInboundMESSAGEHandler(handler SIPInboundMESSAGEHandler) {
-	if t == nil {
-		return
-	}
-	t.inboundMu.Lock()
-	t.inboundHandler = handler
-	t.inboundMu.Unlock()
-}
-
-func (t *SIPUDPTransport) StartInbound(ctx context.Context) error {
-	if t == nil || t.server == nil {
+func (t *SIPNetworkTransport) StartInbound(ctx context.Context) error {
+	if t == nil || t.server == nil || t.bootstrapConn == nil {
 		return ErrNoSIPTransport
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if t.packetConn != nil {
-		return t.ensurePacketConnServing(ctx)
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return net.ErrClosed
 	}
-	t.inboundMu.Lock()
-	if t.inboundCancel != nil {
-		t.inboundMu.Unlock()
+	if t.started {
+		t.mu.Unlock()
 		return nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	t.inboundCancel = cancel
-	t.inboundDone = done
-	t.inboundMu.Unlock()
+	t.serveCancel = cancel
+	t.started = true
+	t.inboundAddr = t.bootstrapConn.LocalAddr().String()
+	done := t.bootstrapServeDone
+	t.mu.Unlock()
 
-	ready := make(chan string, 1)
 	errCh := make(chan error, 1)
-	listenCtx := context.WithValue(runCtx, sipgo.ListenReadyCtxKey, sipgo.ListenReadyFuncCtxValue(func(_ string, addr string) {
-		ready <- addr
-	}))
 	go func() {
 		defer close(done)
-		err := t.server.ListenAndServe(listenCtx, "udp", t.listenAddr())
-		if runCtx.Err() == nil {
+		if err := t.server.ServeUDP(t.bootstrapConn); err != nil && runCtx.Err() == nil {
 			errCh <- err
 		}
 	}()
-
-	select {
-	case addr := <-ready:
-		t.inboundMu.Lock()
-		t.inboundAddr = addr
-		t.inboundMu.Unlock()
-		return nil
-	case err := <-errCh:
+	go func() {
+		<-runCtx.Done()
+		_ = t.Close()
+	}()
+	if err := waitForSIPConnection(ctx, t.ua, "udp", t.bootstrapConn.LocalAddr().String(), errCh); err != nil {
 		cancel()
-		t.inboundMu.Lock()
-		if t.inboundDone == done {
-			t.inboundCancel = nil
-			t.inboundDone = nil
-			t.inboundAddr = ""
-		}
-		t.inboundMu.Unlock()
-		if err == nil {
-			return errors.New("IMS SIP inbound listener stopped before ready")
-		}
-		return err
-	case <-ctx.Done():
-		cancel()
-		t.inboundMu.Lock()
-		if t.inboundDone == done {
-			t.inboundCancel = nil
-			t.inboundDone = nil
-			t.inboundAddr = ""
-		}
-		t.inboundMu.Unlock()
-		return ctx.Err()
-	}
-}
-
-func (t *SIPUDPTransport) InboundAddr() string {
-	if t == nil {
-		return ""
-	}
-	t.inboundMu.RLock()
-	defer t.inboundMu.RUnlock()
-	return t.inboundAddr
-}
-
-func (t *SIPUDPTransport) RemoteAddr() string {
-	if t == nil {
-		return ""
-	}
-	return t.remoteAddr
-}
-
-func (t *SIPUDPTransport) SetIPSec3GPPPolicy(policy ipsec3gpp.Policy) error {
-	if t == nil || t.packetConn == nil {
-		return nil
-	}
-	transport, err := ipsec3gpp.NewTransport(policy)
-	if err != nil {
 		return err
 	}
-	t.packetConn.SetTransport(transport)
 	return nil
 }
 
-func (t *SIPUDPTransport) IPSec3GPPTransportStats() ipsec3gpp.TransportStats {
-	if t == nil || t.packetConn == nil || t.packetConn.Transport() == nil {
-		return ipsec3gpp.TransportStats{}
+func (t *SIPNetworkTransport) SetInboundMESSAGEHandler(handler SIPInboundMESSAGEHandler) {
+	if t == nil {
+		return
 	}
-	return t.packetConn.Transport().Stats()
+	t.mu.Lock()
+	t.inboundHandler = handler
+	t.mu.Unlock()
 }
 
-func (t *SIPUDPTransport) listenAddr() string {
-	host := listenHost(t.localHost)
-	if host == "" {
-		host = "0.0.0.0"
+func (t *SIPNetworkTransport) InboundAddr() string {
+	if t == nil {
+		return ""
 	}
-	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(t.localPort))
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.inboundAddr
 }
 
-func (t *SIPUDPTransport) ensurePacketConnServing(ctx context.Context) error {
-	if t == nil || t.packetConn == nil {
-		return nil
+func (t *SIPNetworkTransport) RemoteAddr() string {
+	if t == nil {
+		return ""
+	}
+	return t.bootstrapRemoteAddr
+}
+
+func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec3gpp.Policy) (func() error, error) {
+	if t == nil || t.network == nil {
+		return nil, net.ErrClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	t.inboundMu.Lock()
-	if t.inboundCancel != nil {
-		t.inboundMu.Unlock()
+	t.installMu.Lock()
+	defer t.installMu.Unlock()
+	t.mu.RLock()
+	started, installed, closed := t.started, t.installed, t.closed
+	t.mu.RUnlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	if !started {
+		return nil, errors.New("IMS SIP network transport is not started")
+	}
+	if installed {
+		return nil, errors.New("IMS SIP IPsec3GPP policy already installed")
+	}
+	if !policy.LocalIP.Equal(t.localIP) || !policy.RemoteIP.Equal(t.remoteIP) {
+		return nil, errors.New("IMS SIP IPsec3GPP policy address mismatch")
+	}
+
+	removeTransform, err := t.network.InstallIPSec3GPP(ctx, policy)
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error, conn net.Conn, feed *singleConnListener, listener net.Listener) (func() error, error) {
+		if feed != nil {
+			_ = feed.Close()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if listener != nil {
+			_ = listener.Close()
+		}
+		_ = removeTransform()
+		return nil, err
+	}
+
+	inboundListener, err := t.network.ListenTCP(ctx, &net.TCPAddr{IP: t.localIP, Port: policy.FlowS.LocalPort})
+	if err != nil {
+		return fail(err, nil, nil, nil)
+	}
+	var inboundObserver func(sipPacketObservation)
+	if t.sipDump != nil {
+		inboundObserver = t.sipDump.observe
+	}
+	inboundListener = &observedListener{Listener: inboundListener, observer: inboundObserver}
+	inboundErrCh := make(chan error, 1)
+	inboundDone := make(chan struct{})
+	go func() {
+		defer close(inboundDone)
+		if err := t.server.ServeTCP(inboundListener); err != nil {
+			inboundErrCh <- err
+		}
+	}()
+
+	protectedConn, err := t.network.DialContext(ctx, tcpNetworkForIP(t.localIP),
+		&net.TCPAddr{IP: t.localIP, Port: policy.FlowC.LocalPort},
+		&net.TCPAddr{IP: t.remoteIP, Port: policy.FlowC.RemotePort},
+	)
+	if err != nil {
+		return fail(err, nil, nil, inboundListener)
+	}
+	if t.sipDump != nil {
+		protectedConn = &observedConn{Conn: protectedConn, observer: t.sipDump.observe}
+	}
+	stableConn, err := wrapStableSIPConn(protectedConn)
+	if err != nil {
+		return fail(err, protectedConn, nil, inboundListener)
+	}
+	protectedConn = stableConn
+	feed := newSingleConnListener(protectedConn)
+	feedErrCh := make(chan error, 1)
+	feedDone := make(chan struct{})
+	go func() {
+		defer close(feedDone)
+		if err := t.server.ServeTCP(feed); err != nil {
+			feedErrCh <- err
+		}
+	}()
+	if err := waitForSIPConnection(ctx, t.ua, "tcp", protectedConn.LocalAddr().String(), feedErrCh); err != nil {
+		return fail(err, protectedConn, feed, inboundListener)
+	}
+	select {
+	case err := <-inboundErrCh:
+		return fail(err, protectedConn, feed, inboundListener)
+	default:
+	}
+	protectedClient, err := sipgo.NewClient(t.ua,
+		sipgo.WithClientHostname(t.localIP.String()),
+		sipgo.WithClientPort(policy.FlowC.LocalPort),
+		sipgo.WithClientConnectionAddr(protectedConn.LocalAddr().String()),
+		sipgo.WithClientNAT(),
+	)
+	if err != nil {
+		return fail(err, protectedConn, feed, inboundListener)
+	}
+
+	protectedRemote := net.JoinHostPort(t.remoteIP.String(), fmt.Sprint(policy.FlowC.RemotePort))
+	var cleanupOnce sync.Once
+	var cleanupErr error
+	cleanup := func() error {
+		cleanupOnce.Do(func() {
+			t.mu.Lock()
+			t.activeClient = nil
+			t.activeRemoteAddr = ""
+			t.activeNetwork = ""
+			t.inboundAddr = ""
+			t.mu.Unlock()
+			_ = feed.Close()
+			cleanupErr = errors.Join(cleanupErr, inboundListener.Close())
+			cleanupErr = errors.Join(cleanupErr, removeTransform())
+		})
+		return cleanupErr
+	}
+
+	t.mu.Lock()
+	if t.closed || t.installed {
+		t.mu.Unlock()
+		_ = cleanup()
+		_ = protectedConn.Close()
+		return nil, net.ErrClosed
+	}
+	t.protectedConn = protectedConn
+	t.protectedFeedDone = feedDone
+	t.protectedServeDone = inboundDone
+	t.activeClient = protectedClient
+	t.activeRemoteAddr = protectedRemote
+	t.activeNetwork = "tcp"
+	t.inboundAddr = inboundListener.Addr().String()
+	t.installCleanup = cleanup
+	t.installed = true
+	t.mu.Unlock()
+	return cleanup, nil
+}
+
+func (t *SIPNetworkTransport) NetworkStats() imsnet.BridgeStats {
+	if t == nil || t.network == nil {
+		return imsnet.BridgeStats{}
+	}
+	return t.network.Stats()
+}
+
+func (t *SIPNetworkTransport) Close() error {
+	if t == nil {
 		return nil
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	addr := t.packetConn.LocalAddr().String()
-	t.inboundCancel = cancel
-	t.inboundDone = done
-	t.inboundAddr = addr
-	t.inboundMu.Unlock()
-
-	errCh := make(chan error, 1)
-	go func() {
-		<-runCtx.Done()
-		_ = t.packetConn.Close()
-	}()
-	go func() {
-		defer close(done)
-		err := t.server.ServeUDP(t.packetConn)
-		if runCtx.Err() == nil {
-			errCh <- err
-		}
-	}()
-
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	timeout := time.NewTimer(time.Second)
-	defer timeout.Stop()
-	for {
-		if _, err := t.ua.TransportLayer().GetConnection("udp", addr); err == nil {
-			return nil
-		}
-		select {
-		case err := <-errCh:
+	t.closeOnce.Do(func() {
+		t.mu.Lock()
+		t.closed = true
+		cancel := t.serveCancel
+		cleanup := t.installCleanup
+		started := t.started
+		bootstrapDone := t.bootstrapServeDone
+		protectedFeedDone := t.protectedFeedDone
+		protectedServeDone := t.protectedServeDone
+		t.installCleanup = nil
+		t.mu.Unlock()
+		if cancel != nil {
 			cancel()
-			t.clearInboundRun(done)
-			if err == nil {
-				return errors.New("IMS SIP protected UDP listener stopped before ready")
-			}
-			return err
-		case <-ticker.C:
-		case <-timeout.C:
-			cancel()
-			t.clearInboundRun(done)
-			return errors.New("IMS SIP protected UDP listener did not become ready")
-		case <-ctx.Done():
-			cancel()
-			t.clearInboundRun(done)
-			return ctx.Err()
 		}
-	}
+		if cleanup != nil {
+			t.closeErr = errors.Join(t.closeErr, cleanup())
+		}
+		if t.bootstrapConn != nil {
+			t.closeErr = errors.Join(t.closeErr, t.bootstrapConn.Close())
+		}
+		if t.protectedConn != nil {
+			t.closeErr = errors.Join(t.closeErr, t.protectedConn.Close())
+		}
+		if started && bootstrapDone != nil {
+			<-bootstrapDone
+		}
+		if protectedFeedDone != nil {
+			<-protectedFeedDone
+		}
+		if protectedServeDone != nil {
+			<-protectedServeDone
+		}
+		if t.ua != nil {
+			t.closeErr = errors.Join(t.closeErr, t.ua.Close())
+		}
+		if t.network != nil {
+			t.closeErr = errors.Join(t.closeErr, t.network.Close())
+		}
+		t.closeErr = errors.Join(t.closeErr, closeSIPPlaintextLogger(t.sipDump))
+	})
+	return t.closeErr
 }
 
-func (t *SIPUDPTransport) clearInboundRun(done chan struct{}) {
-	t.inboundMu.Lock()
-	if t.inboundDone == done {
-		t.inboundCancel = nil
-		t.inboundDone = nil
-		t.inboundAddr = ""
-	}
-	t.inboundMu.Unlock()
-}
-
-func listenHost(localHost string) string {
-	host := strings.Trim(strings.TrimSpace(localHost), "[]")
-	if host == "" {
-		return "0.0.0.0"
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		if strings.EqualFold(host, "localhost") {
-			return host
-		}
-		return "0.0.0.0"
-	}
-	if ip.IsUnspecified() || ip.IsLoopback() {
-		return host
-	}
-	if ip.To4() != nil {
-		return "0.0.0.0"
-	}
-	return "::"
-}
-
-func (t *SIPUDPTransport) handleInboundMESSAGE(req *sip.Request, tx sip.ServerTransaction) {
+func (t *SIPNetworkTransport) handleInboundMESSAGE(req *sip.Request, tx sip.ServerTransaction) {
 	ctx := context.Background()
 	if tx != nil {
 		ctx = sip.ServerTransactionContext(tx)
 	}
-	handler := t.currentInboundMESSAGEHandler()
+	t.mu.RLock()
+	handler := t.inboundHandler
+	t.mu.RUnlock()
 	var res *sip.Response
 	var err error
 	if handler == nil {
@@ -406,70 +490,182 @@ func (t *SIPUDPTransport) handleInboundMESSAGE(req *sip.Request, tx sip.ServerTr
 		_ = tx.Respond(res)
 		return
 	}
-	if t.server != nil {
-		_ = t.server.WriteResponse(res)
+	_ = t.server.WriteResponse(res)
+}
+
+func waitForSIPConnection(ctx context.Context, ua *sipgo.UserAgent, network, addr string, serveErr <-chan error) error {
+	readyCtx, cancel := context.WithTimeout(ctx, sipTransportReadyTimeout)
+	defer cancel()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := ua.TransportLayer().GetConnection(network, addr); err == nil {
+			return nil
+		}
+		select {
+		case err := <-serveErr:
+			if err == nil {
+				return fmt.Errorf("IMS SIP %s transport stopped before ready", network)
+			}
+			return err
+		case <-ticker.C:
+		case <-readyCtx.Done():
+			return fmt.Errorf("IMS SIP %s transport did not become ready: %w", network, readyCtx.Err())
+		}
 	}
 }
 
-func (t *SIPUDPTransport) currentInboundMESSAGEHandler() SIPInboundMESSAGEHandler {
-	if t == nil {
-		return nil
+func parseRequiredSIPIP(raw, role string) (net.IP, error) {
+	ip := net.ParseIP(strings.Trim(strings.TrimSpace(raw), "[]"))
+	if ip == nil || ip.IsUnspecified() {
+		return nil, fmt.Errorf("IMS SIP %s IP unavailable", role)
 	}
-	t.inboundMu.RLock()
-	defer t.inboundMu.RUnlock()
-	return t.inboundHandler
+	return ip, nil
 }
 
-func normalizeSIPRemoteAddr(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	host, port, err := net.SplitHostPort(raw)
-	if err == nil && strings.TrimSpace(host) != "" && strings.TrimSpace(port) != "" {
-		return net.JoinHostPort(strings.Trim(host, "[]"), port)
-	}
-	host = strings.Trim(raw, "[]")
-	if host == "" {
-		return ""
-	}
-	return net.JoinHostPort(host, strconv.Itoa(5060))
-}
-
-func newSIPIPSec3GPPPacketConn(endpoint ipsec3gpp.PacketEndpoint, localHost string, localPort int, remoteAddr string, observer ipsec3gpp.PacketObserver) (*ipsec3gpp.PacketConn, error) {
-	if endpoint == nil {
-		return nil, nil
-	}
-	localIP := net.ParseIP(strings.Trim(strings.TrimSpace(localHost), "[]"))
-	if localIP == nil || localIP.IsUnspecified() {
-		return nil, errors.New("ipsec3gpp: SIP protected UDP local IP unavailable")
-	}
-	remoteIP, remotePort, err := parseSIPUDPAddr(remoteAddr)
-	if err != nil {
-		return nil, err
-	}
-	return ipsec3gpp.NewPacketConn(ipsec3gpp.PacketConnConfig{
-		Endpoint:   endpoint,
-		LocalIP:    localIP,
-		LocalPort:  localPort,
-		RemoteIP:   remoteIP,
-		RemotePort: remotePort,
-		Observer:   observer,
-	})
-}
-
-func parseSIPUDPAddr(raw string) (net.IP, int, error) {
+func parseRequiredSIPAddr(raw string) (net.IP, int, error) {
 	host, port, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, 0, fmt.Errorf("IMS SIP invalid remote address %q: %w", raw, err)
+	}
+	ip, err := parseRequiredSIPIP(host, "remote")
 	if err != nil {
 		return nil, 0, err
 	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	if ip == nil || ip.IsUnspecified() {
-		return nil, 0, errors.New("ipsec3gpp: SIP protected UDP remote IP unavailable")
+	parsedPort, err := strconv.Atoi(port)
+	if err != nil || parsedPort <= 0 || parsedPort > 65535 {
+		return nil, 0, fmt.Errorf("IMS SIP invalid remote port %q", port)
 	}
-	p, err := strconv.Atoi(port)
-	if err != nil || p <= 0 {
-		return nil, 0, errors.New("ipsec3gpp: SIP protected UDP remote port unavailable")
+	return ip, parsedPort, nil
+}
+
+func udpNetworkForIP(ip net.IP) string {
+	if ip.To4() != nil {
+		return "udp4"
 	}
-	return ip, p, nil
+	return "udp6"
+}
+
+func tcpNetworkForIP(ip net.IP) string {
+	if ip.To4() != nil {
+		return "tcp4"
+	}
+	return "tcp6"
+}
+
+type singleConnListener struct {
+	conn      net.Conn
+	acceptOne sync.Once
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newSingleConnListener(conn net.Conn) *singleConnListener {
+	return &singleConnListener{conn: conn, closed: make(chan struct{})}
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	var conn net.Conn
+	l.acceptOne.Do(func() { conn = l.conn })
+	if conn != nil {
+		return conn, nil
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *singleConnListener) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr {
+	if l == nil || l.conn == nil {
+		return nil
+	}
+	return l.conn.LocalAddr()
+}
+
+type observedPacketConn struct {
+	net.PacketConn
+	observer func(sipPacketObservation)
+}
+
+func (c *observedPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
+	n, source, err := c.PacketConn.ReadFrom(buf)
+	if err == nil {
+		c.observe("INBOUND", source, c.LocalAddr(), buf[:n])
+	}
+	return n, source, err
+}
+
+func (c *observedPacketConn) WriteTo(buf []byte, destination net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(buf, destination)
+	if err == nil {
+		c.observe("OUTBOUND", c.LocalAddr(), destination, buf[:n])
+	}
+	return n, err
+}
+
+func (c *observedPacketConn) observe(direction string, source, destination net.Addr, payload []byte) {
+	observeSIPPacket(c.observer, direction, "UDP", source, destination, payload)
+}
+
+type observedConn struct {
+	net.Conn
+	observer func(sipPacketObservation)
+}
+
+func (c *observedConn) Read(buf []byte) (int, error) {
+	n, err := c.Conn.Read(buf)
+	if n > 0 {
+		observeSIPPacket(c.observer, "INBOUND", "TCP", c.RemoteAddr(), c.LocalAddr(), buf[:n])
+	}
+	return n, err
+}
+
+func (c *observedConn) Write(buf []byte) (int, error) {
+	n, err := c.Conn.Write(buf)
+	if n > 0 {
+		observeSIPPacket(c.observer, "OUTBOUND", "TCP", c.LocalAddr(), c.RemoteAddr(), buf[:n])
+	}
+	return n, err
+}
+
+type observedListener struct {
+	net.Listener
+	observer func(sipPacketObservation)
+}
+
+func (l *observedListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return wrapStableSIPConn(&observedConn{Conn: conn, observer: l.observer})
+}
+
+func observeSIPPacket(observer func(sipPacketObservation), direction, network string, source, destination net.Addr, payload []byte) {
+	if observer == nil {
+		return
+	}
+	observation := sipPacketObservation{
+		Direction: direction,
+		Network:   network,
+		Payload:   append([]byte(nil), payload...),
+		Timestamp: time.Now().UTC(),
+	}
+	if source != nil {
+		observation.Source = source.String()
+	}
+	if destination != nil {
+		observation.Destination = destination.String()
+	}
+	func() {
+		defer func() { _ = recover() }()
+		observer(observation)
+	}()
 }

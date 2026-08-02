@@ -1,255 +1,155 @@
 package ipsec3gpp
 
 import (
-	"context"
 	"fmt"
 	"net"
-
-	"github.com/iniwex5/vowifi-go/engine/driver"
+	"strings"
 )
 
 type PolicyConfig struct {
 	LocalIP     net.IP
 	RemoteIP    net.IP
-	LocalPort   int
-	RemotePort  int
 	ClientOffer SecurityMechanism
 	ServerOffer SecurityMechanism
 	CK          []byte
 	IK          []byte
-	ReqID       int
-	Mark        uint32
 	Replay      int
+}
+
+type FlowPolicy struct {
+	LocalPort   int
+	RemotePort  int
+	OutboundSPI uint32
+	InboundSPI  uint32
+	AuthAlg     string
+	EncAlg      string
+	CK          []byte
+	IK          []byte
 }
 
 type Policy struct {
 	LocalIP     net.IP
 	RemoteIP    net.IP
-	LocalPort   int
-	RemotePort  int
-	ClientOffer SecurityMechanism
-	ServerOffer SecurityMechanism
-	AuthKey     []byte
-	EncKey      []byte
-	ReqID       int
-	Mark        uint32
+	LocalPortC  int
+	LocalPortS  int
+	RemotePortC int
+	RemotePortS int
+	FlowC       FlowPolicy
+	FlowS       FlowPolicy
 	Replay      int
-	OutboundSPI uint32
-	InboundSPI  uint32
 }
 
 func NewPolicy(cfg PolicyConfig) (Policy, error) {
-	localIP, remoteIP, bits, err := normalizeIPPair(cfg.LocalIP, cfg.RemoteIP)
+	localIP, remoteIP, err := normalizeIPPair(cfg.LocalIP, cfg.RemoteIP)
 	if err != nil {
 		return Policy{}, err
 	}
-	server := cfg.ServerOffer
 	client := cfg.ClientOffer
-	if server.SPIc == 0 {
-		server.SPIc = client.SPIc
-	}
-	if server.PortC == 0 {
-		server.PortC = firstPositive(client.PortC, cfg.LocalPort, 5060)
-	}
-	if server.PortS == 0 {
-		server.PortS = firstPositive(cfg.RemotePort, 5060)
-	}
-	if server.SPIs == 0 {
-		return Policy{}, fmt.Errorf("ipsec3gpp: Security-Server spi-s unavailable")
-	}
-	if server.SPIc == 0 {
-		return Policy{}, fmt.Errorf("ipsec3gpp: Security-Server spi-c unavailable")
-	}
-	authKey, encKey, err := DeriveSecureChannelKeys(cfg.CK, cfg.IK, server.Alg, server.EAlg)
-	if err != nil {
+	server := cfg.ServerOffer
+	if err := validatePolicyMechanism("Security-Client", client); err != nil {
 		return Policy{}, err
 	}
-	reqID := cfg.ReqID
-	if reqID == 0 {
-		reqID = int(server.SPIc)
+	if err := validatePolicyMechanism("Security-Server", server); err != nil {
+		return Policy{}, err
 	}
-	if reqID == 0 {
-		reqID = int(server.SPIs)
+	if normalizeAuthAlg(client.Alg) != normalizeAuthAlg(server.Alg) ||
+		normalizeEncAlg(client.EAlg) != normalizeEncAlg(server.EAlg) ||
+		normalizeProt(client.Prot) != normalizeProt(server.Prot) ||
+		normalizeMode(client.Mode) != normalizeMode(server.Mode) {
+		return Policy{}, fmt.Errorf("ipsec3gpp: Security-Client and Security-Server mechanisms do not match")
 	}
-	_ = bits
+	if len(cfg.CK) == 0 || len(cfg.IK) == 0 {
+		return Policy{}, fmt.Errorf("ipsec3gpp: AKA CK/IK unavailable")
+	}
+	if cfg.Replay <= 0 {
+		return Policy{}, fmt.Errorf("ipsec3gpp: replay window unavailable")
+	}
+	if _, _, err := DeriveSecureChannelKeys(cfg.CK, cfg.IK, server.Alg, server.EAlg); err != nil {
+		return Policy{}, err
+	}
+	flowC := FlowPolicy{
+		LocalPort:   client.PortC,
+		RemotePort:  server.PortS,
+		OutboundSPI: server.SPIs,
+		InboundSPI:  client.SPIc,
+		AuthAlg:     server.Alg,
+		EncAlg:      server.EAlg,
+		CK:          cloneBytes(cfg.CK),
+		IK:          cloneBytes(cfg.IK),
+	}
+	flowS := FlowPolicy{
+		LocalPort:   client.PortS,
+		RemotePort:  server.PortC,
+		OutboundSPI: server.SPIc,
+		InboundSPI:  client.SPIs,
+		AuthAlg:     server.Alg,
+		EncAlg:      server.EAlg,
+		CK:          cloneBytes(cfg.CK),
+		IK:          cloneBytes(cfg.IK),
+	}
 	return Policy{
 		LocalIP:     localIP,
 		RemoteIP:    remoteIP,
-		LocalPort:   server.PortC,
-		RemotePort:  server.PortS,
-		ClientOffer: client,
-		ServerOffer: server,
-		AuthKey:     authKey,
-		EncKey:      encKey,
-		ReqID:       reqID,
-		Mark:        cfg.Mark,
+		LocalPortC:  client.PortC,
+		LocalPortS:  client.PortS,
+		RemotePortC: server.PortC,
+		RemotePortS: server.PortS,
+		FlowC:       flowC,
+		FlowS:       flowS,
 		Replay:      cfg.Replay,
-		OutboundSPI: server.SPIs,
-		InboundSPI:  server.SPIc,
 	}, nil
 }
 
-func InstallPolicy(ctx context.Context, policy Policy, ops ...driver.XFRMOps) (func() error, error) {
-	if ctx == nil {
-		ctx = context.Background()
+func validatePolicyMechanism(name string, mech SecurityMechanism) error {
+	if !isIPSec3GPP(mech) {
+		return fmt.Errorf("ipsec3gpp: %s is not ipsec-3gpp", name)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if strings.TrimSpace(mech.Alg) == "" || strings.TrimSpace(mech.EAlg) == "" {
+		return fmt.Errorf("ipsec3gpp: %s algorithm unavailable", name)
 	}
-	states, policies, err := XFRMConfigs(policy)
-	if err != nil {
-		return nil, err
+	if mech.SPIc == 0 || mech.SPIs == 0 {
+		return fmt.Errorf("ipsec3gpp: %s requires spi-c and spi-s", name)
 	}
-	mgr := driver.NewXFRMManager(ops...)
-	for _, state := range states {
-		if err := mgr.AddSA(state); err != nil {
-			_ = mgr.Cleanup()
-			return nil, err
-		}
+	if mech.SPIc == mech.SPIs {
+		return fmt.Errorf("ipsec3gpp: %s spi-c and spi-s must differ", name)
 	}
-	for _, sp := range policies {
-		if err := mgr.AddSP(sp); err != nil {
-			_ = mgr.Cleanup()
-			return nil, err
-		}
+	if mech.PortC <= 0 || mech.PortS <= 0 {
+		return fmt.Errorf("ipsec3gpp: %s requires port-c and port-s", name)
 	}
-	return mgr.Cleanup, nil
+	if mech.PortC == mech.PortS {
+		return fmt.Errorf("ipsec3gpp: %s port-c and port-s must differ", name)
+	}
+	return nil
 }
 
-func XFRMConfigs(policy Policy) ([]driver.XFRMSAConfig, []driver.XFRMSPConfig, error) {
-	localIP, remoteIP, bits, err := normalizeIPPair(policy.LocalIP, policy.RemoteIP)
-	if err != nil {
-		return nil, nil, err
+func validateFlowPolicy(flow FlowPolicy) error {
+	if flow.LocalPort <= 0 || flow.RemotePort <= 0 {
+		return fmt.Errorf("ipsec3gpp: flow ports unavailable")
 	}
-	if policy.OutboundSPI == 0 || policy.InboundSPI == 0 {
-		return nil, nil, fmt.Errorf("ipsec3gpp: policy SPI unavailable")
+	if flow.OutboundSPI == 0 || flow.InboundSPI == 0 {
+		return fmt.Errorf("ipsec3gpp: flow SPI unavailable")
 	}
-	auth, err := xfrmAuthAlgo(policy.ServerOffer.Alg, policy.AuthKey)
-	if err != nil {
-		return nil, nil, err
+	if strings.TrimSpace(flow.AuthAlg) == "" || strings.TrimSpace(flow.EncAlg) == "" {
+		return fmt.Errorf("ipsec3gpp: flow algorithms unavailable")
 	}
-	crypt, err := xfrmCryptAlgo(policy.ServerOffer.EAlg, policy.EncKey)
-	if err != nil {
-		return nil, nil, err
+	if len(flow.CK) == 0 || len(flow.IK) == 0 {
+		return fmt.Errorf("ipsec3gpp: flow CK/IK unavailable")
 	}
-	localPort := firstPositive(policy.LocalPort, policy.ServerOffer.PortC, 5060)
-	remotePort := firstPositive(policy.RemotePort, policy.ServerOffer.PortS, 5060)
-	outSA := driver.XFRMSAConfig{
-		Src:        cloneIP(localIP),
-		Dst:        cloneIP(remoteIP),
-		SPI:        policy.OutboundSPI,
-		ReqID:      policy.ReqID,
-		Mark:       policy.Mark,
-		Mode:       "transport",
-		Protocol:   "esp",
-		Crypt:      crypt,
-		Auth:       auth,
-		EncKey:     cloneBytes(policy.EncKey),
-		AuthKey:    cloneBytes(policy.AuthKey),
-		Replay:     policy.Replay,
-		LocalPort:  localPort,
-		RemotePort: remotePort,
-	}
-	inSA := driver.XFRMSAConfig{
-		Src:        cloneIP(remoteIP),
-		Dst:        cloneIP(localIP),
-		SPI:        policy.InboundSPI,
-		ReqID:      policy.ReqID,
-		Mark:       policy.Mark,
-		Mode:       "transport",
-		Protocol:   "esp",
-		Crypt:      crypt,
-		Auth:       auth,
-		EncKey:     cloneBytes(policy.EncKey),
-		AuthKey:    cloneBytes(policy.AuthKey),
-		Replay:     policy.Replay,
-		LocalPort:  remotePort,
-		RemotePort: localPort,
-	}
-	localNet := ipNetForHost(localIP, bits)
-	remoteNet := ipNetForHost(remoteIP, bits)
-	outSP := driver.XFRMSPConfig{
-		Src:        cloneIPNet(localNet),
-		Dst:        cloneIPNet(remoteNet),
-		Dir:        "out",
-		Protocol:   "esp",
-		ReqID:      policy.ReqID,
-		Mark:       policy.Mark,
-		Priority:   10,
-		Mode:       "transport",
-		TmplSrc:    cloneIP(localIP),
-		TmplDst:    cloneIP(remoteIP),
-		TmplSPI:    policy.OutboundSPI,
-		LocalPort:  localPort,
-		RemotePort: remotePort,
-	}
-	inSP := driver.XFRMSPConfig{
-		Src:        cloneIPNet(remoteNet),
-		Dst:        cloneIPNet(localNet),
-		Dir:        "in",
-		Protocol:   "esp",
-		ReqID:      policy.ReqID,
-		Mark:       policy.Mark,
-		Priority:   10,
-		Mode:       "transport",
-		TmplSrc:    cloneIP(remoteIP),
-		TmplDst:    cloneIP(localIP),
-		TmplSPI:    policy.InboundSPI,
-		LocalPort:  remotePort,
-		RemotePort: localPort,
-	}
-	return []driver.XFRMSAConfig{inSA, outSA}, []driver.XFRMSPConfig{outSP, inSP}, nil
+	return nil
 }
 
-func xfrmAuthAlgo(alg string, key []byte) (*driver.XFRMAuthAlgo, error) {
-	switch normalizeAuthAlg(alg) {
-	case "hmac-md5-96":
-		return &driver.XFRMAuthAlgo{Name: "hmac(md5)", KeyBits: len(key) * 8, TruncateBits: 96}, nil
-	case "hmac-sha-1-96":
-		return &driver.XFRMAuthAlgo{Name: "hmac(sha1)", KeyBits: len(key) * 8, TruncateBits: 96}, nil
-	default:
-		return nil, fmt.Errorf("ipsec3gpp: unsupported authentication algorithm %q", alg)
-	}
-}
-
-func xfrmCryptAlgo(alg string, key []byte) (*driver.XFRMCryptAlgo, error) {
-	switch normalizeEncAlg(alg) {
-	case "null":
-		return &driver.XFRMCryptAlgo{Name: "ecb(cipher_null)", KeyBits: 0}, nil
-	case "aes-cbc":
-		return &driver.XFRMCryptAlgo{Name: "cbc(aes)", KeyBits: len(key) * 8}, nil
-	case "3des-cbc":
-		return &driver.XFRMCryptAlgo{Name: "cbc(des3_ede)", KeyBits: len(key) * 8}, nil
-	default:
-		return nil, fmt.Errorf("ipsec3gpp: unsupported encryption algorithm %q", alg)
-	}
-}
-
-func normalizeIPPair(local, remote net.IP) (net.IP, net.IP, int, error) {
+func normalizeIPPair(local, remote net.IP) (net.IP, net.IP, error) {
 	if local == nil || remote == nil {
-		return nil, nil, 0, fmt.Errorf("ipsec3gpp: local/remote IP must not be nil")
+		return nil, nil, fmt.Errorf("ipsec3gpp: local/remote IP must not be nil")
 	}
 	if local4, remote4 := local.To4(), remote.To4(); local4 != nil && remote4 != nil {
-		return cloneIP(local4), cloneIP(remote4), 32, nil
+		return cloneIP(local4), cloneIP(remote4), nil
 	}
 	local16, remote16 := local.To16(), remote.To16()
 	if local16 == nil || remote16 == nil || local.To4() != nil || remote.To4() != nil {
-		return nil, nil, 0, fmt.Errorf("ipsec3gpp: local/remote IP family mismatch")
+		return nil, nil, fmt.Errorf("ipsec3gpp: local/remote IP family mismatch")
 	}
-	return cloneIP(local16), cloneIP(remote16), 128, nil
-}
-
-func ipNetForHost(ip net.IP, bits int) *net.IPNet {
-	return &net.IPNet{IP: cloneIP(ip), Mask: net.CIDRMask(bits, bits)}
-}
-
-func firstPositive(values ...int) int {
-	for _, v := range values {
-		if v > 0 {
-			return v
-		}
-	}
-	return 0
+	return cloneIP(local16), cloneIP(remote16), nil
 }
 
 func cloneIP(ip net.IP) net.IP {
@@ -259,13 +159,6 @@ func cloneIP(ip net.IP) net.IP {
 	out := make(net.IP, len(ip))
 	copy(out, ip)
 	return out
-}
-
-func cloneIPNet(n *net.IPNet) *net.IPNet {
-	if n == nil {
-		return nil
-	}
-	return &net.IPNet{IP: cloneIP(n.IP), Mask: append(net.IPMask(nil), n.Mask...)}
 }
 
 func cloneBytes(in []byte) []byte {

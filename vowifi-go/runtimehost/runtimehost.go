@@ -274,15 +274,15 @@ type swuStartConnector func(context.Context, *swu.Config, *zap.Logger) (*swu.Ses
 
 var connectSWUForStart swuStartConnector = connectSWUUDP
 
-type imsServiceFactory func(StartRequest, *identity.PreparedSession, *swu.Config, *swu.Session) messaging.Service
+type imsServiceFactory func(StartRequest, *identity.PreparedSession, *swu.Config, *swu.Session) (messaging.Service, error)
 
 var newIMSServiceForStart imsServiceFactory = defaultIMSServiceForStart
 
-type sipTransportFactory func(StartRequest, *identity.PreparedSession, *swu.Config, *swu.Session, imscore.SIPMessageConfig) imscore.SIPTransport
+type sipTransportFactory func(StartRequest, *identity.PreparedSession, *swu.Config, *swu.Session, imscore.SIPMessageConfig) (imscore.SIPTransport, error)
 
 var newSIPTransportForStart sipTransportFactory = defaultSIPTransportForStart
 
-func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSession, swuCfg *swu.Config, session *swu.Session) messaging.Service {
+func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSession, swuCfg *swu.Config, session *swu.Session) (messaging.Service, error) {
 	imsi := strings.TrimSpace(req.Profile.IMSI)
 	sipCfg := imscore.SIPMessageConfig{
 		MCC:  req.Profile.MCC,
@@ -319,16 +319,14 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 			sipCfg.RegisterRouteMode = tpl.RegisterRouteMode
 			sipCfg.IncludePANIAuthenticated = tpl.IncludePANIAuthenticated
 			sipCfg.SecAgreeMode = tpl.SecAgreeMode
-			sipCfg.StrictSecurityServerOffer = tpl.StrictSecurityServerOffer
 			sipCfg.UsePlainDigestPlaceholder = tpl.UsePlainDigestPlaceholder
-			sipCfg.SecurityClientFullParams = tpl.SecurityClientFullParams
 			sipCfg.SecurityClientMechanisms = securityMechanismsForStart(tpl.SecurityClientMechanisms)
 		}
 	}
 	if prepared == nil {
 		applyDefaultIMSRegisterProfile(&sipCfg, imsi)
 	}
-	if sipCfg.SecurityClientFullParams && sipCfg.LocalPort <= 0 {
+	if sipCfg.LocalPort <= 0 {
 		sipCfg.LocalPort = imscore.GenerateRandomSIPPort()
 	}
 	if localHost := imsLocalHostForStart(session); localHost != "" {
@@ -360,9 +358,16 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 	if req.SIM != nil {
 		akaProvider = req.SIM.runtimeSIMAdapter()
 	}
-	var sipTx imscore.SIPTransport
-	if newSIPTransportForStart != nil {
-		sipTx = newSIPTransportForStart(req, prepared, swuCfg, session, sipCfg)
+	if newSIPTransportForStart == nil {
+		return nil, errors.New("IMS SIP transport factory unavailable")
+	}
+	sipTx, err := newSIPTransportForStart(req, prepared, swuCfg, session, sipCfg)
+	if err != nil {
+		return nil, err
+	}
+	ipsecInstaller, ok := sipTx.(imscore.IPSec3GPPInstaller)
+	if !ok {
+		return nil, errors.New("IMS SIP transport does not implement IPsec3GPP installation")
 	}
 	return imscore.NewService(imscore.Config{
 		DeviceID:           req.DeviceID,
@@ -373,7 +378,7 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 		Dispatch:           req.Dispatch,
 		SIPTransport:       sipTx,
 		SIM:                akaProvider,
-		IPSec3GPPInstaller: imscore.SystemIPSec3GPPInstaller{},
+		IPSec3GPPInstaller: ipsecInstaller,
 		Logger:             logger,
 		RegisterErrorHandler: func(err error) {
 			if err == nil {
@@ -386,7 +391,7 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 			)
 		},
 		SIP: sipCfg,
-	})
+	}), nil
 }
 
 func applyDefaultIMSRegisterProfile(cfg *imscore.SIPMessageConfig, imsi string) {
@@ -400,14 +405,13 @@ func applyDefaultIMSRegisterProfile(cfg *imscore.SIPMessageConfig, imsi string) 
 	cfg.RegisterRouteMode = "omit"
 	cfg.IncludePANIAuthenticated = true
 	cfg.UsePlainDigestPlaceholder = true
-	cfg.SecurityClientFullParams = true
 	if imei := imscore.GenerateStableIMEI(imsi, cfg.IMEI, cfg.DeviceModel); imei != "" {
 		cfg.IMEI = imei
 	}
 }
 
-func defaultSIPTransportForStart(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, session *swu.Session, sipCfg imscore.SIPMessageConfig) imscore.SIPTransport {
-	tx, err := imscore.NewSIPUDPTransport(imscore.SIPUDPTransportConfig{
+func defaultSIPTransportForStart(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, session *swu.Session, sipCfg imscore.SIPMessageConfig) (imscore.SIPTransport, error) {
+	return imscore.NewSIPNetworkTransport(imscore.SIPNetworkTransportConfig{
 		UserAgent:           firstNonEmpty(sipCfg.UserAgent, imscore.ResolveUserAgentForModel(sipCfg.DeviceModel)),
 		LocalHost:           sipCfg.LocalHost,
 		LocalPort:           sipCfg.LocalPort,
@@ -417,10 +421,6 @@ func defaultSIPTransportForStart(_ StartRequest, _ *identity.PreparedSession, _ 
 		LogSIPPlaintext:     true,
 		SIPPlaintextLogPath: "logs/sipdump.log",
 	})
-	if err != nil {
-		return nil
-	}
-	return tx
 }
 
 func securityMechanismsForStart(in []carrier.IPSec3GPPSecurityMechanism) []imscore.SecurityMechanism {
@@ -703,9 +703,17 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 	}
 	serviceReq := req
 	serviceReq.Dispatch = runtimeStateDispatcher{inst: inst, next: req.Dispatch}
-	var service messaging.Service
-	if newIMSServiceForStart != nil {
-		service = newIMSServiceForStart(serviceReq, prepared, swuCfg, session)
+	if newIMSServiceForStart == nil {
+		_ = session.Close()
+		err := errors.New("IMS service factory unavailable")
+		inst.setError("imscore", err.Error(), "imscore_create_failed")
+		return inst, err
+	}
+	service, serviceErr := newIMSServiceForStart(serviceReq, prepared, swuCfg, session)
+	if serviceErr != nil {
+		_ = session.Close()
+		inst.setError("imscore", serviceErr.Error(), "imscore_create_failed")
+		return inst, serviceErr
 	}
 	if starter, ok := service.(interface{ Start(context.Context) error }); ok {
 		if err := starter.Start(context.WithoutCancel(ctx)); err != nil {

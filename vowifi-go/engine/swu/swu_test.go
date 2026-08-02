@@ -1486,7 +1486,7 @@ func TestUserspaceInnerPacketEndpointUsesSocketManager(t *testing.T) {
 	}
 }
 
-func TestUserspaceInnerPacketEndpointFragmentsLargeIPv4PacketBeforeESP(t *testing.T) {
+func TestUserspaceInnerPacketEndpointEncapsulates1400ByteIPv6PacketOnce(t *testing.T) {
 	s := newChildSADataPlaneTestSession(t)
 	socket, serverConn := attachSocketManagerToTestServer(t, s)
 	defer socket.Stop()
@@ -1501,108 +1501,43 @@ func TestUserspaceInnerPacketEndpointFragmentsLargeIPv4PacketBeforeESP(t *testin
 		t.Fatal("InnerPacketEndpoint is nil")
 	}
 
-	ipv4Packet := newSWUTestIPv4Packet(t, 3000)
-	if err := endpoint.WritePacket(ctx, ipv4Packet); err != nil {
+	packet := newSWUTestIPv6Packet(t, 1360)
+	if len(packet) != 1400 {
+		t.Fatalf("test packet length = %d, want 1400", len(packet))
+	}
+	if err := endpoint.WritePacket(ctx, packet); err != nil {
 		t.Fatalf("WritePacket: %v", err)
 	}
 
-	buf := make([]byte, 4096)
-	var fragments [][]byte
-	for i := 0; i < 8; i++ {
-		if err := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-			t.Fatalf("SetReadDeadline: %v", err)
-		}
-		n, _, err := serverConn.ReadFromUDP(buf)
-		if err != nil {
-			t.Fatalf("server ReadFromUDP outbound ESP fragment %d: %v", i+1, err)
-		}
-		if n > 1472 {
-			t.Fatalf("outer UDP ESP payload length = %d, want <= 1472", n)
-		}
-		plain, next, err := ipsec.DecapsulateWithNextHeader(s.childSAOut, clone(buf[:n]))
-		if err != nil {
-			t.Fatalf("Decapsulate outbound endpoint ESP fragment %d: %v", i+1, err)
-		}
-		if next != ipsec.NextHeaderIPv4 {
-			t.Fatalf("fragment %d next header = %d, want IPv4", i+1, next)
-		}
-		if len(plain) > defaultSWuInnerPacketMTU {
-			t.Fatalf("fragment %d inner length = %d, want <= %d", i+1, len(plain), defaultSWuInnerPacketMTU)
-		}
-		fragments = append(fragments, plain)
-		flagsFrag := binary.BigEndian.Uint16(plain[6:8])
-		if flagsFrag&0x2000 == 0 {
-			break
-		}
+	buf := make([]byte, 2048)
+	if err := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
 	}
-	if len(fragments) < 2 {
-		t.Fatalf("got %d inner fragment(s), want at least 2", len(fragments))
+	n, _, err := serverConn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("server ReadFromUDP outbound ESP: %v", err)
 	}
-	reassembled := reassembleSWUTestIPv4Fragments(t, fragments)
-	if !bytes.Equal(reassembled, ipv4Packet) {
-		t.Fatalf("reassembled packet mismatch\n got: % X\nwant: % X", reassembled[:40], ipv4Packet[:40])
+	plain, next, err := ipsec.DecapsulateWithNextHeader(s.childSAOut, clone(buf[:n]))
+	if err != nil {
+		t.Fatalf("Decapsulate outbound endpoint ESP: %v", err)
+	}
+	if next != ipsec.NextHeaderIPv6 {
+		t.Fatalf("next header = %d, want IPv6", next)
+	}
+	if !bytes.Equal(plain, packet) {
+		t.Fatalf("decapsulated packet mismatch\n got: % X\nwant: % X", plain[:60], packet[:60])
+	}
+	if err := serverConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline second packet: %v", err)
+	}
+	if _, _, err := serverConn.ReadFromUDP(buf); err == nil {
+		t.Fatal("received an unexpected second ESP packet")
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("second ReadFromUDP error = %v, want timeout", err)
 	}
 	snap := endpoint.Snapshot()
-	if snap.OutboundPackets != 1 || snap.LastOutboundLen != uint64(len(ipv4Packet)) {
+	if snap.OutboundPackets != 1 || snap.LastOutboundLen != uint64(len(packet)) {
 		t.Fatalf("snapshot outbound = packets %d len %d", snap.OutboundPackets, snap.LastOutboundLen)
-	}
-}
-
-func TestUserspaceInnerPacketEndpointFragmentsLargeIPv6PacketBeforeESP(t *testing.T) {
-	s := newChildSADataPlaneTestSession(t)
-	socket, serverConn := attachSocketManagerToTestServer(t, s)
-	defer socket.Stop()
-	defer serverConn.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := s.startUserspaceDataPlane(ctx); err != nil {
-		t.Fatalf("startUserspaceDataPlane: %v", err)
-	}
-	endpoint := s.InnerPacketEndpoint()
-	if endpoint == nil {
-		t.Fatal("InnerPacketEndpoint is nil")
-	}
-
-	ipv6Packet := newSWUTestIPv6Packet(t, 3000)
-	if err := endpoint.WritePacket(ctx, ipv6Packet); err != nil {
-		t.Fatalf("WritePacket: %v", err)
-	}
-
-	buf := make([]byte, 4096)
-	var fragments [][]byte
-	for i := 0; i < 8; i++ {
-		if err := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-			t.Fatalf("SetReadDeadline: %v", err)
-		}
-		n, _, err := serverConn.ReadFromUDP(buf)
-		if err != nil {
-			t.Fatalf("server ReadFromUDP outbound ESP fragment %d: %v", i+1, err)
-		}
-		if n > 1472 {
-			t.Fatalf("outer UDP ESP payload length = %d, want <= 1472", n)
-		}
-		plain, next, err := ipsec.DecapsulateWithNextHeader(s.childSAOut, clone(buf[:n]))
-		if err != nil {
-			t.Fatalf("Decapsulate outbound endpoint ESP fragment %d: %v", i+1, err)
-		}
-		if next != ipsec.NextHeaderIPv6 {
-			t.Fatalf("fragment %d next header = %d, want IPv6", i+1, next)
-		}
-		if len(plain) > defaultSWuInnerPacketMTU {
-			t.Fatalf("fragment %d inner length = %d, want <= %d", i+1, len(plain), defaultSWuInnerPacketMTU)
-		}
-		fragments = append(fragments, plain)
-		flags := binary.BigEndian.Uint16(plain[42:44])
-		if flags&1 == 0 {
-			break
-		}
-	}
-	if len(fragments) < 2 {
-		t.Fatalf("got %d inner fragment(s), want at least 2", len(fragments))
-	}
-	reassembled := reassembleSWUTestIPv6Fragments(t, fragments)
-	if !bytes.Equal(reassembled, ipv6Packet) {
-		t.Fatalf("reassembled packet mismatch\n got: % X\nwant: % X", reassembled[:60], ipv6Packet[:60])
 	}
 }
 
@@ -2411,60 +2346,22 @@ func newSWUTestIPv4Packet(t *testing.T, payloadLen int) []byte {
 	for i := range packet[20:] {
 		packet[20+i] = byte(i)
 	}
-	binary.BigEndian.PutUint16(packet[10:12], ipv4InnerHeaderChecksum(packet[:20]))
+	binary.BigEndian.PutUint16(packet[10:12], swuTestIPv4HeaderChecksum(packet[:20]))
 	return packet
 }
 
-func reassembleSWUTestIPv4Fragments(t *testing.T, fragments [][]byte) []byte {
-	t.Helper()
-	var header []byte
-	pieces := make(map[int][]byte)
-	totalPayloadLen := -1
-	for _, fragment := range fragments {
-		if len(fragment) < 20 || fragment[0]>>4 != 4 {
-			t.Fatalf("invalid IPv4 fragment: % X", fragment)
-		}
-		ihl := int(fragment[0]&0x0f) * 4
-		if ihl < 20 || len(fragment) < ihl {
-			t.Fatalf("invalid IPv4 fragment header length: %d", ihl)
-		}
-		totalLen := int(binary.BigEndian.Uint16(fragment[2:4]))
-		if totalLen < ihl || totalLen > len(fragment) {
-			t.Fatalf("invalid IPv4 fragment total length: %d", totalLen)
-		}
-		flagsFrag := binary.BigEndian.Uint16(fragment[6:8])
-		offset := int(flagsFrag&0x1fff) * 8
-		if offset == 0 {
-			header = clone(fragment[:ihl])
-		}
-		pieces[offset] = clone(fragment[ihl:totalLen])
-		if flagsFrag&0x2000 == 0 {
-			totalPayloadLen = offset + totalLen - ihl
-		}
+func swuTestIPv4HeaderChecksum(header []byte) uint16 {
+	var sum uint32
+	for i := 0; i+1 < len(header); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(header[i : i+2]))
 	}
-	if header == nil {
-		t.Fatal("missing first IPv4 fragment")
+	if len(header)%2 != 0 {
+		sum += uint32(header[len(header)-1]) << 8
 	}
-	if totalPayloadLen < 0 {
-		t.Fatal("missing final IPv4 fragment")
+	for sum > 0xffff {
+		sum = (sum & 0xffff) + (sum >> 16)
 	}
-	payload := make([]byte, totalPayloadLen)
-	for next := 0; next < totalPayloadLen; {
-		piece, ok := pieces[next]
-		if !ok || len(piece) == 0 || next+len(piece) > totalPayloadLen {
-			t.Fatalf("missing IPv4 fragment piece at offset %d", next)
-		}
-		copy(payload[next:], piece)
-		next += len(piece)
-	}
-	out := make([]byte, len(header)+len(payload))
-	copy(out, header)
-	copy(out[len(header):], payload)
-	binary.BigEndian.PutUint16(out[2:4], uint16(len(out)))
-	binary.BigEndian.PutUint16(out[6:8], 0)
-	out[10], out[11] = 0, 0
-	binary.BigEndian.PutUint16(out[10:12], ipv4InnerHeaderChecksum(out[:len(header)]))
-	return out
+	return ^uint16(sum)
 }
 
 func newSWUTestIPv6Packet(t *testing.T, payloadLen int) []byte {
@@ -2483,57 +2380,6 @@ func newSWUTestIPv6Packet(t *testing.T, payloadLen int) []byte {
 		packet[40+i] = byte(i)
 	}
 	return packet
-}
-
-func reassembleSWUTestIPv6Fragments(t *testing.T, fragments [][]byte) []byte {
-	t.Helper()
-	var header []byte
-	var nextHeader byte
-	pieces := make(map[int][]byte)
-	totalPayloadLen := -1
-	for _, fragment := range fragments {
-		if len(fragment) < 48 || fragment[0]>>4 != 6 {
-			t.Fatalf("invalid IPv6 fragment: % X", fragment)
-		}
-		totalLen := 40 + int(binary.BigEndian.Uint16(fragment[4:6]))
-		if totalLen < 48 || totalLen > len(fragment) {
-			t.Fatalf("invalid IPv6 fragment payload length: %d", totalLen)
-		}
-		if fragment[6] != ipv6FragmentNextHeader {
-			t.Fatalf("IPv6 next header = %d, want fragment", fragment[6])
-		}
-		nextHeader = fragment[40]
-		flags := binary.BigEndian.Uint16(fragment[42:44])
-		offset := int((flags>>3)&0x1fff) * 8
-		if offset == 0 {
-			header = clone(fragment[:40])
-		}
-		pieces[offset] = clone(fragment[48:totalLen])
-		if flags&1 == 0 {
-			totalPayloadLen = offset + totalLen - 48
-		}
-	}
-	if header == nil {
-		t.Fatal("missing first IPv6 fragment")
-	}
-	if totalPayloadLen < 0 {
-		t.Fatal("missing final IPv6 fragment")
-	}
-	payload := make([]byte, totalPayloadLen)
-	for next := 0; next < totalPayloadLen; {
-		piece, ok := pieces[next]
-		if !ok || len(piece) == 0 || next+len(piece) > totalPayloadLen {
-			t.Fatalf("missing IPv6 fragment piece at offset %d", next)
-		}
-		copy(payload[next:], piece)
-		next += len(piece)
-	}
-	out := make([]byte, len(header)+len(payload))
-	copy(out, header)
-	copy(out[len(header):], payload)
-	binary.BigEndian.PutUint16(out[4:6], uint16(len(payload)))
-	out[6] = nextHeader
-	return out
 }
 
 func newEncryptedPacketTestSession() *Session {

@@ -7,9 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emiago/sipgo/sip"
 	"github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/engine/swu"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/imscore"
+	"github.com/iniwex5/vowifi-go/internal/vowifi/ipsec3gpp"
 	"github.com/iniwex5/vowifi-go/runtimehost/carrier"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/identity"
@@ -23,14 +25,33 @@ func (runtimeHostTestAKAProvider) CalculateAKA(rand, autn []byte) (sim.AKAResult
 	return sim.AKAResult{}, nil
 }
 
+type runtimeHostSIPTransportStub struct{}
+
+func (runtimeHostSIPTransportStub) Do(context.Context, *sip.Request) (*sip.Response, error) {
+	return nil, errors.New("unused test SIP transport")
+}
+
+func (runtimeHostSIPTransportStub) InstallIPSec3GPP(context.Context, ipsec3gpp.Policy) (func() error, error) {
+	return func() error { return nil }, nil
+}
+
 func TestStartConnectsSWUAndMarksTunnelReady(t *testing.T) {
 	oldConnector := connectSWUForStart
-	t.Cleanup(func() { connectSWUForStart = oldConnector })
+	oldFactory := newIMSServiceForStart
+	t.Cleanup(func() {
+		connectSWUForStart = oldConnector
+		newIMSServiceForStart = oldFactory
+	})
 
 	var gotCfg *swu.Config
 	connectSWUForStart = func(ctx context.Context, cfg *swu.Config, logger *zap.Logger) (*swu.Session, error) {
 		gotCfg = cfg
 		return swu.NewSession(cfg, logger), nil
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	newIMSServiceForStart = func(req StartRequest, _ *identity.PreparedSession, _ *swu.Config, _ *swu.Session) (messaging.Service, error) {
+		return &runtimeHostIMSReadyTestService{dispatch: req.Dispatch, started: started, release: release}, nil
 	}
 
 	prepared := identity.PreparedSession{
@@ -123,9 +144,9 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 	t.Cleanup(func() { newSIPTransportForStart = oldFactory })
 
 	var got imscore.SIPMessageConfig
-	newSIPTransportForStart = func(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, _ *swu.Session, sipCfg imscore.SIPMessageConfig) imscore.SIPTransport {
+	newSIPTransportForStart = func(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, _ *swu.Session, sipCfg imscore.SIPMessageConfig) (imscore.SIPTransport, error) {
 		got = sipCfg
-		return nil
+		return runtimeHostSIPTransportStub{}, nil
 	}
 
 	prepared := identity.PreparedSession{
@@ -150,15 +171,17 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 				IncludePANIAuthenticated:  true,
 				SecAgreeMode:              "off",
 				UsePlainDigestPlaceholder: true,
-				SecurityClientFullParams:  true,
 			},
 		},
 	}
 	session := swu.NewSession(&swu.Config{}, zap.NewNop())
-	_ = defaultIMSServiceForStart(StartRequest{
+	_, err := defaultIMSServiceForStart(StartRequest{
 		DeviceID: "dev-1",
 		Prepared: &prepared,
 	}, &prepared, &swu.Config{}, session)
+	if err != nil {
+		t.Fatalf("defaultIMSServiceForStart: %v", err)
+	}
 
 	if got.Domain != "ims.example" || got.PrivateIdentity != "001010123456789@ims.example" || got.PublicIdentity != "sip:001010123456789@ims.example" {
 		t.Fatalf("IMS identity not propagated: %#v", got)
@@ -175,7 +198,7 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 	if got.ContactAccessType != "wlan1" || got.ContactUserMode != "uuid" || got.ExpiresSeconds != 600000 || got.RegisterRouteMode != "omit" {
 		t.Fatalf("Vodafone register shape not propagated: %#v", got)
 	}
-	if !got.IncludePANIAuthenticated || !got.SecurityClientFullParams {
+	if !got.IncludePANIAuthenticated {
 		t.Fatalf("Vodafone register phase/security flags not propagated: %#v", got)
 	}
 	if got.LocalPort < 49152 || got.LocalPort > 65535 {
@@ -194,9 +217,9 @@ func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
 	t.Cleanup(func() { newSIPTransportForStart = oldFactory })
 
 	var got imscore.SIPMessageConfig
-	newSIPTransportForStart = func(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, _ *swu.Session, sipCfg imscore.SIPMessageConfig) imscore.SIPTransport {
+	newSIPTransportForStart = func(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, _ *swu.Session, sipCfg imscore.SIPMessageConfig) (imscore.SIPTransport, error) {
 		got = sipCfg
-		return nil
+		return runtimeHostSIPTransportStub{}, nil
 	}
 
 	prepared := identity.PreparedSession{
@@ -213,10 +236,13 @@ func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
 		},
 	}
 	session := swu.NewSession(&swu.Config{}, zap.NewNop())
-	_ = defaultIMSServiceForStart(StartRequest{
+	_, err := defaultIMSServiceForStart(StartRequest{
 		DeviceID: "dev-1",
 		Prepared: &prepared,
 	}, &prepared, &swu.Config{}, session)
+	if err != nil {
+		t.Fatalf("defaultIMSServiceForStart: %v", err)
+	}
 
 	if got.SupportedHeader != "path, sec-agree" || got.ContactAccessType != "wlan1" || got.ContactUserMode != "uuid" {
 		t.Fatalf("unpreset REGISTER identity shape = %#v", got)
@@ -224,7 +250,7 @@ func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
 	if got.ExpiresSeconds != 600000 || got.RegisterRouteMode != "omit" {
 		t.Fatalf("unpreset REGISTER transaction shape = %#v", got)
 	}
-	if !got.IncludePANIAuthenticated || !got.UsePlainDigestPlaceholder || !got.SecurityClientFullParams {
+	if !got.IncludePANIAuthenticated || !got.UsePlainDigestPlaceholder {
 		t.Fatalf("unpreset REGISTER phase/security flags = %#v", got)
 	}
 	wantIMEI := imscore.GenerateStableIMEI("262022617582708", "867435051081768", "")
@@ -233,6 +259,25 @@ func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
 	}
 	if got.LocalPort < 49152 || got.LocalPort > 65535 {
 		t.Fatalf("unpreset initial SIP local port = %d", got.LocalPort)
+	}
+}
+
+func TestDefaultIMSServiceForStartReturnsSIPTransportError(t *testing.T) {
+	oldFactory := newSIPTransportForStart
+	t.Cleanup(func() { newSIPTransportForStart = oldFactory })
+	wantErr := errors.New("SIP network unavailable")
+	newSIPTransportForStart = func(StartRequest, *identity.PreparedSession, *swu.Config, *swu.Session, imscore.SIPMessageConfig) (imscore.SIPTransport, error) {
+		return nil, wantErr
+	}
+	prepared := identity.PreparedSession{
+		Profile: identity.Profile{IMSI: "262022617582708", MCC: "262", MNC: "02"},
+		IMSIdentity: identity.IMSIdentity{
+			Domain: "ims.mnc002.mcc262.3gppnetwork.org",
+		},
+	}
+	service, err := defaultIMSServiceForStart(StartRequest{Prepared: &prepared}, &prepared, &swu.Config{}, swu.NewSession(&swu.Config{}, zap.NewNop()))
+	if service != nil || !errors.Is(err, wantErr) {
+		t.Fatalf("service=%v err=%v want %v", service, err, wantErr)
 	}
 }
 
@@ -320,8 +365,8 @@ func TestStartDoesNotWaitForIMSRegisterAndMarksReadyOnEvent(t *testing.T) {
 	}
 	started := make(chan struct{})
 	release := make(chan struct{})
-	newIMSServiceForStart = func(req StartRequest, _ *identity.PreparedSession, _ *swu.Config, _ *swu.Session) messaging.Service {
-		return &runtimeHostIMSReadyTestService{dispatch: req.Dispatch, started: started, release: release}
+	newIMSServiceForStart = func(req StartRequest, _ *identity.PreparedSession, _ *swu.Config, _ *swu.Session) (messaging.Service, error) {
+		return &runtimeHostIMSReadyTestService{dispatch: req.Dispatch, started: started, release: release}, nil
 	}
 
 	prepared := identity.PreparedSession{

@@ -2,10 +2,9 @@ package ipsec3gpp
 
 import (
 	"bytes"
-	"context"
+	"encoding/binary"
 	"net"
 	"testing"
-	"time"
 )
 
 func TestTransportTransformOutboundInboundUDP(t *testing.T) {
@@ -146,283 +145,61 @@ func TestTransportNullEncryptionMD5(t *testing.T) {
 	}
 }
 
-func TestPacketConnRoundTripOverEndpoint(t *testing.T) {
-	clientEndpoint, serverEndpoint := newMemoryEndpointPair()
-	clientPolicy := testIPSec3GPPPolicy(t, "192.0.2.10", 5060, "198.51.100.20", 5070, 0x22222222, 0x11111111, "hmac-sha-1-96", "aes-cbc")
-	serverPolicy := testIPSec3GPPPolicy(t, "198.51.100.20", 5070, "192.0.2.10", 5060, 0x11111111, 0x22222222, "hmac-sha-1-96", "aes-cbc")
-	clientTransport, err := NewTransport(clientPolicy)
-	if err != nil {
-		t.Fatalf("NewTransport client: %v", err)
-	}
-	serverTransport, err := NewTransport(serverPolicy)
-	if err != nil {
-		t.Fatalf("NewTransport server: %v", err)
-	}
-	clientConn, err := NewPacketConn(PacketConnConfig{
-		Endpoint:   clientEndpoint,
-		LocalIP:    net.ParseIP("192.0.2.10"),
-		LocalPort:  5060,
-		RemoteIP:   net.ParseIP("198.51.100.20"),
-		RemotePort: 5070,
-		Transport:  clientTransport,
-	})
-	if err != nil {
-		t.Fatalf("NewPacketConn client: %v", err)
-	}
-	serverConn, err := NewPacketConn(PacketConnConfig{
-		Endpoint:   serverEndpoint,
-		LocalIP:    net.ParseIP("198.51.100.20"),
-		LocalPort:  5070,
-		RemoteIP:   net.ParseIP("192.0.2.10"),
-		RemotePort: 5060,
-		Transport:  serverTransport,
-	})
-	if err != nil {
-		t.Fatalf("NewPacketConn server: %v", err)
-	}
-	defer clientConn.Close()
-	defer serverConn.Close()
-
-	if err := serverConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatalf("server SetReadDeadline: %v", err)
-	}
-	if _, err := clientConn.WriteTo([]byte("REGISTER"), &net.UDPAddr{IP: net.ParseIP("198.51.100.20"), Port: 5070}); err != nil {
-		t.Fatalf("client WriteTo: %v", err)
-	}
-	buf := make([]byte, 1024)
-	n, addr, err := serverConn.ReadFrom(buf)
-	if err != nil {
-		t.Fatalf("server ReadFrom: %v", err)
-	}
-	if string(buf[:n]) != "REGISTER" {
-		t.Fatalf("server payload=%q", string(buf[:n]))
-	}
-	if got := addr.(*net.UDPAddr); got.Port != 5060 || !got.IP.Equal(net.ParseIP("192.0.2.10")) {
-		t.Fatalf("server source=%v", got)
-	}
-
-	if err := clientConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatalf("client SetReadDeadline: %v", err)
-	}
-	if _, err := serverConn.WriteTo([]byte("SIP/2.0 200 OK"), addr); err != nil {
-		t.Fatalf("server WriteTo: %v", err)
-	}
-	n, addr, err = clientConn.ReadFrom(buf)
-	if err != nil {
-		t.Fatalf("client ReadFrom: %v", err)
-	}
-	if string(buf[:n]) != "SIP/2.0 200 OK" {
-		t.Fatalf("client payload=%q", string(buf[:n]))
-	}
-	if got := addr.(*net.UDPAddr); got.Port != 5070 || !got.IP.Equal(net.ParseIP("198.51.100.20")) {
-		t.Fatalf("client source=%v", got)
-	}
-}
-
-func TestPacketConnFragmentsLargeIPv4UDPWrite(t *testing.T) {
-	clientEndpoint, serverEndpoint := newMemoryEndpointPair()
-	clientPolicy := testIPSec3GPPPolicy(t, "192.0.2.10", 5060, "198.51.100.20", 5070, 0x22222222, 0x11111111, "hmac-sha-1-96", "aes-cbc")
-	serverPolicy := testIPSec3GPPPolicy(t, "198.51.100.20", 5070, "192.0.2.10", 5060, 0x11111111, 0x22222222, "hmac-sha-1-96", "aes-cbc")
-	clientTransport, err := NewTransport(clientPolicy)
-	if err != nil {
-		t.Fatalf("NewTransport client: %v", err)
-	}
-	serverTransport, err := NewTransport(serverPolicy)
-	if err != nil {
-		t.Fatalf("NewTransport server: %v", err)
-	}
-	clientConn, err := NewPacketConn(PacketConnConfig{
-		Endpoint:   clientEndpoint,
-		LocalIP:    net.ParseIP("192.0.2.10"),
-		LocalPort:  5060,
-		RemoteIP:   net.ParseIP("198.51.100.20"),
-		RemotePort: 5070,
-		Transport:  clientTransport,
-	})
-	if err != nil {
-		t.Fatalf("NewPacketConn client: %v", err)
-	}
-	serverConn, err := NewPacketConn(PacketConnConfig{
-		Endpoint:   serverEndpoint,
-		LocalIP:    net.ParseIP("198.51.100.20"),
-		LocalPort:  5070,
-		RemoteIP:   net.ParseIP("192.0.2.10"),
-		RemotePort: 5060,
-		Transport:  serverTransport,
-	})
-	if err != nil {
-		t.Fatalf("NewPacketConn server: %v", err)
-	}
-	defer clientConn.Close()
-	defer serverConn.Close()
-
-	payload := bytes.Repeat([]byte("R"), 3000)
-	if _, err := clientConn.WriteTo(payload, &net.UDPAddr{IP: net.ParseIP("198.51.100.20"), Port: 5070}); err != nil {
-		t.Fatalf("client WriteTo: %v", err)
-	}
-	if got := len(serverEndpoint.in); got < 2 {
-		t.Fatalf("fragment count = %d, want multiple endpoint packets", got)
-	}
-	if err := serverConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatalf("server SetReadDeadline: %v", err)
-	}
-	buf := make([]byte, len(payload)+128)
-	n, addr, err := serverConn.ReadFrom(buf)
-	if err != nil {
-		t.Fatalf("server ReadFrom: %v", err)
-	}
-	if !bytes.Equal(buf[:n], payload) {
-		t.Fatalf("reassembled payload mismatch len=%d want=%d", n, len(payload))
-	}
-	if got := addr.(*net.UDPAddr); got.Port != 5060 || !got.IP.Equal(net.ParseIP("192.0.2.10")) {
-		t.Fatalf("server source=%v", got)
-	}
-}
-
-func TestPacketConnFragmentsLargeIPv6UDPWrite(t *testing.T) {
-	clientEndpoint, serverEndpoint := newMemoryEndpointPair()
-	clientPolicy := testIPSec3GPPPolicy(t, "2001:db8::10", 5060, "2001:db8::20", 5070, 0x22222222, 0x11111111, "hmac-sha-1-96", "aes-cbc")
-	serverPolicy := testIPSec3GPPPolicy(t, "2001:db8::20", 5070, "2001:db8::10", 5060, 0x11111111, 0x22222222, "hmac-sha-1-96", "aes-cbc")
-	clientTransport, err := NewTransport(clientPolicy)
-	if err != nil {
-		t.Fatalf("NewTransport client: %v", err)
-	}
-	serverTransport, err := NewTransport(serverPolicy)
-	if err != nil {
-		t.Fatalf("NewTransport server: %v", err)
-	}
-	clientConn, err := NewPacketConn(PacketConnConfig{
-		Endpoint:   clientEndpoint,
-		LocalIP:    net.ParseIP("2001:db8::10"),
-		LocalPort:  5060,
-		RemoteIP:   net.ParseIP("2001:db8::20"),
-		RemotePort: 5070,
-		Transport:  clientTransport,
-	})
-	if err != nil {
-		t.Fatalf("NewPacketConn client: %v", err)
-	}
-	serverConn, err := NewPacketConn(PacketConnConfig{
-		Endpoint:   serverEndpoint,
-		LocalIP:    net.ParseIP("2001:db8::20"),
-		LocalPort:  5070,
-		RemoteIP:   net.ParseIP("2001:db8::10"),
-		RemotePort: 5060,
-		Transport:  serverTransport,
-	})
-	if err != nil {
-		t.Fatalf("NewPacketConn server: %v", err)
-	}
-	defer clientConn.Close()
-	defer serverConn.Close()
-
-	payload := bytes.Repeat([]byte("V"), 3000)
-	if _, err := clientConn.WriteTo(payload, &net.UDPAddr{IP: net.ParseIP("2001:db8::20"), Port: 5070}); err != nil {
-		t.Fatalf("client WriteTo: %v", err)
-	}
-	fragmentCount := len(serverEndpoint.in)
-	if fragmentCount < 2 {
-		t.Fatalf("fragment count = %d, want multiple endpoint packets", fragmentCount)
-	}
-	captured := make([][]byte, 0, fragmentCount)
-	for i := 0; i < fragmentCount; i++ {
-		packet := <-serverEndpoint.in
-		captured = append(captured, packet)
-		if len(packet) > defaultPacketConnMTU {
-			t.Fatalf("endpoint packet #%d len=%d, want <= %d", i+1, len(packet), defaultPacketConnMTU)
-		}
-		if len(packet) < 48 || packet[0]>>4 != 6 || packet[6] != ipv6FragmentNextHeader {
-			t.Fatalf("endpoint packet #%d is not IPv6 fragment: % X", i+1, packet[:min(len(packet), 64)])
-		}
-	}
-	for _, packet := range captured {
-		serverEndpoint.in <- packet
-	}
-	if err := serverConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatalf("server SetReadDeadline: %v", err)
-	}
-	buf := make([]byte, len(payload)+128)
-	n, addr, err := serverConn.ReadFrom(buf)
-	if err != nil {
-		t.Fatalf("server ReadFrom: %v", err)
-	}
-	if !bytes.Equal(buf[:n], payload) {
-		t.Fatalf("reassembled payload mismatch len=%d want=%d", n, len(payload))
-	}
-	if got := addr.(*net.UDPAddr); got.Port != 5060 || !got.IP.Equal(net.ParseIP("2001:db8::10")) {
-		t.Fatalf("server source=%v", got)
-	}
-}
-
 func testIPSec3GPPPolicy(t *testing.T, localIP string, localPort int, remoteIP string, remotePort int, outboundSPI uint32, inboundSPI uint32, authAlg string, encAlg string) Policy {
 	t.Helper()
-	policy, err := NewPolicy(PolicyConfig{
-		LocalIP:    net.ParseIP(localIP),
-		RemoteIP:   net.ParseIP(remoteIP),
-		LocalPort:  localPort,
-		RemotePort: remotePort,
-		ClientOffer: SecurityMechanism{
-			Alg:   authAlg,
-			EAlg:  encAlg,
-			Prot:  "esp",
-			Mode:  "trans",
-			SPIc:  inboundSPI,
-			PortC: localPort,
+	ck := []byte{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f}
+	ik := []byte{0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f}
+	return Policy{
+		LocalIP:     net.ParseIP(localIP),
+		RemoteIP:    net.ParseIP(remoteIP),
+		LocalPortC:  localPort,
+		LocalPortS:  localPort + 100,
+		RemotePortC: remotePort + 100,
+		RemotePortS: remotePort,
+		FlowC: FlowPolicy{
+			LocalPort: localPort, RemotePort: remotePort,
+			OutboundSPI: outboundSPI, InboundSPI: inboundSPI,
+			AuthAlg: authAlg, EncAlg: encAlg, CK: cloneBytes(ck), IK: cloneBytes(ik),
 		},
-		ServerOffer: SecurityMechanism{
-			Alg:   authAlg,
-			EAlg:  encAlg,
-			Prot:  "esp",
-			Mode:  "trans",
-			SPIc:  inboundSPI,
-			SPIs:  outboundSPI,
-			PortC: localPort,
-			PortS: remotePort,
+		FlowS: FlowPolicy{
+			LocalPort: localPort + 100, RemotePort: remotePort + 100,
+			OutboundSPI: outboundSPI + 1, InboundSPI: inboundSPI + 1,
+			AuthAlg: authAlg, EncAlg: encAlg, CK: cloneBytes(ck), IK: cloneBytes(ik),
 		},
-		CK:     []byte{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f},
-		IK:     []byte{0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f},
 		Replay: 32,
-	})
-	if err != nil {
-		t.Fatalf("NewPolicy: %v", err)
-	}
-	return policy
-}
-
-type memoryEndpoint struct {
-	in   chan []byte
-	peer *memoryEndpoint
-}
-
-func newMemoryEndpointPair() (*memoryEndpoint, *memoryEndpoint) {
-	a := &memoryEndpoint{in: make(chan []byte, 16)}
-	b := &memoryEndpoint{in: make(chan []byte, 16)}
-	a.peer = b
-	b.peer = a
-	return a, b
-}
-
-func (e *memoryEndpoint) WritePacket(ctx context.Context, packet []byte) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	out := cloneBytes(packet)
-	select {
-	case e.peer.in <- out:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
 	}
 }
 
-func (e *memoryEndpoint) ReadPacket(ctx context.Context) ([]byte, error) {
-	if ctx == nil {
-		ctx = context.Background()
+func buildUDPPacket(local, remote *net.UDPAddr, payload []byte) ([]byte, error) {
+	src := local.IP.To4()
+	dst := remote.IP.To4()
+	if src == nil || dst == nil {
+		return nil, &net.AddrError{Err: "test requires IPv4", Addr: local.String()}
 	}
-	select {
-	case packet := <-e.in:
-		return cloneBytes(packet), nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	packet := make([]byte, 20+8+len(payload))
+	packet[0] = 0x45
+	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
+	packet[8] = 64
+	packet[9] = ipProtoUDP
+	copy(packet[12:16], src)
+	copy(packet[16:20], dst)
+	binary.BigEndian.PutUint16(packet[20:22], uint16(local.Port))
+	binary.BigEndian.PutUint16(packet[22:24], uint16(remote.Port))
+	binary.BigEndian.PutUint16(packet[24:26], uint16(8+len(payload)))
+	copy(packet[28:], payload)
+	return packet, nil
+}
+
+func udpPayloadFromIPPacket(packet []byte) ([]byte, *net.UDPAddr, *net.UDPAddr, bool) {
+	info, err := parseIPPacket(packet)
+	if err != nil || info.nextHeader != ipProtoUDP || len(info.payload) < 8 {
+		return nil, nil, nil, false
 	}
+	length := int(binary.BigEndian.Uint16(info.payload[4:6]))
+	if length < 8 || length > len(info.payload) {
+		return nil, nil, nil, false
+	}
+	src := &net.UDPAddr{IP: info.srcIP, Port: int(binary.BigEndian.Uint16(info.payload[0:2]))}
+	dst := &net.UDPAddr{IP: info.dstIP, Port: int(binary.BigEndian.Uint16(info.payload[2:4]))}
+	return info.payload[8:length], src, dst, true
 }

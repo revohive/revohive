@@ -36,10 +36,8 @@ type SIPMessageConfig struct {
 	RegisterRouteMode         string
 	IncludePANIAuthenticated  bool
 	SecAgreeMode              string
-	StrictSecurityServerOffer bool
 	UsePlainDigestPlaceholder bool
 	SecurityClientMechanisms  []SecurityMechanism
-	SecurityClientFullParams  bool
 	SecurityClientSPI         uint32
 	SecurityClientSPIs        uint32
 	SecurityClientPort        int

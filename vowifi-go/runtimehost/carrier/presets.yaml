@@ -25,7 +25,6 @@ presets:
       id: att_310280
       supported_header: path,sec-agree,gruu
       include_pani_authenticated: true
-      strict_security_server_offer: true
       enable_initial_reject_fallback: true
       security_client_mechanisms:
         - alg: hmac-sha-1-96
@@ -59,7 +58,6 @@ presets:
       id: att_310280
       supported_header: path,sec-agree,gruu
       include_pani_authenticated: true
-      strict_security_server_offer: true
       enable_initial_reject_fallback: true
       security_client_mechanisms:
         - alg: hmac-sha-1-96
@@ -122,7 +120,6 @@ presets:
         - icsi_ref
         - sip_instance
       include_pani_authenticated: true
-      strict_security_server_offer: true
       enable_initial_reject_fallback: false
 
   - mcc: "454"
@@ -166,7 +163,6 @@ presets:
     ims_register_template:
       id: giffgaff
       include_pani_authenticated: true
-      strict_security_server_offer: true
       enable_initial_reject_fallback: false
       contact_param_order:
         - access_type
@@ -202,7 +198,6 @@ presets:
     ims_register_template:
       id: O2_de_26203_ios
       include_pani_authenticated: true
-      strict_security_server_offer: true
       enable_initial_reject_fallback: true
 
   - mcc: "262"
@@ -219,7 +214,6 @@ presets:
     ims_register_template:
       id: O2_de_26203
       include_pani_authenticated: true
-      strict_security_server_offer: true
       enable_initial_reject_fallback: true
 
   - mcc: "204"
@@ -236,7 +230,6 @@ presets:
       id: vodafone_nl_20404_ios
       enable_initial_reject_fallback: false
       include_pani_authenticated: true
-      strict_security_server_offer: true
       use_plain_digest_placeholder: false
 
   - mcc: "530"

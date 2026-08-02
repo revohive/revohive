@@ -1,131 +1,391 @@
 package imscore
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
+	swusim "github.com/iniwex5/vowifi-go/engine/sim"
+	"github.com/iniwex5/vowifi-go/internal/vowifi/ipsec3gpp"
+	imsnet "github.com/iniwex5/vowifi-go/internal/vowifi/netstack"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 )
 
-func TestServiceStartSIPUDPTransportReceivesInboundMESSAGE(t *testing.T) {
-	tx, err := NewSIPUDPTransport(SIPUDPTransportConfig{
-		UserAgent:  "vowifi-go-test",
-		LocalHost:  "127.0.0.1",
-		LocalPort:  0,
-		RemoteAddr: "127.0.0.1:9",
-		Timeout:    10 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("NewSIPUDPTransport: %v", err)
-	}
-	dispatch := &fakeDispatcher{}
-	svc := NewService(Config{
-		DeviceID:              "dev-1",
-		IMSI:                  "001010123456789",
-		Dispatch:              dispatch,
-		SIPTransport:          tx,
-		RegisterRetryInterval: time.Hour,
-		SIP: SIPMessageConfig{
-			Domain:    "ims.example",
-			LocalHost: "127.0.0.1",
-			Transport: "udp",
-		},
-		Now: func() time.Time { return time.Unix(600, 0) },
-	})
-	svc.registered.Store(true)
-	if err := svc.Start(context.Background()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() {
-		if err := svc.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-	}()
-
-	inboundAddr := tx.InboundAddr()
-	if inboundAddr == "" {
-		t.Fatal("inbound addr is empty")
-	}
-	serverAddr, err := net.ResolveUDPAddr("udp4", inboundAddr)
-	if err != nil {
-		t.Fatalf("ResolveUDPAddr(%q): %v", inboundAddr, err)
-	}
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("ListenPacket: %v", err)
-	}
-	defer conn.Close()
-	localAddr := conn.LocalAddr().(*net.UDPAddr)
-
-	deliver := buildDeliverTPDUForTest(t, "+15551230000", "receiver")
-	req := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x55, deliver, "+15551239999"), "receiver-call-1")
-	req.PrependHeader(&sip.ViaHeader{
-		ProtocolName:    "SIP",
-		ProtocolVersion: "2.0",
-		Transport:       "UDP",
-		Host:            "127.0.0.1",
-		Port:            localAddr.Port,
-		Params: func() sip.HeaderParams {
-			params := sip.NewParams()
-			params.Add("branch", "z9hG4bK-receiver-test")
-			params.Add("rport", "")
-			return params
-		}(),
-	})
-
-	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatalf("SetDeadline: %v", err)
-	}
-	if _, err := conn.WriteTo([]byte(req.String()), serverAddr); err != nil {
-		t.Fatalf("WriteTo: %v", err)
-	}
-	buf := make([]byte, 4096)
-	n, _, err := conn.ReadFrom(buf)
-	if err != nil {
-		t.Fatalf("ReadFrom response: %v", err)
-	}
-	if got := string(buf[:n]); !strings.Contains(got, "SIP/2.0 200 OK") {
-		t.Fatalf("response:\n%s", got)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		events := dispatch.snapshot()
-		if len(events) >= 2 {
-			if events[0].Type() != eventhost.EventTypeSMSReady || events[1].Type() != eventhost.EventTypeSMSReceived {
-				t.Fatalf("events=%+v", events)
-			}
-			received := events[1].(eventhost.SMSReceived)
-			if received.Sender != "+15551230000" || received.Content != "receiver" {
-				t.Fatalf("received=%+v", received)
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for inbound SMS events: %+v", dispatch.snapshot())
+type sipRegisterObservation struct {
+	transport string
+	source    string
+	wire      string
 }
 
-func TestSIPUDPTransportListenHostUsesWildcardForTunnelAddresses(t *testing.T) {
+func TestSIPNetworkTransportRejectsIncompleteConfiguration(t *testing.T) {
+	endpoint, _ := newSIPMemoryEndpointPair()
 	tests := []struct {
 		name string
-		host string
-		want string
+		cfg  SIPNetworkTransportConfig
 	}{
-		{name: "loopback", host: "127.0.0.1", want: "127.0.0.1"},
-		{name: "unspecified", host: "0.0.0.0", want: "0.0.0.0"},
-		{name: "ipv4-tunnel", host: "192.0.2.10", want: "0.0.0.0"},
-		{name: "ipv6-tunnel", host: "2001:db8::10", want: "::"},
+		{
+			name: "missing endpoint",
+			cfg: SIPNetworkTransportConfig{
+				LocalHost: "192.0.2.10", LocalPort: 53520, RemoteAddr: "198.51.100.20:5060",
+			},
+		},
+		{
+			name: "missing user agent",
+			cfg: SIPNetworkTransportConfig{
+				InnerPacketEndpoint: endpoint, LocalHost: "192.0.2.10", LocalPort: 53520, RemoteAddr: "198.51.100.20:5060",
+			},
+		},
+		{
+			name: "missing local IP",
+			cfg: SIPNetworkTransportConfig{
+				UserAgent: "test", InnerPacketEndpoint: endpoint, LocalPort: 53520, RemoteAddr: "198.51.100.20:5060",
+			},
+		},
+		{
+			name: "missing local port",
+			cfg: SIPNetworkTransportConfig{
+				UserAgent: "test", InnerPacketEndpoint: endpoint, LocalHost: "192.0.2.10", RemoteAddr: "198.51.100.20:5060",
+			},
+		},
+		{
+			name: "missing remote port",
+			cfg: SIPNetworkTransportConfig{
+				UserAgent: "test", InnerPacketEndpoint: endpoint, LocalHost: "192.0.2.10", LocalPort: 53520, RemoteAddr: "198.51.100.20",
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := listenHost(tc.host); got != tc.want {
-				t.Fatalf("listenHost(%q)=%q want %q", tc.host, got, tc.want)
+			if tx, err := NewSIPNetworkTransport(tc.cfg); err == nil {
+				_ = tx.Close()
+				t.Fatal("NewSIPNetworkTransport unexpectedly succeeded")
 			}
 		})
+	}
+}
+
+func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *testing.T) {
+	clientEndpoint, serverEndpoint := newSIPMemoryEndpointPair()
+	clientIP := net.ParseIP("2001:db8::10")
+	serverIP := net.ParseIP("2001:db8::20")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	serverNetwork, err := imsnet.NewNetwork(ctx, imsnet.Config{Endpoint: serverEndpoint, LocalIPv6: serverIP})
+	if err != nil {
+		t.Fatalf("NewNetwork server: %v", err)
+	}
+	defer serverNetwork.Close()
+	clientPolicy, serverPolicy := sipTestIPSecPolicies(clientIP, serverIP)
+	removeServerPolicy, err := serverNetwork.InstallIPSec3GPP(ctx, serverPolicy)
+	if err != nil {
+		t.Fatalf("InstallIPSec3GPP server: %v", err)
+	}
+	defer removeServerPolicy()
+
+	serverUA, err := sipgo.NewUA(
+		sipgo.WithUserAgent("pcscf-test"),
+		sipgo.WithUserAgentHostname(serverIP.String()),
+	)
+	if err != nil {
+		t.Fatalf("NewUA server: %v", err)
+	}
+	defer serverUA.Close()
+	server, err := sipgo.NewServer(serverUA)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	nonceBytes := make([]byte, 32)
+	for i := range nonceBytes {
+		nonceBytes[i] = byte(i)
+	}
+	nonce := base64.StdEncoding.EncodeToString(nonceBytes)
+	securityServer := "ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=18878377; spi-s=18878376; port-c=32909; port-s=6000"
+	registers := make(chan sipRegisterObservation, 2)
+	rpAcks := make(chan string, 1)
+	responseErrors := make(chan error, 2)
+	server.OnRegister(func(req *sip.Request, tx sip.ServerTransaction) {
+		registers <- sipRegisterObservation{transport: req.Transport(), source: req.Source(), wire: req.String()}
+		var res *sip.Response
+		if strings.EqualFold(req.Transport(), "udp") {
+			res = sip.NewResponseFromRequest(req, sip.StatusUnauthorized, "Unauthorized", nil)
+			res.AppendHeader(sip.NewHeader("WWW-Authenticate", `Digest realm="ims.example", nonce="`+nonce+`", algorithm=AKAv1-MD5`))
+			res.AppendHeader(sip.NewHeader("Security-Server", securityServer))
+		} else {
+			res = sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
+			res.AppendHeader(sip.NewHeader("Expires", "600"))
+		}
+		if err := tx.Respond(res); err != nil {
+			responseErrors <- err
+		}
+	})
+	server.OnMessage(func(req *sip.Request, tx sip.ServerTransaction) {
+		rpAcks <- req.String()
+		if err := tx.Respond(sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)); err != nil {
+			responseErrors <- err
+		}
+	})
+
+	serverUDP, err := serverNetwork.ListenPacket(ctx, "udp6", &net.UDPAddr{IP: serverIP, Port: 5060})
+	if err != nil {
+		t.Fatalf("server ListenPacket: %v", err)
+	}
+	defer serverUDP.Close()
+	serverUDPErr := make(chan error, 1)
+	go func() { serverUDPErr <- server.ServeUDP(serverUDP) }()
+	if err := waitForSIPConnection(ctx, serverUA, "udp", serverUDP.LocalAddr().String(), serverUDPErr); err != nil {
+		t.Fatalf("server UDP ready: %v", err)
+	}
+	serverTCP, err := serverNetwork.ListenTCP(ctx, &net.TCPAddr{IP: serverIP, Port: 6000})
+	if err != nil {
+		t.Fatalf("server ListenTCP: %v", err)
+	}
+	serverTCP = &observedListener{Listener: serverTCP}
+	defer serverTCP.Close()
+	go func() { _ = server.ServeTCP(serverTCP) }()
+
+	tx, err := NewSIPNetworkTransport(SIPNetworkTransportConfig{
+		UserAgent:           "vowifi-go-test",
+		LocalHost:           clientIP.String(),
+		LocalPort:           53520,
+		RemoteAddr:          net.JoinHostPort(serverIP.String(), "5060"),
+		Timeout:             2 * time.Second,
+		InnerPacketEndpoint: clientEndpoint,
+	})
+	if err != nil {
+		t.Fatalf("NewSIPNetworkTransport: %v", err)
+	}
+	dispatch := &fakeDispatcher{}
+	svc := NewService(Config{
+		DeviceID:           "dev-1",
+		IMSI:               "001010123456789",
+		Dispatch:           dispatch,
+		SIPTransport:       tx,
+		IPSec3GPPInstaller: tx,
+		SIM: &fakeAKAProvider{res: swusim.AKAResult{
+			RES: []byte{0x11, 0x22, 0x33, 0x44},
+			CK:  bytes.Repeat([]byte{0xa1}, 16),
+			IK:  bytes.Repeat([]byte{0xb2}, 16),
+		}},
+		SIP: SIPMessageConfig{
+			Domain:              "ims.example",
+			PrivateIdentity:     "001010123456789@ims.example",
+			PublicIdentity:      "sip:001010123456789@ims.example",
+			LocalHost:           clientIP.String(),
+			LocalPort:           53520,
+			RemoteAddr:          net.JoinHostPort(serverIP.String(), "5060"),
+			Transport:           "udp",
+			SecAgreeMode:        "required",
+			SecurityClientSPI:   2598682164,
+			SecurityClientSPIs:  4014258191,
+			SecurityClientPort:  50961,
+			SecurityClientPortS: 50366,
+			SecurityClientMechanisms: []SecurityMechanism{{
+				Alg: "hmac-sha-1-96", EAlg: "aes-cbc", Prot: "esp", Mode: "trans",
+			}},
+		},
+		Now: func() time.Time { return time.Unix(600, 0) },
+	})
+	tx.SetInboundMESSAGEHandler(svc.handleInboundMESSAGEFromTransport)
+	if err := tx.StartInbound(ctx); err != nil {
+		t.Fatalf("StartInbound: %v", err)
+	}
+	defer svc.Close()
+
+	if err := svc.Register(ctx); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if !svc.IsRegistered() || !svc.IPSec3GPPInstalled() {
+		t.Fatalf("registered=%t ipsec=%t", svc.IsRegistered(), svc.IPSec3GPPInstalled())
+	}
+	first := receiveRegisterObservation(t, ctx, registers)
+	second := receiveRegisterObservation(t, ctx, registers)
+	if !strings.EqualFold(first.transport, "udp") || sourcePort(t, first.source) != 53520 {
+		t.Fatalf("initial REGISTER transport=%q source=%q", first.transport, first.source)
+	}
+	for _, want := range []string{
+		"SIP/2.0/UDP [2001:db8::10]:53520",
+		"[2001:db8::10]:50366;transport=udp",
+		"Security-Client: ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=2598682164; spi-s=4014258191; port-c=50961; port-s=50366",
+	} {
+		if !strings.Contains(first.wire, want) {
+			t.Fatalf("initial REGISTER missing %q:\n%s", want, first.wire)
+		}
+	}
+	if !strings.EqualFold(second.transport, "tcp") || sourcePort(t, second.source) != clientPolicy.FlowC.LocalPort {
+		t.Fatalf("authenticated REGISTER transport=%q source=%q", second.transport, second.source)
+	}
+	for _, want := range []string{
+		"SIP/2.0/TCP [2001:db8::10]:53520",
+		"[2001:db8::10]:50366;transport=tcp",
+		"Security-Verify: " + securityServer,
+	} {
+		if !strings.Contains(second.wire, want) {
+			t.Fatalf("authenticated REGISTER missing %q:\n%s", want, second.wire)
+		}
+	}
+	if port := sourcePort(t, tx.InboundAddr()); port != clientPolicy.FlowS.LocalPort {
+		t.Fatalf("protected inbound addr=%q", tx.InboundAddr())
+	}
+	select {
+	case err := <-responseErrors:
+		t.Fatalf("P-CSCF response: %v", err)
+	default:
+	}
+
+	reverseConn, err := serverNetwork.DialContext(ctx, "tcp6",
+		&net.TCPAddr{IP: serverIP, Port: serverPolicy.FlowS.LocalPort},
+		&net.TCPAddr{IP: clientIP, Port: clientPolicy.FlowS.LocalPort},
+	)
+	if err != nil {
+		t.Fatalf("dial protected inbound flow: %v", err)
+	}
+	defer reverseConn.Close()
+	deliver := buildDeliverTPDUForTest(t, "+15551230000", "receiver")
+	inbound := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x55, deliver, "+15551239999"), "receiver-call-1")
+	inbound.SetTransport("TCP")
+	inbound.PrependHeader(&sip.ViaHeader{
+		ProtocolName: "SIP", ProtocolVersion: "2.0", Transport: "TCP",
+		Host: serverIP.String(), Port: serverPolicy.FlowS.LocalPort,
+		Params: func() sip.HeaderParams {
+			params := sip.NewParams()
+			params.Add("branch", "z9hG4bK-protected-inbound")
+			return params
+		}(),
+	})
+	if err := reverseConn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("reverse SetDeadline: %v", err)
+	}
+	if _, err := reverseConn.Write([]byte(inbound.String())); err != nil {
+		t.Fatalf("write protected inbound MESSAGE: %v", err)
+	}
+	response := make([]byte, 4096)
+	n, err := reverseConn.Read(response)
+	if err != nil {
+		t.Fatalf("read protected inbound response: %v", err)
+	}
+	if !strings.Contains(string(response[:n]), "SIP/2.0 200 OK") {
+		t.Fatalf("protected inbound response:\n%s", response[:n])
+	}
+	waitForSMSReceived(t, dispatch, "+15551230000", "receiver")
+	select {
+	case ack := <-rpAcks:
+		if !strings.Contains(ack, "Content-Type: "+smsContentType) {
+			t.Fatalf("RP-ACK MESSAGE:\n%s", ack)
+		}
+	case <-ctx.Done():
+		t.Fatalf("RP-ACK timeout: %v", ctx.Err())
+	}
+
+	stats := tx.NetworkStats()
+	if stats.OutboundPackets == 0 || stats.InboundPackets == 0 || stats.OutboundErrors != 0 || stats.InboundErrors != 0 {
+		t.Fatalf("client network stats=%+v", stats)
+	}
+}
+
+func receiveRegisterObservation(t *testing.T, ctx context.Context, observations <-chan sipRegisterObservation) sipRegisterObservation {
+	t.Helper()
+	select {
+	case observation := <-observations:
+		return observation
+	case <-ctx.Done():
+		t.Fatalf("REGISTER observation timeout: %v", ctx.Err())
+		return sipRegisterObservation{}
+	}
+}
+
+func sourcePort(t *testing.T, raw string) int {
+	t.Helper()
+	_, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", raw, err)
+	}
+	var parsed int
+	if _, err := fmt.Sscan(port, &parsed); err != nil {
+		t.Fatalf("parse port %q: %v", port, err)
+	}
+	return parsed
+}
+
+func waitForSMSReceived(t *testing.T, dispatch *fakeDispatcher, sender, content string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, event := range dispatch.snapshot() {
+			received, ok := event.(eventhost.SMSReceived)
+			if ok && received.Sender == sender && received.Content == content {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("SMSReceived not dispatched: %+v", dispatch.snapshot())
+}
+
+func sipTestIPSecPolicies(clientIP, serverIP net.IP) (ipsec3gpp.Policy, ipsec3gpp.Policy) {
+	ck := bytes.Repeat([]byte{0xa1}, 16)
+	ik := bytes.Repeat([]byte{0xb2}, 16)
+	flow := func(localPort, remotePort int, outboundSPI, inboundSPI uint32) ipsec3gpp.FlowPolicy {
+		return ipsec3gpp.FlowPolicy{
+			LocalPort: localPort, RemotePort: remotePort,
+			OutboundSPI: outboundSPI, InboundSPI: inboundSPI,
+			AuthAlg: "hmac-sha-1-96", EncAlg: "aes-cbc",
+			CK: append([]byte(nil), ck...), IK: append([]byte(nil), ik...),
+		}
+	}
+	client := ipsec3gpp.Policy{
+		LocalIP: clientIP, RemoteIP: serverIP,
+		LocalPortC: 50961, LocalPortS: 50366, RemotePortC: 32909, RemotePortS: 6000,
+		FlowC:  flow(50961, 6000, 18878376, 2598682164),
+		FlowS:  flow(50366, 32909, 18878377, 4014258191),
+		Replay: 32,
+	}
+	server := ipsec3gpp.Policy{
+		LocalIP: serverIP, RemoteIP: clientIP,
+		LocalPortC: 6000, LocalPortS: 32909, RemotePortC: 50366, RemotePortS: 50961,
+		FlowC:  flow(6000, 50961, 2598682164, 18878376),
+		FlowS:  flow(32909, 50366, 4014258191, 18878377),
+		Replay: 32,
+	}
+	return client, server
+}
+
+type sipMemoryEndpoint struct {
+	in   chan []byte
+	peer *sipMemoryEndpoint
+}
+
+func newSIPMemoryEndpointPair() (*sipMemoryEndpoint, *sipMemoryEndpoint) {
+	a := &sipMemoryEndpoint{in: make(chan []byte, 256)}
+	b := &sipMemoryEndpoint{in: make(chan []byte, 256)}
+	a.peer = b
+	b.peer = a
+	return a, b
+}
+
+func (e *sipMemoryEndpoint) WritePacket(ctx context.Context, packet []byte) error {
+	out := append([]byte(nil), packet...)
+	select {
+	case e.peer.in <- out:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *sipMemoryEndpoint) ReadPacket(ctx context.Context) ([]byte, error) {
+	select {
+	case packet := <-e.in:
+		return append([]byte(nil), packet...), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }

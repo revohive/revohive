@@ -48,11 +48,11 @@ func (s *Service) securityClientHeaderValue() string {
 		mech.PortC = s.securityClientPort
 		mech.PortS = s.securityClientPortS
 		s.securityClient[i] = mech
-		if v := securityClientMechanismHeaderValue(mech, s.securityClientFullParams); v != "" {
+		if v := securityClientMechanismHeaderValue(mech); v != "" {
 			parts = append(parts, v)
 		}
 	}
-	s.securityClientHeader = strings.Join(parts, ", ")
+	s.securityClientHeader = strings.Join(parts, ",")
 	return s.securityClientHeader
 }
 
@@ -63,24 +63,20 @@ func (s *Service) ensureSecurityClientParameters() {
 	if s.securityClientSPI == 0 {
 		s.securityClientSPI = randomSecuritySPI()
 	}
-	if s.securityClientFullParams && s.securityClientSPIs == 0 {
+	if s.securityClientSPIs == 0 {
 		for s.securityClientSPIs == 0 || s.securityClientSPIs == s.securityClientSPI {
 			s.securityClientSPIs = randomSecuritySPI()
 		}
 	}
 	if s.securityClientPort <= 0 {
-		if s.securityClientFullParams {
-			s.securityClientPort = randomSecurityPort(0)
-		} else {
-			s.securityClientPort = registerContactPort(s.localPort)
-		}
+		s.securityClientPort = randomSecurityPort(0)
 	}
-	if s.securityClientFullParams && s.securityClientPortS <= 0 {
+	if s.securityClientPortS <= 0 {
 		s.securityClientPortS = randomSecurityPort(s.securityClientPort)
 	}
 }
 
-func securityClientMechanismHeaderValue(mech SecurityMechanism, fullParams bool) string {
+func securityClientMechanismHeaderValue(mech SecurityMechanism) string {
 	var b strings.Builder
 	b.WriteString("ipsec-3gpp")
 	if alg := strings.TrimSpace(mech.Alg); alg != "" && !strings.EqualFold(alg, "null") {
@@ -91,19 +87,7 @@ func securityClientMechanismHeaderValue(mech SecurityMechanism, fullParams bool)
 		b.WriteString("; ealg=")
 		b.WriteString(ealg)
 	}
-	if prot := strings.TrimSpace(mech.Prot); prot != "" && !fullParams {
-		b.WriteString("; prot=")
-		b.WriteString(prot)
-	}
-	if mode := strings.TrimSpace(mech.Mode); mode != "" && !strings.EqualFold(mode, "trans") && !fullParams {
-		b.WriteString("; mod=")
-		b.WriteString(mode)
-	}
-	if fullParams {
-		b.WriteString(fmt.Sprintf("; spi-c=%d; spi-s=%d; port-c=%d; port-s=%d", mech.SPIc, mech.SPIs, mech.PortC, mech.PortS))
-	} else {
-		b.WriteString(fmt.Sprintf("; spi-c=%d; port-c=%d", mech.SPIc, mech.PortC))
-	}
+	b.WriteString(fmt.Sprintf("; spi-c=%d; spi-s=%d; port-c=%d; port-s=%d", mech.SPIc, mech.SPIs, mech.PortC, mech.PortS))
 	return b.String()
 }
 

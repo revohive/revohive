@@ -8,9 +8,16 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/iniwex5/vowifi-go/internal/vowifi/ipsec3gpp"
 )
+
+type sipPacketObservation struct {
+	Direction   string
+	Network     string
+	Source      string
+	Destination string
+	Payload     []byte
+	Timestamp   time.Time
+}
 
 type sipPlaintextLogger struct {
 	mu       sync.Mutex
@@ -58,7 +65,7 @@ func (l *sipPlaintextLogger) Close() error {
 	return err
 }
 
-func (l *sipPlaintextLogger) observe(observation ipsec3gpp.PacketObservation) {
+func (l *sipPlaintextLogger) observe(observation sipPacketObservation) {
 	if l == nil {
 		return
 	}

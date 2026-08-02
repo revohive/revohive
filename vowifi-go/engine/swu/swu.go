@@ -2160,7 +2160,7 @@ func (e *userspaceInnerPacketEndpoint) WritePacket(ctx context.Context, packet [
 	}
 	atomicAddUint64(&e.stats.outboundPackets, 1)
 	atomicStoreUint64(&e.stats.lastOutboundLen, uint64(len(packet)))
-	err := sendInnerPacketAsESP(ctx, e.session, packet)
+	err := e.session.SendESP(packet, innerPacketNextHeader(packet))
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			atomicAddUint64(&e.stats.saMisses, 1)
@@ -2392,7 +2392,7 @@ func (e *tunInnerPacketEndpoint) readTUN(ctx context.Context) {
 func (e *tunInnerPacketEndpoint) sendInnerPacket(packet []byte) error {
 	atomicAddUint64(&e.stats.outboundPackets, 1)
 	atomicStoreUint64(&e.stats.lastOutboundLen, uint64(len(packet)))
-	if err := sendInnerPacketAsESP(context.Background(), e.session, packet); err != nil {
+	if err := e.session.SendESP(packet, innerPacketNextHeader(packet)); err != nil {
 		if errors.Is(err, context.Canceled) {
 			atomicAddUint64(&e.stats.saMisses, 1)
 		} else {
@@ -2452,59 +2452,6 @@ func (e *tunInnerPacketEndpoint) handleOuterESP(packet []byte) {
 
 func (s *Session) encapsulateInnerPacket(packet []byte) ([]byte, error) {
 	return s.EncapsulateESP(packet, innerPacketNextHeader(packet))
-}
-
-func sendInnerPacketAsESP(ctx context.Context, s *Session, packet []byte) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	fragments, err := fragmentInnerPacketForESP(packet)
-	if err != nil {
-		return err
-	}
-	logInnerPacketFragmentsBeforeESP(s, packet, fragments)
-	for _, fragment := range fragments {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		if err := s.SendESP(fragment, innerPacketNextHeader(fragment)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func logInnerPacketFragmentsBeforeESP(s *Session, packet []byte, fragments [][]byte) {
-	if s == nil || s.logger == nil || len(fragments) <= 1 {
-		return
-	}
-	deviceID, sessionID := "", ""
-	if s.cfg != nil {
-		deviceID = s.cfg.DeviceID
-		sessionID = s.cfg.SessionID
-	}
-	lengths := make([]int, 0, len(fragments))
-	for _, fragment := range fragments {
-		lengths = append(lengths, len(fragment))
-	}
-	s.logger.Info("SWu 内层 IP 包分片后封装 ESP",
-		zap.String("trace_id", sessionID),
-		zap.String("device_id", deviceID),
-		zap.Int("inner_version", innerPacketVersion(packet)),
-		zap.Int("original_len", len(packet)),
-		zap.Int("fragment_count", len(fragments)),
-		zap.Int("mtu", defaultSWuInnerPacketMTU),
-		zap.Ints("fragment_lengths", lengths),
-	)
-}
-
-func innerPacketVersion(packet []byte) int {
-	if len(packet) == 0 {
-		return 0
-	}
-	return int(packet[0] >> 4)
 }
 
 func innerPacketNextHeader(packet []byte) byte {
