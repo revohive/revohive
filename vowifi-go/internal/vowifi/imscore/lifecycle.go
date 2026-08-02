@@ -39,8 +39,8 @@ func (s *Service) Start(ctx context.Context) error {
 	s.cancel = cancel
 	s.inboundCancel = inboundCancel
 	s.done = make(chan struct{})
-	if monitor, ok := s.sipTx.(sipServerFlowMonitor); ok {
-		monitor.SetServerFlowHandler(s.handleServerFlowState)
+	if monitor, ok := s.sipTx.(sipInboundTransportMonitor); ok {
+		monitor.SetInboundTransportHandler(s.handleInboundTransportState)
 	}
 	if inbound, ok := s.sipTx.(SIPInboundTransport); ok {
 		inbound.SetInboundHandler(sip.MESSAGE, s.handleInboundMESSAGEFromTransport)

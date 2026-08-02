@@ -19,9 +19,9 @@ const (
 	defaultSIPKeepaliveMaxInterval = 120 * time.Second
 )
 
-type sipServerFlowMonitor interface {
-	SetServerFlowHandler(func(bool, error))
-	ServerFlowReady() bool
+type sipInboundTransportMonitor interface {
+	SetInboundTransportHandler(func(bool, error))
+	InboundTransportReady() bool
 }
 
 type sipCRLFKeepaliveTransport interface {
@@ -214,18 +214,18 @@ func (s *Service) sipKeepaliveLoop(ctx context.Context) {
 	}
 }
 
-func (s *Service) handleServerFlowState(ready bool, err error) {
+func (s *Service) handleInboundTransportState(ready bool, err error) {
 	if s == nil || s.closing.Load() {
 		return
 	}
 	if ready {
 		if s.IsRegistered() {
-			s.notifySMSReady(context.Background(), "server_flow_accepted")
+			s.notifySMSReady(context.Background(), "inbound_transport_ready")
 		}
 		return
 	}
 	s.smsReady.Store(false)
-	s.TriggerFastReconnect("server_flow_closed")
+	s.TriggerFastReconnect("inbound_transport_failed")
 }
 
 func (s *Service) TriggerFastReconnect(reason string) {

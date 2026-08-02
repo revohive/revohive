@@ -431,11 +431,11 @@ func TestIMSRecoveryEventClearsRuntimeReadiness(t *testing.T) {
 	}
 	inst.applyIMSRuntimeEvent(context.Background(), eventhost.IMSRecoveryNeeded{
 		DevID:  "dev-1",
-		Reason: "server_flow_closed",
+		Reason: "inbound_transport_failed",
 		Time:   time.Now(),
 	})
 	state := inst.State()
-	if state.IMSReady || state.SMSReady || state.LastReason != "server_flow_closed" {
+	if state.IMSReady || state.SMSReady || state.LastReason != "inbound_transport_failed" {
 		t.Fatalf("state after recovery event=%+v", state)
 	}
 	if inst.obs["ims_ready"] != false || inst.obs["sms_ready"] != false {

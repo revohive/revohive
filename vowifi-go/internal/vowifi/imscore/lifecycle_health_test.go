@@ -35,6 +35,20 @@ func (t blockingSMSTransport) SendSMSRPData(ctx context.Context, _ OutboundSMSMe
 	return SMSPartResult{}, ctx.Err()
 }
 
+func TestSMSReceiverReadyRequiresSMSC(t *testing.T) {
+	svc := NewService(Config{
+		IMSI:         "001010123456789",
+		SMSTransport: blockingSMSTransport{started: make(chan struct{})},
+	})
+	if svc.smsReceiverReady() {
+		t.Fatal("SMS receiver became ready without an SMSC")
+	}
+	svc.smsc = "+15551239999"
+	if !svc.smsReceiverReady() {
+		t.Fatal("SMS receiver remained pending with an SMSC and transport")
+	}
+}
+
 func (t *healthTestSIPTransport) Do(ctx context.Context, req *sip.Request) (*sip.Response, error) {
 	t.mu.Lock()
 	if t.closed {
@@ -352,6 +366,31 @@ func TestNegotiatedCRLFKeepaliveFailureTriggersFastReconnect(t *testing.T) {
 	}
 	if err := svc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestInboundListenerFailureTriggersFastReconnect(t *testing.T) {
+	reconnect := make(chan string, 1)
+	svc := NewService(Config{
+		DeviceID: "dev-inbound-listener",
+		IMSI:     "001010123456789",
+		ReconnectHandler: func(reason string) {
+			reconnect <- reason
+		},
+	})
+	svc.registered.Store(true)
+	svc.smsReady.Store(true)
+	svc.handleInboundTransportState(false, errors.New("listener failed"))
+	select {
+	case reason := <-reconnect:
+		if reason != "inbound_transport_failed" {
+			t.Fatalf("reconnect reason=%q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("inbound listener failure did not trigger reconnect")
+	}
+	if svc.IsRegistered() || svc.smsReady.Load() {
+		t.Fatal("inbound listener failure did not clear readiness")
 	}
 }
 

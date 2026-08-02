@@ -500,7 +500,9 @@ func (s *Service) acceptREGISTER200(ctx context.Context, res *sip.Response) {
 			Time:  s.now(),
 		})
 	}
-	if s.smsReceiverReady() {
+	if strings.TrimSpace(s.smsc) == "" {
+		s.logSMSCapabilityPending("smsc_unavailable")
+	} else if s.smsReceiverReady() {
 		s.notifySMSReady(ctx, "inbound_transport_ready")
 	} else {
 		s.logSMSCapabilityPending("inbound_transport_pending")

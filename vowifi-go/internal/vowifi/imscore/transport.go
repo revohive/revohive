@@ -50,31 +50,33 @@ type SIPNetworkTransport struct {
 	timeout             time.Duration
 	sipDump             *sipPlaintextLogger
 
-	mu                 sync.RWMutex
-	installMu          sync.Mutex
-	activeClient       *sipgo.Client
-	activeRemoteAddr   string
-	activeNetwork      string
-	inboundHandlers    map[sip.RequestMethod]SIPInboundHandler
-	inboundAddr        string
-	started            bool
-	serveCancel        context.CancelFunc
-	bootstrapServeDone chan struct{}
-	protectedConn      net.Conn
-	protectedKeepalive *sipFramingConn
-	protectedFeedDone  chan struct{}
-	protectedServeDone chan struct{}
-	installCleanup     func() error
-	installed          bool
-	closed             bool
-	serverFlowHandler  func(bool, error)
-	serverFlowReady    bool
-	serverFlowID       uint64
-	serverFlowAccepted time.Time
-	serverFlowLastRead time.Time
-	serverFlowLastMsg  time.Time
-	serverFlowRemote   string
-	logger             *zap.Logger
+	mu                      sync.RWMutex
+	installMu               sync.Mutex
+	clientFlowMu            sync.Mutex
+	activeClient            *sipgo.Client
+	activeRemoteAddr        string
+	activeNetwork           string
+	inboundHandlers         map[sip.RequestMethod]SIPInboundHandler
+	inboundAddr             string
+	started                 bool
+	serveCancel             context.CancelFunc
+	bootstrapServeDone      chan struct{}
+	protectedFlow           *protectedClientFlow
+	protectedFlowID         uint64
+	protectedClientPort     int
+	protectedRemotePort     int
+	installCleanup          func() error
+	installed               bool
+	closed                  bool
+	inboundTransportHandler func(bool, error)
+	inboundTransportReady   bool
+	serverFlowActive        bool
+	serverFlowID            uint64
+	serverFlowAccepted      time.Time
+	serverFlowLastRead      time.Time
+	serverFlowLastMsg       time.Time
+	serverFlowRemote        string
+	logger                  *zap.Logger
 
 	closeOnce sync.Once
 	closeErr  error
@@ -194,14 +196,21 @@ func (t *SIPNetworkTransport) Do(ctx context.Context, req *sip.Request) (*sip.Re
 	if t == nil || req == nil {
 		return nil, ErrNoSIPTransport
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if t.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.timeout)
+		defer cancel()
+	}
 	t.mu.RLock()
-	client := t.activeClient
-	remoteAddr := t.activeRemoteAddr
 	network := t.activeNetwork
 	started := t.started
 	closed := t.closed
+	installed := t.installed
 	t.mu.RUnlock()
-	if closed || client == nil {
+	if closed {
 		return nil, net.ErrClosed
 	}
 	if !started {
@@ -210,13 +219,18 @@ func (t *SIPNetworkTransport) Do(ctx context.Context, req *sip.Request) (*sip.Re
 	if !strings.EqualFold(req.Transport(), network) {
 		return nil, fmt.Errorf("IMS SIP request transport %q does not match active %s path", req.Transport(), network)
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if installed && strings.EqualFold(network, "tcp") {
+		if err := t.ensureProtectedClientFlow(ctx); err != nil {
+			return nil, fmt.Errorf("IMS protected SIP client flow unavailable: %w", err)
+		}
 	}
-	if t.timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, t.timeout)
-		defer cancel()
+	t.mu.RLock()
+	client := t.activeClient
+	remoteAddr := t.activeRemoteAddr
+	closed = t.closed
+	t.mu.RUnlock()
+	if closed || client == nil {
+		return nil, net.ErrClosed
 	}
 	req.SetDestination(remoteAddr)
 	return client.Do(ctx, req)
@@ -322,12 +336,9 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 	if err != nil {
 		return nil, err
 	}
-	fail := func(err error, conn net.Conn, feed *singleConnListener, listener net.Listener) (func() error, error) {
-		if feed != nil {
-			_ = feed.Close()
-		}
-		if conn != nil {
-			_ = conn.Close()
+	fail := func(err error, flow *protectedClientFlow, listener net.Listener) (func() error, error) {
+		if flow != nil {
+			_ = flow.Close()
 		}
 		if listener != nil {
 			_ = listener.Close()
@@ -338,7 +349,7 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 
 	inboundListener, err := t.network.ListenTCPKeepalive(ctx, &net.TCPAddr{IP: t.localIP, Port: policy.FlowS.LocalPort}, sipTCPKeepalivePeriod)
 	if err != nil {
-		return fail(err, nil, nil, nil)
+		return fail(err, nil, nil)
 	}
 	var inboundObserver func(sipPacketObservation)
 	if t.sipDump != nil {
@@ -355,51 +366,26 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 		}
 	}()
 
-	protectedConn, err := t.network.DialContextKeepalive(ctx, tcpNetworkForIP(t.localIP),
-		&net.TCPAddr{IP: t.localIP, Port: policy.FlowC.LocalPort},
-		&net.TCPAddr{IP: t.remoteIP, Port: policy.FlowC.RemotePort},
-		sipTCPKeepalivePeriod,
-	)
+	protectedFlow, err := t.openProtectedClientFlow(ctx, policy.FlowC.LocalPort, policy.FlowC.RemotePort)
 	if err != nil {
-		return fail(err, nil, nil, inboundListener)
-	}
-	if t.sipDump != nil {
-		protectedConn = &observedConn{Conn: protectedConn, observer: t.sipDump.observe}
-	}
-	stableConn, err := wrapStableSIPConn(protectedConn)
-	if err != nil {
-		return fail(err, protectedConn, nil, inboundListener)
-	}
-	protectedConn = stableConn
-	feed := newSingleConnListener(protectedConn)
-	feedErrCh := make(chan error, 1)
-	feedDone := make(chan struct{})
-	go func() {
-		defer close(feedDone)
-		defer close(feedErrCh)
-		if err := t.server.ServeTCP(feed); err != nil {
-			feedErrCh <- err
-		}
-	}()
-	if err := waitForSIPConnection(ctx, t.ua, "tcp", protectedConn.LocalAddr().String(), feedErrCh); err != nil {
-		return fail(err, protectedConn, feed, inboundListener)
+		return fail(err, nil, inboundListener)
 	}
 	select {
 	case err, ok := <-inboundErrCh:
 		if !ok || err == nil {
 			err = errors.New("IMS SIP server TCP listener stopped during installation")
 		}
-		return fail(err, protectedConn, feed, inboundListener)
+		return fail(err, protectedFlow, inboundListener)
 	default:
 	}
 	protectedClient, err := sipgo.NewClient(t.ua,
 		sipgo.WithClientHostname(t.localIP.String()),
 		sipgo.WithClientPort(policy.FlowC.LocalPort),
-		sipgo.WithClientConnectionAddr(protectedConn.LocalAddr().String()),
+		sipgo.WithClientConnectionAddr(protectedFlow.conn.LocalAddr().String()),
 		sipgo.WithClientNAT(),
 	)
 	if err != nil {
-		return fail(err, protectedConn, feed, inboundListener)
+		return fail(err, protectedFlow, inboundListener)
 	}
 
 	protectedRemote := net.JoinHostPort(t.remoteIP.String(), fmt.Sprint(policy.FlowC.RemotePort))
@@ -407,41 +393,199 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 	var cleanupErr error
 	cleanup := func() error {
 		cleanupOnce.Do(func() {
+			t.clientFlowMu.Lock()
 			t.mu.Lock()
+			flow := t.protectedFlow
+			t.protectedFlow = nil
+			t.protectedClientPort = 0
+			t.protectedRemotePort = 0
 			t.activeClient = nil
 			t.activeRemoteAddr = ""
 			t.activeNetwork = ""
 			t.inboundAddr = ""
-			t.protectedKeepalive = nil
+			t.inboundTransportReady = false
+			t.serverFlowActive = false
+			t.installed = false
 			t.mu.Unlock()
-			_ = feed.Close()
+			if flow != nil {
+				cleanupErr = errors.Join(cleanupErr, flow.Close())
+			}
+			t.clientFlowMu.Unlock()
 			cleanupErr = errors.Join(cleanupErr, inboundListener.Close())
+			<-inboundDone
 			cleanupErr = errors.Join(cleanupErr, removeTransform())
 		})
 		return cleanupErr
 	}
 
 	t.mu.Lock()
-	if t.closed || t.installed {
+	if t.closed || t.installed || protectedFlow.Ended() {
+		flowEnded := protectedFlow.Ended()
 		t.mu.Unlock()
 		_ = cleanup()
-		_ = protectedConn.Close()
+		_ = protectedFlow.Close()
+		if flowEnded {
+			return nil, errors.New("IMS protected SIP client flow closed during installation")
+		}
 		return nil, net.ErrClosed
 	}
-	t.protectedConn = protectedConn
-	t.protectedKeepalive = stableConn
-	t.protectedFeedDone = feedDone
-	t.protectedServeDone = inboundDone
+	t.protectedFlow = protectedFlow
+	t.protectedClientPort = policy.FlowC.LocalPort
+	t.protectedRemotePort = policy.FlowC.RemotePort
 	t.activeClient = protectedClient
 	t.activeRemoteAddr = protectedRemote
 	t.activeNetwork = "tcp"
 	t.inboundAddr = inboundListener.Addr().String()
+	t.inboundTransportReady = true
 	t.installCleanup = cleanup
 	t.installed = true
+	handler := t.inboundTransportHandler
 	t.mu.Unlock()
-	go t.monitorTCPServe("server_flow_listener", inboundErrCh)
-	go t.monitorTCPServe("client_flow_reader", feedErrCh)
+	go t.monitorInboundListener(inboundErrCh)
+	if handler != nil {
+		handler(true, nil)
+	}
 	return cleanup, nil
+}
+
+func (t *SIPNetworkTransport) openProtectedClientFlow(ctx context.Context, localPort, remotePort int) (*protectedClientFlow, error) {
+	conn, err := t.network.DialContextKeepalive(ctx, tcpNetworkForIP(t.localIP),
+		&net.TCPAddr{IP: t.localIP, Port: localPort},
+		&net.TCPAddr{IP: t.remoteIP, Port: remotePort},
+		sipTCPKeepalivePeriod,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if t.sipDump != nil {
+		conn = &observedConn{Conn: conn, observer: t.sipDump.observe}
+	}
+	framed, err := wrapStableSIPConn(conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	t.mu.Lock()
+	t.protectedFlowID++
+	flowID := t.protectedFlowID
+	t.mu.Unlock()
+	flow := newProtectedClientFlow(flowID, framed, func(flow *protectedClientFlow, flowErr error) {
+		t.recordProtectedClientFlowEnd(flow, flowErr)
+	})
+	serveErr := make(chan error, 1)
+	go func() {
+		defer close(flow.serveDone)
+		defer close(serveErr)
+		if err := t.server.ServeTCP(flow.feed); err != nil {
+			serveErr <- err
+		}
+	}()
+	if err := waitForSIPConnection(ctx, t.ua, "tcp", flow.conn.LocalAddr().String(), serveErr); err != nil {
+		_ = flow.Close()
+		return nil, err
+	}
+	if flow.Ended() {
+		_ = flow.Close()
+		return nil, errors.New("IMS protected SIP client flow closed during setup")
+	}
+	t.logger.Info("IMS protected client TCP flow 已建立",
+		zap.Uint64("flow_id", flow.id),
+		zap.String("local", flow.conn.LocalAddr().String()),
+		zap.String("remote", flow.conn.RemoteAddr().String()),
+		zap.Duration("tcp_keepalive_period", sipTCPKeepalivePeriod),
+	)
+	return flow, nil
+}
+
+func (t *SIPNetworkTransport) ensureProtectedClientFlow(ctx context.Context) error {
+	t.mu.RLock()
+	flow := t.protectedFlow
+	installed := t.installed
+	closed := t.closed
+	t.mu.RUnlock()
+	if closed {
+		return net.ErrClosed
+	}
+	if !installed {
+		return errors.New("IMS SIP IPsec3GPP policy unavailable")
+	}
+	if flow != nil && !flow.Ended() {
+		return nil
+	}
+
+	t.clientFlowMu.Lock()
+	defer t.clientFlowMu.Unlock()
+	t.mu.RLock()
+	flow = t.protectedFlow
+	localPort := t.protectedClientPort
+	remotePort := t.protectedRemotePort
+	installed = t.installed
+	closed = t.closed
+	t.mu.RUnlock()
+	if closed {
+		return net.ErrClosed
+	}
+	if !installed || localPort == 0 || remotePort == 0 {
+		return errors.New("IMS SIP IPsec3GPP policy unavailable")
+	}
+	if flow != nil && !flow.Ended() {
+		return nil
+	}
+	if flow != nil {
+		_ = flow.Close()
+		if err := waitForSIPConnectionGone(ctx, t.ua, "tcp", flow.conn.LocalAddr().String()); err != nil {
+			return err
+		}
+	}
+
+	replacement, err := t.openProtectedClientFlow(ctx, localPort, remotePort)
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	if t.closed || !t.installed || replacement.Ended() {
+		flowEnded := replacement.Ended()
+		t.mu.Unlock()
+		_ = replacement.Close()
+		if flowEnded {
+			return errors.New("IMS replacement SIP client flow closed during setup")
+		}
+		return net.ErrClosed
+	}
+	t.protectedFlow = replacement
+	t.mu.Unlock()
+	t.logger.Info("IMS protected client TCP flow 已按需重建",
+		zap.Uint64("flow_id", replacement.id),
+		zap.String("local", replacement.conn.LocalAddr().String()),
+		zap.String("remote", replacement.conn.RemoteAddr().String()),
+	)
+	return nil
+}
+
+func (t *SIPNetworkTransport) recordProtectedClientFlowEnd(flow *protectedClientFlow, flowErr error) {
+	if t == nil || flow == nil {
+		return
+	}
+	t.mu.RLock()
+	current := t.protectedFlow == flow
+	closed := t.closed || !t.installed
+	t.mu.RUnlock()
+	if !current {
+		return
+	}
+	fields := []zap.Field{
+		zap.Uint64("flow_id", flow.id),
+		zap.String("local", flow.conn.LocalAddr().String()),
+		zap.String("remote", flow.conn.RemoteAddr().String()),
+	}
+	if flowErr != nil {
+		fields = append(fields, zap.Error(flowErr))
+	}
+	if closed {
+		t.logger.Info("IMS protected client TCP flow 已关闭", fields...)
+		return
+	}
+	t.logger.Info("IMS protected client TCP flow 已结束，将在下次 SIP 请求前按需重建", fields...)
 }
 
 // SendCRLFKeepalive sends an RFC 5626 double-CRLF ping on the protected
@@ -451,17 +595,17 @@ func (t *SIPNetworkTransport) SendCRLFKeepalive(ctx context.Context) error {
 		return ErrNoSIPTransport
 	}
 	t.mu.RLock()
-	conn := t.protectedKeepalive
+	flow := t.protectedFlow
 	closed := t.closed
 	installed := t.installed
 	t.mu.RUnlock()
 	if closed {
 		return net.ErrClosed
 	}
-	if !installed || conn == nil {
+	if !installed || flow == nil || flow.Ended() {
 		return errors.New("IMS protected SIP client flow unavailable")
 	}
-	return conn.SendCRLFKeepalive(ctx)
+	return flow.keepalive.SendCRLFKeepalive(ctx)
 }
 
 func (t *SIPNetworkTransport) NetworkStats() imsnet.BridgeStats {
@@ -471,26 +615,51 @@ func (t *SIPNetworkTransport) NetworkStats() imsnet.BridgeStats {
 	return t.network.Stats()
 }
 
-func (t *SIPNetworkTransport) SetServerFlowHandler(handler func(bool, error)) {
+// SetInboundTransportHandler observes protected listener readiness changes.
+func (t *SIPNetworkTransport) SetInboundTransportHandler(handler func(bool, error)) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
-	t.serverFlowHandler = handler
-	ready := t.serverFlowReady
+	t.inboundTransportHandler = handler
+	ready := t.inboundTransportReady && t.installed && !t.closed
 	t.mu.Unlock()
 	if ready && handler != nil {
 		handler(true, nil)
 	}
 }
 
-func (t *SIPNetworkTransport) ServerFlowReady() bool {
+// InboundTransportReady reports whether the protected server-port listener can
+// accept a new P-CSCF connection. It intentionally does not depend on whether
+// an accepted connection happens to be active at this instant.
+func (t *SIPNetworkTransport) InboundTransportReady() bool {
 	if t == nil {
 		return false
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.serverFlowReady && !t.closed
+	return t.inboundTransportReady && t.installed && !t.closed
+}
+
+// ServerFlowActive is connection-level telemetry, not registration health.
+func (t *SIPNetworkTransport) ServerFlowActive() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.serverFlowActive && t.inboundTransportReady && t.installed && !t.closed
+}
+
+// ClientFlowActive reports whether the current protected client connection is
+// usable. A false value is repaired on demand by the next SIP request.
+func (t *SIPNetworkTransport) ClientFlowActive() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.protectedFlow != nil && !t.protectedFlow.Ended() && !t.closed
 }
 
 func (t *SIPNetworkTransport) observeServerFlow(conn net.Conn) net.Conn {
@@ -509,12 +678,11 @@ func (t *SIPNetworkTransport) observeServerFlow(conn net.Conn) net.Conn {
 	t.mu.Lock()
 	t.serverFlowID++
 	flowID := t.serverFlowID
-	t.serverFlowReady = true
+	t.serverFlowActive = true
 	t.serverFlowAccepted = now
 	t.serverFlowLastRead = time.Time{}
 	t.serverFlowLastMsg = time.Time{}
 	t.serverFlowRemote = remote
-	handler := t.serverFlowHandler
 	t.mu.Unlock()
 	t.logger.Info("IMS server TCP flow 已建立",
 		zap.Uint64("flow_id", flowID),
@@ -522,9 +690,6 @@ func (t *SIPNetworkTransport) observeServerFlow(conn net.Conn) net.Conn {
 		zap.String("remote", remote),
 		zap.Duration("tcp_keepalive_period", sipTCPKeepalivePeriod),
 	)
-	if handler != nil {
-		handler(true, nil)
-	}
 	return &serverFlowConn{
 		Conn:   conn,
 		onRead: func(n int) { t.recordServerFlowRead(flowID, n) },
@@ -587,13 +752,12 @@ func (t *SIPNetworkTransport) recordServerFlowEnd(flowID uint64, flowErr error) 
 		t.mu.Unlock()
 		return
 	}
-	t.serverFlowReady = false
+	t.serverFlowActive = false
 	acceptedAt := t.serverFlowAccepted
 	lastRead := t.serverFlowLastRead
 	lastMessage := t.serverFlowLastMsg
 	remote := t.serverFlowRemote
 	closed := t.closed
-	handler := t.serverFlowHandler
 	t.mu.Unlock()
 	fields := []zap.Field{
 		zap.Uint64("flow_id", flowID),
@@ -610,35 +774,30 @@ func (t *SIPNetworkTransport) recordServerFlowEnd(flowID uint64, flowErr error) 
 		t.logger.Info("IMS server TCP flow 已关闭", fields...)
 		return
 	}
-	t.logger.Warn("IMS server TCP flow 异常关闭", fields...)
-	if handler != nil {
-		handler(false, flowErr)
-	}
+	t.logger.Info("IMS server TCP flow 已结束，listener 继续等待按需连接", fields...)
 }
 
-func (t *SIPNetworkTransport) monitorTCPServe(role string, errorsCh <-chan error) {
+func (t *SIPNetworkTransport) monitorInboundListener(errorsCh <-chan error) {
 	if t == nil || errorsCh == nil {
 		return
 	}
 	serveErr, ok := <-errorsCh
 	if !ok || serveErr == nil {
-		return
+		serveErr = errors.New("IMS SIP server TCP listener stopped")
 	}
 	t.mu.Lock()
-	closed := t.closed
-	if role == "server_flow_listener" {
-		t.serverFlowReady = false
-	}
-	handler := t.serverFlowHandler
+	expected := t.closed || !t.installed
+	t.inboundTransportReady = false
+	handler := t.inboundTransportHandler
 	t.mu.Unlock()
-	fields := []zap.Field{zap.String("role", role), zap.Error(serveErr)}
-	if closed {
-		t.logger.Info("IMS TCP serve loop 已停止", fields...)
+	fields := []zap.Field{zap.String("role", "inbound_listener"), zap.Error(serveErr)}
+	if expected {
+		t.logger.Info("IMS TCP inbound listener 已停止", fields...)
 		return
 	}
-	t.logger.Warn("IMS TCP serve loop 异常退出", fields...)
+	t.logger.Warn("IMS TCP inbound listener 异常退出", fields...)
 	if handler != nil {
-		handler(false, fmt.Errorf("%s: %w", role, serveErr))
+		handler(false, fmt.Errorf("inbound_listener: %w", serveErr))
 	}
 }
 
@@ -653,8 +812,6 @@ func (t *SIPNetworkTransport) Close() error {
 		cleanup := t.installCleanup
 		started := t.started
 		bootstrapDone := t.bootstrapServeDone
-		protectedFeedDone := t.protectedFeedDone
-		protectedServeDone := t.protectedServeDone
 		t.installCleanup = nil
 		t.mu.Unlock()
 		if cancel != nil {
@@ -666,17 +823,8 @@ func (t *SIPNetworkTransport) Close() error {
 		if t.bootstrapConn != nil {
 			t.closeErr = errors.Join(t.closeErr, t.bootstrapConn.Close())
 		}
-		if t.protectedConn != nil {
-			t.closeErr = errors.Join(t.closeErr, t.protectedConn.Close())
-		}
 		if started && bootstrapDone != nil {
 			<-bootstrapDone
-		}
-		if protectedFeedDone != nil {
-			<-protectedFeedDone
-		}
-		if protectedServeDone != nil {
-			<-protectedServeDone
 		}
 		if t.ua != nil {
 			t.closeErr = errors.Join(t.closeErr, t.ua.Close())
@@ -727,7 +875,8 @@ func waitForSIPConnection(ctx context.Context, ua *sipgo.UserAgent, network, add
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if _, err := ua.TransportLayer().GetConnection(network, addr); err == nil {
+		if conn, err := ua.TransportLayer().GetConnection(network, addr); err == nil {
+			conn.TryClose()
 			return nil
 		}
 		select {
@@ -739,6 +888,25 @@ func waitForSIPConnection(ctx context.Context, ua *sipgo.UserAgent, network, add
 		case <-ticker.C:
 		case <-readyCtx.Done():
 			return fmt.Errorf("IMS SIP %s transport did not become ready: %w", network, readyCtx.Err())
+		}
+	}
+}
+
+func waitForSIPConnectionGone(ctx context.Context, ua *sipgo.UserAgent, network, addr string) error {
+	readyCtx, cancel := context.WithTimeout(ctx, sipTransportReadyTimeout)
+	defer cancel()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		conn, err := ua.TransportLayer().GetConnection(network, addr)
+		if err != nil {
+			return nil
+		}
+		conn.TryClose()
+		select {
+		case <-ticker.C:
+		case <-readyCtx.Done():
+			return fmt.Errorf("IMS SIP %s transport connection did not close: %w", network, readyCtx.Err())
 		}
 	}
 }
@@ -779,6 +947,116 @@ func tcpNetworkForIP(ip net.IP) string {
 		return "tcp4"
 	}
 	return "tcp6"
+}
+
+type protectedClientFlow struct {
+	id        uint64
+	conn      net.Conn
+	keepalive *sipFramingConn
+	feed      *singleConnListener
+	serveDone chan struct{}
+	ended     chan struct{}
+	onEnd     func(*protectedClientFlow, error)
+
+	endOnce   sync.Once
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newProtectedClientFlow(id uint64, keepalive *sipFramingConn, onEnd func(*protectedClientFlow, error)) *protectedClientFlow {
+	flow := &protectedClientFlow{
+		id:        id,
+		keepalive: keepalive,
+		serveDone: make(chan struct{}),
+		ended:     make(chan struct{}),
+		onEnd:     onEnd,
+	}
+	flow.conn = &clientFlowConn{Conn: keepalive, onEnd: flow.finish}
+	flow.feed = newSingleConnListener(flow.conn)
+	return flow
+}
+
+func (f *protectedClientFlow) Ended() bool {
+	if f == nil {
+		return true
+	}
+	select {
+	case <-f.ended:
+		return true
+	default:
+		return false
+	}
+}
+
+func (f *protectedClientFlow) finish(err error) {
+	if f == nil {
+		return
+	}
+	f.endOnce.Do(func() {
+		close(f.ended)
+		_ = f.feed.Close()
+		if f.onEnd != nil {
+			f.onEnd(f, err)
+		}
+	})
+}
+
+func (f *protectedClientFlow) Close() error {
+	if f == nil {
+		return nil
+	}
+	f.closeOnce.Do(func() {
+		_ = f.feed.Close()
+		f.closeErr = f.conn.Close()
+		f.finish(f.closeErr)
+		<-f.serveDone
+	})
+	return f.closeErr
+}
+
+type clientFlowConn struct {
+	net.Conn
+	onEnd   func(error)
+	endOnce sync.Once
+}
+
+func (c *clientFlowConn) Read(buf []byte) (int, error) {
+	n, err := c.Conn.Read(buf)
+	if err != nil {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			c.finish(err)
+		}
+	}
+	return n, err
+}
+
+func (c *clientFlowConn) Write(buf []byte) (int, error) {
+	n, err := c.Conn.Write(buf)
+	if err != nil {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			c.finish(err)
+		}
+	}
+	return n, err
+}
+
+func (c *clientFlowConn) Close() error {
+	err := c.Conn.Close()
+	c.finish(err)
+	return err
+}
+
+func (c *clientFlowConn) finish(err error) {
+	if c == nil {
+		return
+	}
+	c.endOnce.Do(func() {
+		if c.onEnd != nil {
+			c.onEnd(err)
+		}
+	})
 }
 
 type singleConnListener struct {

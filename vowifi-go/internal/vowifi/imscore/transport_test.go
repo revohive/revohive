@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -72,27 +73,39 @@ func TestSIPNetworkTransportRejectsIncompleteConfiguration(t *testing.T) {
 	}
 }
 
-func TestServerFlowClosePublishesHealthFailure(t *testing.T) {
-	tx := &SIPNetworkTransport{logger: zap.NewNop()}
+func TestServerFlowCloseKeepsInboundTransportReady(t *testing.T) {
+	tx := &SIPNetworkTransport{
+		logger:                zap.NewNop(),
+		installed:             true,
+		inboundTransportReady: true,
+	}
 	type flowEvent struct {
 		ready bool
 		err   error
 	}
 	events := make(chan flowEvent, 2)
-	tx.SetServerFlowHandler(func(ready bool, err error) {
+	tx.SetInboundTransportHandler(func(ready bool, err error) {
 		events <- flowEvent{ready: ready, err: err}
 	})
+	select {
+	case event := <-events:
+		if !event.ready || event.err != nil {
+			t.Fatalf("initial listener event=%+v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("listener readiness was not published")
+	}
 	local, remote := net.Pipe()
 	conn := tx.observeServerFlow(local)
 	defer conn.Close()
 
+	if !tx.ServerFlowActive() || !tx.InboundTransportReady() {
+		t.Fatalf("active=%t inbound_ready=%t", tx.ServerFlowActive(), tx.InboundTransportReady())
+	}
 	select {
 	case event := <-events:
-		if !event.ready || event.err != nil || !tx.ServerFlowReady() {
-			t.Fatalf("accept event=%+v ready=%t", event, tx.ServerFlowReady())
-		}
-	case <-time.After(time.Second):
-		t.Fatal("server flow accept was not published")
+		t.Fatalf("accepted flow changed listener health: %+v", event)
+	default:
 	}
 	readDone := make(chan error, 1)
 	go func() {
@@ -111,13 +124,46 @@ func TestServerFlowClosePublishesHealthFailure(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("server flow read did not observe peer close")
 	}
+	if tx.ServerFlowActive() || !tx.InboundTransportReady() {
+		t.Fatalf("active=%t inbound_ready=%t after peer close", tx.ServerFlowActive(), tx.InboundTransportReady())
+	}
 	select {
 	case event := <-events:
-		if event.ready || event.err == nil || tx.ServerFlowReady() {
-			t.Fatalf("close event=%+v ready=%t", event, tx.ServerFlowReady())
+		t.Fatalf("closed flow changed listener health: %+v", event)
+	default:
+	}
+}
+
+func TestInboundListenerFailurePublishesHealthFailure(t *testing.T) {
+	tx := &SIPNetworkTransport{
+		logger:                zap.NewNop(),
+		installed:             true,
+		inboundTransportReady: true,
+	}
+	type healthEvent struct {
+		ready bool
+		err   error
+	}
+	events := make(chan healthEvent, 2)
+	tx.SetInboundTransportHandler(func(ready bool, err error) {
+		events <- healthEvent{ready: ready, err: err}
+	})
+	<-events
+	wantErr := errors.New("listener failed")
+	errorsCh := make(chan error, 1)
+	errorsCh <- wantErr
+	close(errorsCh)
+	tx.monitorInboundListener(errorsCh)
+	select {
+	case event := <-events:
+		if event.ready || !errors.Is(event.err, wantErr) {
+			t.Fatalf("listener failure event=%+v", event)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("server flow close was not published")
+		t.Fatal("listener failure was not published")
+	}
+	if tx.InboundTransportReady() {
+		t.Fatal("listener remained ready after serve failure")
 	}
 }
 
@@ -160,7 +206,8 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	nonce := base64.StdEncoding.EncodeToString(nonceBytes)
 	securityServer := "ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=18878377; spi-s=18878376; port-c=32909; port-s=6000"
 	registers := make(chan sipRegisterObservation, 2)
-	subscriptions := make(chan sipRegisterObservation, 1)
+	subscriptions := make(chan sipRegisterObservation, 2)
+	clientConnections := make(chan net.Conn, 2)
 	rpAcks := make(chan string, 1)
 	responseErrors := make(chan error, 2)
 	server.OnRegister(func(req *sip.Request, tx sip.ServerTransaction) {
@@ -210,7 +257,10 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	if err != nil {
 		t.Fatalf("server ListenTCP: %v", err)
 	}
-	serverTCP = &observedListener{Listener: serverTCP}
+	serverTCP = &observedListener{Listener: serverTCP, onAccept: func(conn net.Conn) net.Conn {
+		clientConnections <- conn
+		return conn
+	}}
 	defer serverTCP.Close()
 	go func() { _ = server.ServeTCP(serverTCP) }()
 
@@ -229,6 +279,7 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	svc := NewService(Config{
 		DeviceID:           "dev-1",
 		IMSI:               "001010123456789",
+		SMSC:               "+15551239999",
 		Dispatch:           dispatch,
 		SIPTransport:       tx,
 		IPSec3GPPInstaller: tx,
@@ -258,7 +309,7 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	})
 	tx.SetInboundHandler(sip.MESSAGE, svc.handleInboundMESSAGEFromTransport)
 	tx.SetInboundHandler(sip.NOTIFY, svc.handleInboundNOTIFYFromTransport)
-	tx.SetServerFlowHandler(svc.handleServerFlowState)
+	tx.SetInboundTransportHandler(svc.handleInboundTransportState)
 	if err := tx.StartInbound(ctx); err != nil {
 		t.Fatalf("StartInbound: %v", err)
 	}
@@ -277,11 +328,7 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	if err := tx.SendCRLFKeepalive(ctx); err != nil {
 		t.Fatalf("protected client flow CRLF keepalive: %v", err)
 	}
-	for _, event := range dispatch.snapshot() {
-		if event.Type() == eventhost.EventTypeSMSReady {
-			t.Fatal("SMSReady was published before the reverse server flow existed")
-		}
-	}
+	waitForSMSReady(t, dispatch)
 	first := receiveRegisterObservation(t, ctx, registers)
 	second := receiveRegisterObservation(t, ctx, registers)
 	if !strings.EqualFold(first.transport, "udp") || sourcePort(t, first.source) != 53520 {
@@ -339,16 +386,44 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 			t.Fatalf("SUBSCRIBE missing %q:\n%s", want, subscription.wire)
 		}
 	}
+	var firstClientConn net.Conn
+	select {
+	case firstClientConn = <-clientConnections:
+	case <-ctx.Done():
+		t.Fatalf("initial protected client flow timeout: %v", ctx.Err())
+	}
+	if err := firstClientConn.Close(); err != nil {
+		t.Fatalf("close initial protected client flow: %v", err)
+	}
+	waitForTransportState(t, "protected client flow close", func() bool { return !tx.ClientFlowActive() })
+	if err := svc.SubscribeRegistration(ctx); err != nil {
+		t.Fatalf("SubscribeRegistration after idle client flow close: %v", err)
+	}
+	var replacementClientConn net.Conn
+	select {
+	case replacementClientConn = <-clientConnections:
+		if replacementClientConn == firstClientConn {
+			t.Fatal("protected client flow was not replaced")
+		}
+	case <-ctx.Done():
+		t.Fatalf("replacement protected client flow timeout: %v", ctx.Err())
+	}
+	select {
+	case subscription = <-subscriptions:
+		if sourcePort(t, subscription.source) != clientPolicy.FlowC.LocalPort {
+			t.Fatalf("replacement SUBSCRIBE source=%q", subscription.source)
+		}
+	case <-ctx.Done():
+		t.Fatalf("replacement SUBSCRIBE observation timeout: %v", ctx.Err())
+	}
 
-	reverseConn, err := serverNetwork.DialContext(ctx, "tcp6",
+	firstReverseConn, err := serverNetwork.DialContext(ctx, "tcp6",
 		&net.TCPAddr{IP: serverIP, Port: serverPolicy.FlowS.LocalPort},
 		&net.TCPAddr{IP: clientIP, Port: clientPolicy.FlowS.LocalPort},
 	)
 	if err != nil {
 		t.Fatalf("dial protected inbound flow: %v", err)
 	}
-	defer reverseConn.Close()
-	waitForSMSReady(t, dispatch)
 	deliver := buildDeliverTPDUForTest(t, "+15551230000", "receiver")
 	inbound := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x55, deliver, "+15551239999"), "receiver-call-1")
 	inbound.SetTransport("TCP")
@@ -361,27 +436,46 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 			return params
 		}(),
 	})
-	if err := reverseConn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+	if err := firstReverseConn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatalf("reverse SetDeadline: %v", err)
 	}
 	notify := registrationNOTIFYForTest(t, reginfoXMLForTest(
 		`<contact id="other" state="active"><uri>sip:001010123456789@[2001:db8::10]:50366</uri></contact>`,
 	))
-	if _, err := reverseConn.Write([]byte(notify.String())); err != nil {
+	if _, err := firstReverseConn.Write([]byte(notify.String())); err != nil {
 		t.Fatalf("write protected inbound NOTIFY: %v", err)
 	}
 	response := make([]byte, 4096)
-	n, err := reverseConn.Read(response)
+	n, err := firstReverseConn.Read(response[:1])
 	if err != nil {
 		t.Fatalf("read protected inbound NOTIFY response: %v", err)
 	}
-	if !strings.Contains(string(response[:n]), "SIP/2.0 200 OK") {
-		t.Fatalf("protected inbound NOTIFY response:\n%s", response[:n])
+	if n != 1 || response[0] != 'S' {
+		t.Fatalf("protected inbound NOTIFY response prefix: %q", response[:n])
 	}
-	if _, err := reverseConn.Write([]byte(inbound.String())); err != nil {
+	if err := firstReverseConn.Close(); err != nil {
+		t.Fatalf("reset first protected inbound peer: %v", err)
+	}
+	waitForTransportState(t, "server flow close", func() bool { return !tx.ServerFlowActive() })
+	if !svc.IsRegistered() || !svc.smsReady.Load() || !tx.InboundTransportReady() {
+		t.Fatalf("server flow close changed service health: registered=%t sms_ready=%t inbound_ready=%t",
+			svc.IsRegistered(), svc.smsReady.Load(), tx.InboundTransportReady())
+	}
+	secondReverseConn, err := serverNetwork.DialContext(ctx, "tcp6",
+		&net.TCPAddr{IP: serverIP, Port: serverPolicy.FlowS.LocalPort},
+		&net.TCPAddr{IP: clientIP, Port: clientPolicy.FlowS.LocalPort},
+	)
+	if err != nil {
+		t.Fatalf("dial replacement protected inbound flow: %v", err)
+	}
+	defer secondReverseConn.Close()
+	if err := secondReverseConn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("replacement reverse SetDeadline: %v", err)
+	}
+	if _, err := secondReverseConn.Write([]byte(inbound.String())); err != nil {
 		t.Fatalf("write protected inbound MESSAGE: %v", err)
 	}
-	n, err = reverseConn.Read(response)
+	n, err = secondReverseConn.Read(response)
 	if err != nil {
 		t.Fatalf("read protected inbound response: %v", err)
 	}
@@ -401,6 +495,18 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	stats := tx.NetworkStats()
 	if stats.OutboundPackets == 0 || stats.InboundPackets == 0 || stats.OutboundErrors != 0 || stats.InboundErrors != 0 {
 		t.Fatalf("client network stats=%+v", stats)
+	}
+	if err := replacementClientConn.Close(); err != nil {
+		t.Fatalf("close replacement protected client flow: %v", err)
+	}
+	waitForTransportState(t, "replacement client flow close", func() bool { return !tx.ClientFlowActive() })
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close after idle client flow close: %v", err)
+	}
+	deregister := receiveRegisterObservation(t, ctx, registers)
+	if !strings.EqualFold(deregister.transport, "tcp") || sourcePort(t, deregister.source) != clientPolicy.FlowC.LocalPort ||
+		!strings.Contains(deregister.wire, "Expires: 0") || !strings.Contains(deregister.wire, ";expires=0") {
+		t.Fatalf("deregister after client flow replacement:\n%s", deregister.wire)
 	}
 }
 
@@ -454,7 +560,19 @@ func waitForSMSReady(t *testing.T, dispatch *fakeDispatcher) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	t.Fatalf("SMSReady not dispatched after server flow accept: %+v", dispatch.snapshot())
+	t.Fatalf("SMSReady not dispatched after registration and inbound listener readiness: %+v", dispatch.snapshot())
+}
+
+func waitForTransportState(t *testing.T, description string, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ready() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", description)
 }
 
 func sipTestIPSecPolicies(clientIP, serverIP net.IP) (ipsec3gpp.Policy, ipsec3gpp.Policy) {
