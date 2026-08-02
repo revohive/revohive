@@ -38,16 +38,17 @@ func buildVoWiFiSIMAdapter(override runtimehost.SIMAdapter, modem runtimehost.Mo
 }
 
 type RuntimeStartRequest struct {
-	DeviceID      string
-	TraceID       string
-	Epoch         uint64
-	Prepared      PreparedStart
-	Modem         runtimehost.Modem
-	Dataplane     runtimehost.DataplanePolicy
-	VoiceGateway  *voicehost.Gateway
-	DeliveryStore messaging.DeliveryStore
-	Dispatch      eventhost.Dispatcher
-	BeforeStart   func(context.Context, runtimehost.SessionConfig) error
+	DeviceID       string
+	TraceID        string
+	Epoch          uint64
+	Prepared       PreparedStart
+	Modem          runtimehost.Modem
+	Dataplane      runtimehost.DataplanePolicy
+	SIPDiagnostics runtimehost.SIPDiagnostics
+	VoiceGateway   *voicehost.Gateway
+	DeliveryStore  messaging.DeliveryStore
+	Dispatch       eventhost.Dispatcher
+	BeforeStart    func(context.Context, runtimehost.SessionConfig) error
 }
 
 type RuntimeStartResult struct {
@@ -92,20 +93,21 @@ func (m *Manager) StartRuntime(ctx context.Context, req RuntimeStartRequest) (Ru
 	}
 
 	inst, err := m.runtimeStarter()(ctx, runtimehost.StartRequest{
-		Mode:          runtimehost.StartModeMain,
-		DeviceID:      deviceID,
-		TraceID:       strings.TrimSpace(req.TraceID),
-		Profile:       profile,
-		Prepared:      &prepared,
-		NetworkMode:   networkMode,
-		VoiceGateway:  req.VoiceGateway,
-		SIM:           buildVoWiFiSIMAdapter(req.Prepared.SIM, req.Modem, prepared.Profile.IMSI),
-		Access:        runtimehost.NewModemAccessAdapter(req.Modem),
-		Dataplane:     req.Dataplane,
-		Proxy:         req.Prepared.Proxy,
-		DeliveryStore: req.DeliveryStore,
-		Dispatch:      req.Dispatch,
-		BeforeStart:   req.BeforeStart,
+		Mode:           runtimehost.StartModeMain,
+		DeviceID:       deviceID,
+		TraceID:        strings.TrimSpace(req.TraceID),
+		Profile:        profile,
+		Prepared:       &prepared,
+		NetworkMode:    networkMode,
+		VoiceGateway:   req.VoiceGateway,
+		SIM:            buildVoWiFiSIMAdapter(req.Prepared.SIM, req.Modem, prepared.Profile.IMSI),
+		Access:         runtimehost.NewModemAccessAdapter(req.Modem),
+		Dataplane:      req.Dataplane,
+		SIPDiagnostics: req.SIPDiagnostics,
+		Proxy:          req.Prepared.Proxy,
+		DeliveryStore:  req.DeliveryStore,
+		Dispatch:       req.Dispatch,
+		BeforeStart:    req.BeforeStart,
 		ShouldRun: func() bool {
 			return ctx.Err() == nil && m.ShouldRun(deviceID, req.Epoch)
 		},

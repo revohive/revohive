@@ -10,15 +10,16 @@ import (
 )
 
 type Manager struct {
-	runtimeStore RuntimeStore
-	stateHub     *StateHub
-	recoverStore *DesiredRecoverStore
-	lifecycle    *LifecycleController
-	runtimeStart  runtimeStartFunc
-	adapter       Adapter
-	voiceGateway  *voicehost.Gateway
-	deliveryStore messaging.DeliveryStore
-	dispatcher    eventhost.Dispatcher
+	runtimeStore   RuntimeStore
+	stateHub       *StateHub
+	recoverStore   *DesiredRecoverStore
+	lifecycle      *LifecycleController
+	runtimeStart   runtimeStartFunc
+	adapter        Adapter
+	voiceGateway   *voicehost.Gateway
+	deliveryStore  messaging.DeliveryStore
+	dispatcher     eventhost.Dispatcher
+	sipDiagnostics runtimehost.SIPDiagnostics
 }
 
 func NewManager() *Manager {
@@ -79,6 +80,13 @@ func (m *Manager) ConfigureRuntimeDependencies(vg *voicehost.Gateway, ds messagi
 	m.voiceGateway = vg
 	m.deliveryStore = ds
 	m.dispatcher = ed
+}
+
+func (m *Manager) ConfigureSIPDiagnostics(config runtimehost.SIPDiagnostics) {
+	if m == nil {
+		return
+	}
+	m.sipDiagnostics = config
 }
 
 func (m *Manager) ClearStartupStateAndBroadcast(deviceID string) {

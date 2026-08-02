@@ -10,6 +10,9 @@ devices: []
 
 vowifi:
   enabled: false
+  sip_diagnostics:
+    # off（默认）| redacted（脱敏）| full（含鉴权与短信正文，仅限临时取证）
+    mode: off
 
 webhook:
   enabled: false

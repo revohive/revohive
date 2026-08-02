@@ -226,6 +226,14 @@ func NewPool(cfg *config.Config) *Pool {
 	p.transportRecovery = NewTransportRecoveryController(p)
 	p.voWiFiHost().ConfigureAdapter(p)
 	p.voWiFiHost().ConfigureRuntimeDependencies(p.GetVoiceGateway(), vowifiDeliveryStore{}, poolVoWiFiRuntimeDispatcher{pool: p})
+	if cfg != nil {
+		p.voWiFiHost().ConfigureSIPDiagnostics(runtimehost.SIPDiagnostics{
+			Mode:         cfg.VoWiFi.SIPDiagnostics.Mode,
+			Path:         cfg.VoWiFi.SIPDiagnostics.Path,
+			MaxFileBytes: cfg.VoWiFi.SIPDiagnostics.MaxFileBytes,
+			MaxBackups:   cfg.VoWiFi.SIPDiagnostics.MaxBackups,
+		})
+	}
 
 	return p
 }
@@ -274,7 +282,6 @@ func (p *Pool) assignWorkerGeneration(worker *Worker) uint64 {
 	}
 	return generation
 }
-
 
 func (p *Pool) registerWorkerStarting(worker *Worker) error {
 	if p == nil || worker == nil || strings.TrimSpace(worker.ID) == "" {

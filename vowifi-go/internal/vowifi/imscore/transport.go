@@ -30,8 +30,7 @@ type SIPNetworkTransportConfig struct {
 	RemoteAddr          string
 	Timeout             time.Duration
 	InnerPacketEndpoint imsnet.PacketEndpoint
-	LogSIPPlaintext     bool
-	SIPPlaintextLogPath string
+	Diagnostics         SIPDiagnosticConfig
 	Logger              *zap.Logger
 }
 
@@ -50,7 +49,7 @@ type SIPNetworkTransport struct {
 	bootstrapConn       net.PacketConn
 	bootstrapClient     *sipgo.Client
 	timeout             time.Duration
-	sipDump             *sipPlaintextLogger
+	sipDump             *sipDiagnosticLogger
 
 	mu                      sync.RWMutex
 	installMu               sync.Mutex
@@ -111,11 +110,22 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		return nil, errors.New("IMS SIP local and remote address families differ")
 	}
 
-	var sipDump *sipPlaintextLogger
-	if cfg.LogSIPPlaintext {
-		sipDump, err = newSIPPlaintextLogger(cfg.SIPPlaintextLogPath)
+	logger := cfg.Logger
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	var sipDump *sipDiagnosticLogger
+	if cfg.Diagnostics.enabled() {
+		sipDump, err = newSIPDiagnosticLogger(cfg.Diagnostics, func(err error) {
+			logger.Warn("IMS SIP diagnostic logger disabled after failure", zap.Error(err))
+		})
 		if err != nil {
-			return nil, err
+			logger.Warn("IMS SIP diagnostic logger unavailable; continuing without packet logging", zap.Error(err))
+			sipDump = nil
+		} else if cfg.Diagnostics.normalizedMode() == SIPDiagnosticModeFull {
+			logger.Warn("IMS SIP full diagnostic logging enabled; output contains credentials, identities and message bodies",
+				zap.String("path", sipDump.path),
+			)
 		}
 	}
 
@@ -127,7 +137,7 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 	}
 	network, err := imsnet.NewNetwork(context.Background(), networkCfg)
 	if err != nil {
-		_ = closeSIPPlaintextLogger(sipDump)
+		_ = closeSIPDiagnosticLogger(sipDump)
 		return nil, err
 	}
 	bootstrapConn, err := network.ListenPacket(context.Background(), udpNetworkForIP(localIP), &net.UDPAddr{
@@ -135,7 +145,7 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 	})
 	if err != nil {
 		_ = network.Close()
-		_ = closeSIPPlaintextLogger(sipDump)
+		_ = closeSIPDiagnosticLogger(sipDump)
 		return nil, err
 	}
 	if sipDump != nil {
@@ -149,7 +159,7 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 	if err != nil {
 		_ = bootstrapConn.Close()
 		_ = network.Close()
-		_ = closeSIPPlaintextLogger(sipDump)
+		_ = closeSIPDiagnosticLogger(sipDump)
 		return nil, err
 	}
 	bootstrapClient, err := sipgo.NewClient(ua,
@@ -162,7 +172,7 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		_ = ua.Close()
 		_ = bootstrapConn.Close()
 		_ = network.Close()
-		_ = closeSIPPlaintextLogger(sipDump)
+		_ = closeSIPDiagnosticLogger(sipDump)
 		return nil, err
 	}
 	server, err := sipgo.NewServer(ua)
@@ -170,14 +180,10 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		_ = ua.Close()
 		_ = bootstrapConn.Close()
 		_ = network.Close()
-		_ = closeSIPPlaintextLogger(sipDump)
+		_ = closeSIPDiagnosticLogger(sipDump)
 		return nil, err
 	}
 	remoteAddr := net.JoinHostPort(remoteIP.String(), fmt.Sprint(remotePort))
-	logger := cfg.Logger
-	if logger == nil {
-		logger = zap.NewNop()
-	}
 	t := &SIPNetworkTransport{
 		ua:                  ua,
 		server:              server,
@@ -1150,7 +1156,9 @@ func (t *SIPNetworkTransport) Close() error {
 		if t.network != nil {
 			t.closeErr = errors.Join(t.closeErr, t.network.Close())
 		}
-		t.closeErr = errors.Join(t.closeErr, closeSIPPlaintextLogger(t.sipDump))
+		if err := closeSIPDiagnosticLogger(t.sipDump); err != nil {
+			t.logger.Warn("IMS SIP diagnostic logger close failed", zap.Error(err))
+		}
 	})
 	return t.closeErr
 }

@@ -106,16 +106,17 @@ func (m *Manager) enableRuntime(ctx context.Context, req runtimeEnableRequest) (
 	initialState := preparedStart.StartupState
 
 	result, err := m.StartRuntime(startCtx, RuntimeStartRequest{
-		DeviceID:      deviceID,
-		TraceID:       traceID,
-		Epoch:         startupEpoch,
-		Prepared:      preparedStart,
-		Modem:         modemIface,
-		VoiceGateway:  m.voiceGateway,
-		Dataplane:     runtimehost.DataplanePolicy{Mode: swu.DataplaneModeUserspace},
-		DeliveryStore: m.deliveryStore,
-		Dispatch:      m.dispatcher,
-		BeforeStart:   m.BeforeStart(deviceID, modemIface, preparedStart.Proxy),
+		DeviceID:       deviceID,
+		TraceID:        traceID,
+		Epoch:          startupEpoch,
+		Prepared:       preparedStart,
+		Modem:          modemIface,
+		VoiceGateway:   m.voiceGateway,
+		Dataplane:      runtimehost.DataplanePolicy{Mode: swu.DataplaneModeUserspace},
+		SIPDiagnostics: m.sipDiagnostics,
+		DeliveryStore:  m.deliveryStore,
+		Dispatch:       m.dispatcher,
+		BeforeStart:    m.BeforeStart(deviceID, modemIface, preparedStart.Proxy),
 	})
 	if err != nil {
 		state, ok := m.State(deviceID)

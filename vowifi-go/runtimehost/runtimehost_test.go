@@ -337,6 +337,28 @@ func TestDefaultIMSServiceForStartReturnsSIPTransportError(t *testing.T) {
 	}
 }
 
+func TestSIPNetworkTransportConfigForStartDefaultsDiagnosticsOffAndPropagatesExplicitMode(t *testing.T) {
+	session := swu.NewSession(&swu.Config{}, zap.NewNop())
+	sipConfig := imscore.SIPMessageConfig{
+		UserAgent: "vowifi-test", LocalHost: "2001:db8::10", LocalPort: 53520,
+		RemoteAddr: "[2001:db8::20]:5060",
+	}
+	config := sipNetworkTransportConfigForStart(StartRequest{}, session, sipConfig)
+	if config.Diagnostics.Mode != "" {
+		t.Fatalf("default SIP diagnostics = %+v, want disabled", config.Diagnostics)
+	}
+
+	request := StartRequest{SIPDiagnostics: SIPDiagnostics{
+		Mode: "redacted", Path: "/tmp/vowifi-sip.log", MaxFileBytes: 4096, MaxBackups: 2,
+	}}
+	config = sipNetworkTransportConfigForStart(request, session, sipConfig)
+	if config.Diagnostics.Mode != imscore.SIPDiagnosticModeRedacted ||
+		config.Diagnostics.Path != request.SIPDiagnostics.Path ||
+		config.Diagnostics.MaxFileBytes != 4096 || config.Diagnostics.MaxBackups != 2 {
+		t.Fatalf("explicit SIP diagnostics not propagated: %+v", config.Diagnostics)
+	}
+}
+
 func TestStartReturnsSWUConnectErrorWithoutTunnelReady(t *testing.T) {
 	oldConnector := connectSWUForStart
 	t.Cleanup(func() { connectSWUForStart = oldConnector })

@@ -88,6 +88,13 @@ type DataplanePolicy struct {
 	Mode string
 }
 
+type SIPDiagnostics struct {
+	Mode         string
+	Path         string
+	MaxFileBytes int64
+	MaxBackups   int
+}
+
 type ProxyConfig struct {
 	ID       string
 	Addr     string
@@ -252,6 +259,7 @@ type StartRequest struct {
 	SIM              SIMAdapter
 	Access           ModemAccess
 	Dataplane        DataplanePolicy
+	SIPDiagnostics   SIPDiagnostics
 	Proxy            *ProxyConfig
 	DeliveryStore    messaging.DeliveryStore
 	Dispatch         eventhost.Dispatcher
@@ -468,20 +476,28 @@ func applyIMSRegisterTemplate(cfg *imscore.SIPMessageConfig, tpl carrier.IMSRegi
 }
 
 func defaultSIPTransportForStart(req StartRequest, _ *identity.PreparedSession, _ *swu.Config, session *swu.Session, sipCfg imscore.SIPMessageConfig) (imscore.SIPTransport, error) {
-	return imscore.NewSIPNetworkTransport(imscore.SIPNetworkTransportConfig{
+	return imscore.NewSIPNetworkTransport(sipNetworkTransportConfigForStart(req, session, sipCfg))
+}
+
+func sipNetworkTransportConfigForStart(req StartRequest, session *swu.Session, sipCfg imscore.SIPMessageConfig) imscore.SIPNetworkTransportConfig {
+	return imscore.SIPNetworkTransportConfig{
 		UserAgent:           firstNonEmpty(sipCfg.UserAgent, imscore.ResolveUserAgentForModel(sipCfg.DeviceModel)),
 		LocalHost:           sipCfg.LocalHost,
 		LocalPort:           sipCfg.LocalPort,
 		RemoteAddr:          firstNonEmpty(sipCfg.RemoteAddr, firstRegistrarForStart(session)),
 		Timeout:             30 * time.Second,
 		InnerPacketEndpoint: session.InnerPacketEndpoint(),
-		LogSIPPlaintext:     true,
-		SIPPlaintextLogPath: "logs/sipdump.log",
+		Diagnostics: imscore.SIPDiagnosticConfig{
+			Mode:         imscore.SIPDiagnosticMode(req.SIPDiagnostics.Mode),
+			Path:         req.SIPDiagnostics.Path,
+			MaxFileBytes: req.SIPDiagnostics.MaxFileBytes,
+			MaxBackups:   req.SIPDiagnostics.MaxBackups,
+		},
 		Logger: currentLogger().With(
 			zap.String("trace_id", req.TraceID),
 			zap.String("device_id", req.DeviceID),
 		),
-	})
+	}
 }
 
 func securityMechanismsForStart(in []carrier.IPSec3GPPSecurityMechanism) []imscore.SecurityMechanism {

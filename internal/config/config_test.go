@@ -45,6 +45,25 @@ vowifi:
 	}
 }
 
+func TestLoadDecodesVoWiFiSIPDiagnostics(t *testing.T) {
+	path := writeTempConfig(t, `
+vowifi:
+  sip_diagnostics:
+    mode: redacted
+    path: /tmp/vohive-sip.log
+    max_file_bytes: 4096
+    max_backups: 2
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	got := cfg.VoWiFi.SIPDiagnostics
+	if got.Mode != "redacted" || got.Path != "/tmp/vohive-sip.log" || got.MaxFileBytes != 4096 || got.MaxBackups != 2 {
+		t.Fatalf("SIP diagnostics = %+v", got)
+	}
+}
+
 func TestLoadAcceptsLegacyVoWiFiGlobalKeys(t *testing.T) {
 	path := writeTempConfig(t, `
 vowifi:

@@ -59,6 +59,9 @@ func TestManagerStartRuntimeBuildsRequestAndClaimsInstance(t *testing.T) {
 		},
 		Modem:     runtimeStartTestModem{},
 		Dataplane: runtimehost.DataplanePolicy{Mode: "userspace"},
+		SIPDiagnostics: runtimehost.SIPDiagnostics{
+			Mode: "redacted", Path: "/tmp/test-sip.log", MaxFileBytes: 4096, MaxBackups: 2,
+		},
 	})
 	if err != nil {
 		t.Fatalf("StartRuntime() error = %v", err)
@@ -77,6 +80,10 @@ func TestManagerStartRuntimeBuildsRequestAndClaimsInstance(t *testing.T) {
 	}
 	if captured.NetworkMode != "LTE" || captured.Dataplane.Mode != "userspace" {
 		t.Fatalf("captured request network/dataplane = %q/%q", captured.NetworkMode, captured.Dataplane.Mode)
+	}
+	if captured.SIPDiagnostics.Mode != "redacted" || captured.SIPDiagnostics.Path != "/tmp/test-sip.log" ||
+		captured.SIPDiagnostics.MaxFileBytes != 4096 || captured.SIPDiagnostics.MaxBackups != 2 {
+		t.Fatalf("captured SIP diagnostics = %+v", captured.SIPDiagnostics)
 	}
 	if captured.ReconnectHandler == nil {
 		t.Fatal("captured request is missing IMS fast-reconnect escalation")

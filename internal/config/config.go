@@ -89,9 +89,17 @@ type ProxyConfig struct {
 }
 
 type VoWiFiConfig struct {
-	Enabled  bool   `mapstructure:"enabled"`
-	DeviceID string `mapstructure:"device_id"` // 留空则取第一个
-	Mode     string `mapstructure:"mode"`      // vowifi|volte(当前会回退为 vowifi)，默认 vowifi
+	Enabled        bool                 `mapstructure:"enabled"`
+	DeviceID       string               `mapstructure:"device_id"` // 留空则取第一个
+	Mode           string               `mapstructure:"mode"`      // vowifi|volte(当前会回退为 vowifi)，默认 vowifi
+	SIPDiagnostics SIPDiagnosticsConfig `mapstructure:"sip_diagnostics"`
+}
+
+type SIPDiagnosticsConfig struct {
+	Mode         string `mapstructure:"mode"` // off|redacted|full，默认 off
+	Path         string `mapstructure:"path"`
+	MaxFileBytes int64  `mapstructure:"max_file_bytes"`
+	MaxBackups   int    `mapstructure:"max_backups"`
 }
 
 // ProxyInstance 定义一个代理实例配置
@@ -141,10 +149,10 @@ type DeviceConfig struct {
 	USBPath       string `mapstructure:"-"` // Deprecated: 运行时按 IMEI 现解析,绝不从文件读取
 	ATPort        string `mapstructure:"-"` // Deprecated: 运行时解析;AT 终端用 Worker.ResolvedATPort()
 	ProxyPort     int    `mapstructure:"proxy_port"`
-	ManagePort    string `mapstructure:"-"` // Deprecated: 运行时解析,绝不从文件读取
-	Interface     string `mapstructure:"-"` // Deprecated: 运行时解析,绝不从文件读取
-	QMIDevice     string `mapstructure:"-"` // Deprecated: 运行时解析,绝不从文件读取
-	ControlDevice string `mapstructure:"-"` // Deprecated: 运行时按 IMEI 现解析,绝不从文件读取
+	ManagePort    string `mapstructure:"-"`              // Deprecated: 运行时解析,绝不从文件读取
+	Interface     string `mapstructure:"-"`              // Deprecated: 运行时解析,绝不从文件读取
+	QMIDevice     string `mapstructure:"-"`              // Deprecated: 运行时解析,绝不从文件读取
+	ControlDevice string `mapstructure:"-"`              // Deprecated: 运行时按 IMEI 现解析,绝不从文件读取
 	MBIMTransport string `mapstructure:"mbim_transport"` // MBIM 传输: auto|proxy|direct，默认 auto
 	QMIUseProxy   bool   `mapstructure:"qmi_use_proxy"`  // 是否通过 libqmi qmi-proxy 打开 QMI 控制口
 	// 可选：qmi-proxy abstract socket 名称和可执行文件路径。留空使用 quectel-qmi-go 默认值。
@@ -260,6 +268,7 @@ func Load(path string) (*Config, error) {
 	viper.SetDefault("web.password", "admin")
 	viper.SetDefault("vowifi.enabled", false)
 	viper.SetDefault("vowifi.mode", "vowifi")
+	viper.SetDefault("vowifi.sip_diagnostics.mode", "off")
 	viper.SetDefault("imscore.use_sipgo_udp", false)
 
 	// 环境变量覆盖支持 (例如 PROXY_DEVICES_0_APN)
