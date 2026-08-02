@@ -7,6 +7,7 @@ import (
 
 	"github.com/iniwex5/vohive/internal/db"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
+	"github.com/iniwex5/vowifi-go/smscodec"
 )
 
 func TestVoWiFiSMSHistoryRecorderPersistsSentSMS(t *testing.T) {
@@ -50,7 +51,7 @@ func TestVoWiFiSMSHistoryRecorderPersistsReceivedSMS(t *testing.T) {
 	_, err := vowifiSMSHistoryRecorder{pool: p}.RecordReceived(eventhost.SMSReceived{
 		DevID:   "dev-2",
 		Sender:  "+10086",
-		Content: "inbound",
+		Content: smscodec.NewTextContent("inbound"),
 		Time:    at,
 	})
 	if err != nil {
@@ -74,7 +75,7 @@ func TestVoWiFiSMSHistoryRecorderSkipsSuppressedReceivedSMS(t *testing.T) {
 	_, err := vowifiSMSHistoryRecorder{pool: p}.RecordReceived(eventhost.SMSReceived{
 		DevID:   "dev-ota",
 		Sender:  "+10086",
-		Content: "[SIM OTA 23.048]\ndecrypt=not_attempted\nsecurity=可能加密\nraw=0011",
+		Content: smscodec.Content{Kind: smscodec.ContentKindSIMOTA, PossiblyEncrypted: true},
 		Time:    time.Now(),
 	})
 	if err != nil {
@@ -99,7 +100,11 @@ func TestWorkerProcessSMSSkipsSuppressedReceivedSMS(t *testing.T) {
 		Backend: &workerPhoneBackendStub{imsi: "imsi-worker-ota"},
 	}
 
-	w.processSMS("+10086", "[SIM OTA 23.048]\ndecrypt=not_attempted\nsecurity=可能加密\nraw=0011", time.Now())
+	w.processSMS(smscodec.DeliverMessage{
+		Sender:    "+10086",
+		Content:   smscodec.Content{Kind: smscodec.ContentKindSIMOTA, PossiblyEncrypted: true},
+		Timestamp: time.Now(),
+	})
 
 	var count int64
 	if err := db.DB.Model(&db.SMS{}).Where("imsi = ? AND type = ?", "imsi-worker-ota", 1).Count(&count).Error; err != nil {
@@ -210,7 +215,7 @@ func TestVoWiFiSMSHistoryRecorderSkipsDuplicateReceivedSMS(t *testing.T) {
 	first, err := rec.RecordReceived(eventhost.SMSReceived{
 		DevID:   "dev-dup",
 		Sender:  "+447751284582",
-		Content: "ij991818短信登录验证码，5分钟内有效，请勿泄露。",
+		Content: smscodec.NewTextContent("ij991818短信登录验证码，5分钟内有效，请勿泄露。"),
 		Time:    at,
 	})
 	if err != nil {
@@ -223,7 +228,7 @@ func TestVoWiFiSMSHistoryRecorderSkipsDuplicateReceivedSMS(t *testing.T) {
 	second, err := rec.RecordReceived(eventhost.SMSReceived{
 		DevID:   "dev-dup",
 		Sender:  "+447751284582",
-		Content: "ij991818短信登录验证码，5分钟内有效，请勿泄露。",
+		Content: smscodec.NewTextContent("ij991818短信登录验证码，5分钟内有效，请勿泄露。"),
 		Time:    at.Add(2 * time.Second),
 	})
 	if err != nil {
@@ -275,7 +280,7 @@ func TestVoWiFiRuntimeDispatcherSkipsDuplicateReceivedNotification(t *testing.T)
 	ev := eventhost.SMSReceived{
 		DevID:   "dev-dispatch-dup",
 		Sender:  "+447751284582",
-		Content: "ij991818短信登录验证码，5分钟内有效，请勿泄露。",
+		Content: smscodec.NewTextContent("ij991818短信登录验证码，5分钟内有效，请勿泄露。"),
 		Time:    time.Date(2026, 6, 29, 23, 58, 55, 0, time.UTC),
 	}
 	poolVoWiFiRuntimeDispatcher{pool: p}.Dispatch(context.Background(), ev)

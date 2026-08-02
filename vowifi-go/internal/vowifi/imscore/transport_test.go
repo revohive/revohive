@@ -717,7 +717,7 @@ func waitForSMSReceived(t *testing.T, dispatch *fakeDispatcher, sender, content 
 	for time.Now().Before(deadline) {
 		for _, event := range dispatch.snapshot() {
 			received, ok := event.(eventhost.SMSReceived)
-			if ok && received.Sender == sender && received.Content == content {
+			if ok && received.Sender == sender && received.Content.DisplayText() == content {
 				return
 			}
 		}

@@ -6,12 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-	"time"
 
-	qmimanager "github.com/iniwex5/quectel-qmi-go/pkg/manager"
 	"github.com/iniwex5/quectel-qmi-go/pkg/qmi"
 	qmicore "github.com/iniwex5/vohive/internal/qmi"
-	"github.com/iniwex5/vohive/pkg/smscodec"
+	"github.com/iniwex5/vowifi-go/smscodec"
 )
 
 type qmiSMSCoreStub struct {
@@ -22,7 +20,7 @@ type qmiSMSCoreStub struct {
 		Index uint32
 		Tag   qmi.MessageTagType
 	}
-	readResults map[string]*qmimanager.DecodedSMS
+	readResults map[string][]byte
 	readErrors  map[string]error
 
 	readCalls   []string
@@ -63,14 +61,14 @@ func (s *qmiSMSCoreStub) ListSMS(storageType uint8, tag qmi.MessageTagType) ([]s
 	return out, nil
 }
 
-func (s *qmiSMSCoreStub) ReadSMS(preferredStorage uint8, index uint32) (*qmimanager.DecodedSMS, error) {
-	key := s.key(preferredStorage, index)
+func (s *qmiSMSCoreStub) WMSRawReadMessage(_ context.Context, storage uint8, index uint32) ([]byte, error) {
+	key := s.key(storage, index)
 	s.readCalls = append(s.readCalls, key)
 	if err := s.readErrors[key]; err != nil {
 		return nil, err
 	}
-	if msg := s.readResults[key]; msg != nil {
-		return msg, nil
+	if raw := s.readResults[key]; raw != nil {
+		return append([]byte(nil), raw...), nil
 	}
 	return nil, errors.New("missing SMS")
 }
@@ -101,14 +99,8 @@ func qmiRawSMSFixtureDirectTPDU(t *testing.T) []byte {
 
 func TestHandleNewSMSQMIUsesIndicatedStorageAndDeletesSameStorage(t *testing.T) {
 	stub := &qmiSMSCoreStub{
-		readResults: map[string]*qmimanager.DecodedSMS{
-			"0:7": {
-				Index:     7,
-				Storage:   0,
-				Sender:    "10086",
-				Message:   "hello",
-				Timestamp: time.Unix(1700000000, 0),
-			},
+		readResults: map[string][]byte{
+			"0:7": qmiRawSMSFixtureDirectTPDU(t),
 		},
 	}
 	worker := &Worker{
@@ -136,14 +128,8 @@ func TestHandleNewSMSQMIFallsBackToAlternateStorageWhenIndexExistsThere(t *testi
 		}{
 			1: {{Index: 9, Tag: qmi.TagTypeMTNotRead}},
 		},
-		readResults: map[string]*qmimanager.DecodedSMS{
-			"1:9": {
-				Index:     9,
-				Storage:   1,
-				Sender:    "10086",
-				Message:   "fallback",
-				Timestamp: time.Unix(1700000000, 0),
-			},
+		readResults: map[string][]byte{
+			"1:9": qmiRawSMSFixtureDirectTPDU(t),
 		},
 		readErrors: map[string]error{
 			"0:9": errors.New("storage miss"),
@@ -178,21 +164,9 @@ func TestCheckAllSMSQMIReadsUnreadFromBothStorages(t *testing.T) {
 			0: {{Index: 3, Tag: qmi.TagTypeMTNotRead}},
 			1: {{Index: 5, Tag: qmi.TagTypeMTNotRead}},
 		},
-		readResults: map[string]*qmimanager.DecodedSMS{
-			"0:3": {
-				Index:     3,
-				Storage:   0,
-				Sender:    "10010",
-				Message:   "sim",
-				Timestamp: time.Unix(1700000000, 0),
-			},
-			"1:5": {
-				Index:     5,
-				Storage:   1,
-				Sender:    "10086",
-				Message:   "me",
-				Timestamp: time.Unix(1700000001, 0),
-			},
+		readResults: map[string][]byte{
+			"0:3": qmiRawSMSFixtureDirectTPDU(t),
+			"1:5": qmiRawSMSFixtureDirectTPDU(t),
 		},
 	}
 	worker := &Worker{

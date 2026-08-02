@@ -16,7 +16,7 @@ import (
 	"github.com/iniwex5/vohive/internal/modem"
 	qmicore "github.com/iniwex5/vohive/internal/qmi"
 	"github.com/iniwex5/vohive/pkg/logger"
-	"github.com/iniwex5/vohive/pkg/smscodec"
+	"github.com/iniwex5/vowifi-go/smscodec"
 
 	qmimanager "github.com/iniwex5/quectel-qmi-go/pkg/manager"
 )
@@ -567,9 +567,7 @@ func (p *Pool) AddWorkerFromConfig(devCfg config.DeviceConfig) (*Worker, error) 
 		w.smsMode = smsModeAT
 		m.SetNewSMSHandler(nil)
 		m.SetDisableURCRead(false)
-		m.SetSMSCallback(func(sender, content string, timestamp time.Time) {
-			w.processSMS(sender, content, timestamp)
-		})
+		m.SetSMSCallback(w.processSMS)
 	}
 	logger.Info(fmt.Sprintf("[%s] 短信模式已配置", w.ID), "sms_mode", w.smsMode.String(), "backend", backendMode)
 

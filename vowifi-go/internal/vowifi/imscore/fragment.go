@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/emiago/sipgo/sip"
-	"github.com/iniwex5/vowifi-go/internal/smscodec"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
+	"github.com/iniwex5/vowifi-go/smscodec"
 )
 
 const fragmentRecentWindow = 6 * time.Minute
@@ -22,7 +22,7 @@ type smsFragment struct {
 	Ref     int
 	RefBits int
 	Sender  string
-	Content string
+	Content smscodec.Content
 	Arrived time.Time
 	CallID  string
 	Acked   bool
@@ -32,7 +32,7 @@ type smsFragment struct {
 type smsFragmentResult struct {
 	Complete  bool
 	Duplicate bool
-	Content   string
+	Content   smscodec.Content
 	Key       string
 	Seq       int
 }
@@ -53,12 +53,12 @@ type fragmentAuditFailure struct {
 
 type expiredSMSFragment struct {
 	Sender  string
-	Content string
+	Content smscodec.Content
 	Time    time.Time
 	Notice  string
 }
 
-func (s *Service) handleSMSFragment(sender, content string, concat smscodec.ConcatInfo, smsc, local, callID string) smsFragmentResult {
+func (s *Service) handleSMSFragment(sender string, content smscodec.Content, concat smscodec.ConcatInfo, smsc, local, callID string) smsFragmentResult {
 	if !concat.IsConcat || concat.Total <= 1 {
 		return smsFragmentResult{Complete: true, Content: content}
 	}
@@ -108,14 +108,14 @@ func (s *Service) handleSMSFragment(sender, content string, concat smscodec.Conc
 	sort.Slice(fragments, func(i, j int) bool {
 		return fragments[i].Seq < fragments[j].Seq
 	})
-	var b strings.Builder
+	parts := make([]smscodec.Content, 0, len(fragments))
 	for _, frag := range fragments {
-		b.WriteString(frag.Content)
+		parts = append(parts, frag.Content)
 	}
 	delete(s.fragmentCache, key)
 	s.fragmentRecent[key] = now
 	s.fragmentAssembledOK++
-	return smsFragmentResult{Complete: true, Content: b.String(), Key: key, Seq: concat.Seq}
+	return smsFragmentResult{Complete: true, Content: smscodec.AssembleContents(parts), Key: key, Seq: concat.Seq}
 }
 
 func missingFragmentSeq(fragments []smsFragment, total int) bool {
@@ -266,10 +266,11 @@ func buildFragmentTimeoutFailure(now time.Time, key string, fragments []smsFragm
 		first = now
 	}
 	sender := fragmentSender(key, fragments)
-	text := assembleFragmentText(fragments)
+	assembled := assembleFragmentContent(fragments)
+	text := assembled.DisplayText()
 	missing := strings.Join(missingSeqs, ",")
 	received := len(receivedSeqs)
-	content := fmt.Sprintf("[incomplete %d/%d missing=%s] %s", received, total, missing, text)
+	content := smscodec.NewTextContent(fmt.Sprintf("[incomplete %d/%d missing=%s] %s", received, total, missing, text))
 	notice := formatVoWiFiIncompleteSMSMessage(sender, first, received, total, missing)
 	failure := fragmentAuditFailure{
 		At:          now,
@@ -307,8 +308,8 @@ func (s *Service) fragmentAuditSnapshot() map[string]any {
 		"timeout_degraded":     s.fragmentTimeoutDegrade,
 		"orphan_late_fragment": s.fragmentOrphanLate,
 		"dup_fragment":         s.fragmentDup,
+		"mt_sms_dedup_hit":     s.mtSMSDedupHit.Load(),
 		"recent_failures":      failures,
-		"recent_outbound_sms":  []any{},
 	}
 }
 
@@ -390,16 +391,16 @@ func fragmentBounds(fragments []smsFragment) (time.Time, time.Time) {
 	return first, latest
 }
 
-func assembleFragmentText(fragments []smsFragment) string {
+func assembleFragmentContent(fragments []smsFragment) smscodec.Content {
 	fragments = append([]smsFragment(nil), fragments...)
 	sort.Slice(fragments, func(i, j int) bool {
 		return fragments[i].Seq < fragments[j].Seq
 	})
-	var b strings.Builder
+	parts := make([]smscodec.Content, 0, len(fragments))
 	for _, frag := range fragments {
-		b.WriteString(frag.Content)
+		parts = append(parts, frag.Content)
 	}
-	return b.String()
+	return smscodec.AssembleContents(parts)
 }
 
 func fragmentSender(key string, fragments []smsFragment) string {

@@ -1,6 +1,9 @@
+// Package smscodec implements the shared 3GPP SMS codec used by every
+// transport in VoHive.
 package smscodec
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -29,6 +32,13 @@ type ConcatInfo struct {
 	RefBits  int
 	Total    int
 	Seq      int
+}
+
+type DeliverMessage struct {
+	Sender    string
+	Content   Content
+	Timestamp time.Time
+	Concat    ConcatInfo
 }
 
 type TPStatusClass string
@@ -78,7 +88,7 @@ func DecodeBodyMaybeHex(body []byte) ([]byte, error) {
 	if trimmed == "" {
 		return nil, errors.New("SMS body empty")
 	}
-	if len(trimmed) >= 2 && len(trimmed)%2 == 0 && isHexString(trimmed) {
+	if len(trimmed) >= 2 && len(trimmed)%2 == 0 && IsHexString(trimmed) {
 		decoded, err := hex.DecodeString(trimmed)
 		if err != nil {
 			return nil, err
@@ -88,7 +98,10 @@ func DecodeBodyMaybeHex(body []byte) ([]byte, error) {
 	return append([]byte(nil), body...), nil
 }
 
-func isHexString(s string) bool {
+func IsHexString(s string) bool {
+	if len(s) < 2 || len(s)%2 != 0 {
+		return false
+	}
 	for _, r := range s {
 		switch {
 		case r >= '0' && r <= '9':
@@ -280,7 +293,7 @@ func BuildSubmitTPDUsWithOptions(to, text string, opts SubmitOptions) ([][]byte,
 	return out, lengths, nil
 }
 
-func DecodeDeliverTPDU(tpduBytes []byte) (sender string, text string, ts time.Time, concat ConcatInfo, err error) {
+func DecodeDeliverTPDU(tpduBytes []byte) (DeliverMessage, error) {
 	if trimmed, ok := TrimDeliverTPDUToDeclaredLength(tpduBytes); ok {
 		tpduBytes = trimmed
 	}
@@ -289,12 +302,13 @@ func DecodeDeliverTPDU(tpduBytes []byte) (sender string, text string, ts time.Ti
 	}
 	t, err := smspdu.Unmarshal(tpduBytes)
 	if err != nil {
-		return "", "", time.Time{}, ConcatInfo{}, err
+		return DeliverMessage{}, err
 	}
 	msg, err := smspdu.Decode([]*tpdu.TPDU{t})
 	if err != nil {
-		return "", "", time.Time{}, ConcatInfo{}, err
+		return DeliverMessage{}, err
 	}
+	var concat ConcatInfo
 	if t.UDH != nil {
 		if segments, seqno, mref, ok := t.UDH.ConcatInfo8(); ok && segments > 1 {
 			concat = ConcatInfo{IsConcat: true, Ref: mref, RefBits: 8, Total: segments, Seq: seqno}
@@ -302,10 +316,78 @@ func DecodeDeliverTPDU(tpduBytes []byte) (sender string, text string, ts time.Ti
 			concat = ConcatInfo{IsConcat: true, Ref: mref, RefBits: 16, Total: segments, Seq: seqno}
 		}
 	}
-	if t.SmsType() == tpdu.SmsDeliver {
-		return t.OA.Number(), strings.ToValidUTF8(string(msg), ""), t.SCTS.Time, concat, nil
+	content := NewTextContent(string(msg))
+	if alphabet, alphabetErr := t.DCS.Alphabet(); alphabetErr == nil && alphabet == tpdu.Alpha8Bit {
+		content = classifyBinarySMS(t, msg)
 	}
-	return "", strings.ToValidUTF8(string(msg), ""), time.Time{}, concat, nil
+	out := DeliverMessage{Content: content, Concat: concat}
+	if t.SmsType() == tpdu.SmsDeliver {
+		out.Sender = t.OA.Number()
+		out.Timestamp = t.SCTS.Time
+	}
+	return out, nil
+}
+
+func DecodeIncomingPDU(raw []byte) (DeliverMessage, error) {
+	if len(raw) == 0 {
+		return DeliverMessage{}, errors.New("SMS PDU empty")
+	}
+	candidates := incomingDeliverTPDUCandidates(raw)
+	if len(candidates) == 0 {
+		return DeliverMessage{}, errors.New("no supported SMS-DELIVER TPDU candidate")
+	}
+	errs := make([]error, 0, len(candidates))
+	for _, candidate := range candidates {
+		message, err := DecodeDeliverTPDU(candidate.tpdu)
+		if err == nil {
+			return message, nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", candidate.name, err))
+	}
+	return DeliverMessage{}, fmt.Errorf("decode incoming SMS PDU: %w", errors.Join(errs...))
+}
+
+type incomingDeliverTPDUCandidate struct {
+	name string
+	tpdu []byte
+}
+
+func incomingDeliverTPDUCandidates(raw []byte) []incomingDeliverTPDUCandidate {
+	candidates := make([]incomingDeliverTPDUCandidate, 0, 3)
+	appendCandidate := func(name string, candidate []byte) {
+		if !looksLikeDeliverTPDU(candidate) {
+			return
+		}
+		for _, existing := range candidates {
+			if bytes.Equal(existing.tpdu, candidate) {
+				return
+			}
+		}
+		candidates = append(candidates, incomingDeliverTPDUCandidate{
+			name: name,
+			tpdu: append([]byte(nil), candidate...),
+		})
+	}
+
+	appendCandidate("direct_tpdu", raw)
+	if len(raw) > 1 {
+		smscLen := int(raw[0])
+		if smscLen == 0 {
+			appendCandidate("full_pdu_smsc", raw[1:])
+		} else if smscLen >= 2 && 1+smscLen < len(raw) && raw[1]&0x80 != 0 {
+			appendCandidate("full_pdu_smsc", raw[1+smscLen:])
+		}
+	}
+	if class := ClassifyRPDU(raw); class.Name == "rp-data" {
+		if rpData, err := ParseRPDataWithAddresses(raw); err == nil {
+			appendCandidate("rp_data", rpData.UserData)
+		}
+	}
+	return candidates
+}
+
+func looksLikeDeliverTPDU(tpduBytes []byte) bool {
+	return len(tpduBytes) > 0 && tpduBytes[0]&0x03 == 0
 }
 
 func ParseStatusReportTPDU(tpduBytes []byte) (StatusReport, error) {

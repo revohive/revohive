@@ -1,28 +1,10 @@
 package smscodec
 
 import (
-	"encoding/hex"
 	"fmt"
 	"strings"
 
 	"github.com/warthog618/sms/encoding/tpdu"
-)
-
-// 常见 WAP Push / OTA 端口
-const (
-	wapPushPort16 = 2948
-)
-
-// binaryKind 二进制短信分类类型
-type binaryKind string
-
-const (
-	binaryKindUnknown         binaryKind = "unknown"
-	binaryKindOmaCP           binaryKind = "oma_cp"
-	binaryKindWAPSI           binaryKind = "wap_si"
-	binaryKindWAPSL           binaryKind = "wap_sl"
-	binaryKindMMSNotification binaryKind = "mms_notification"
-	binaryKindSIMOTA          binaryKind = "sim_ota_23048"
 )
 
 // udhPorts 统一承载 UDH 端口寻址解析结果。
@@ -47,6 +29,20 @@ func (p udhPorts) preferredDestPort() (uint16, bool) {
 	return 0, false
 }
 
+func (p udhPorts) metadata(pid, dcs byte) BinaryMetadata {
+	metadata := BinaryMetadata{PID: pid, DCS: dcs}
+	if p.Has16Bit {
+		metadata.DestinationPort = p.DestPort16
+		metadata.SourcePort = p.SrcPort16
+		metadata.PortBits = 16
+	} else if p.Has8Bit {
+		metadata.DestinationPort = uint16(p.DestPort8)
+		metadata.SourcePort = uint16(p.SrcPort8)
+		metadata.PortBits = 8
+	}
+	return metadata
+}
+
 func parseUDHPorts(udh tpdu.UserDataHeader) udhPorts {
 	out := udhPorts{}
 	for _, ie := range udh {
@@ -68,65 +64,54 @@ func parseUDHPorts(udh tpdu.UserDataHeader) udhPorts {
 	return out
 }
 
-type binarySMSClassification struct {
-	Kind            binaryKind
-	Label           string
-	SummaryLines    []string
-	RawHex          string
-	Payload         []byte
-	ContentType     string
-	DestPort        uint16
-	HasDestPort     bool
-	IsPossEncrypted bool
+func classifyBinarySMS(t *tpdu.TPDU, msg []byte) Content {
+	return ClassifyBinarySMS(msg, parseUDHPorts(t.UDH).metadata(byte(t.PID), byte(t.DCS)))
 }
 
-func classifyBinarySMS(t *tpdu.TPDU, msg []byte) binarySMSClassification {
-	rawHex := hex.EncodeToString(msg)
-	ports := parseUDHPorts(t.UDH)
-	destPort, hasDestPort := ports.preferredDestPort()
-
-	c := binarySMSClassification{
-		Kind:        binaryKindUnknown,
-		Label:       "二进制数据",
-		RawHex:      rawHex,
-		Payload:     msg,
-		DestPort:    destPort,
-		HasDestPort: hasDestPort,
+func ClassifyBinarySMS(msg []byte, metadata BinaryMetadata) Content {
+	c := Content{
+		Kind:    ContentKindBinary,
+		Label:   "二进制数据",
+		Raw:     append([]byte(nil), msg...),
+		Payload: append([]byte(nil), msg...),
+		Binary:  metadata,
 	}
 
 	wsp := parseWSPPush(msg)
 	if wsp.Ok {
-		c.Payload = wsp.Body
+		c.Payload = append([]byte(nil), wsp.Body...)
 		c.ContentType = wsp.ContentType
 		if c.ContentType != "" {
-			c.SummaryLines = append(c.SummaryLines, "content_type="+c.ContentType)
+			c.Summary = append(c.Summary, "content_type="+c.ContentType)
 		}
-		c.SummaryLines = append(c.SummaryLines, fmt.Sprintf("wsp_tid=0x%02x pdu=0x%02x", wsp.TransactionID, wsp.PDUType))
+		c.Summary = append(c.Summary, fmt.Sprintf("wsp_tid=0x%02x pdu=0x%02x", wsp.TransactionID, wsp.PDUType))
 	}
 
-	// OMA CP：优先由端口识别，其次由 content-type 识别。
-	if (hasDestPort && destPort == wapPushPort16) || isLikelyOMAContentType(c.ContentType) {
-		c.Kind = binaryKindOmaCP
+	// Port 2948 identifies WAP Push, not OMA CP by itself. Classify OMA CP
+	// only when its content type or WBXML public ID provides protocol evidence.
+	if isLikelyOMAContentType(c.ContentType) || isLikelyOMAWBXML(c.Payload) {
+		c.Kind = ContentKindOMACP
 		c.Label = "OMA CP 运营商配置短信"
 		if cfg, err := DecodeOmaCPFromTPDU(c.Payload); err == nil {
+			c.OMACP = cfg
 			summary := strings.Split(strings.TrimSpace(FormatOmaCPSummary(cfg)), "\n")
-			c.SummaryLines = append(c.SummaryLines, summary...)
+			c.Summary = append(c.Summary, summary...)
 		} else {
-			c.IsPossEncrypted = true
-			c.SummaryLines = append(c.SummaryLines, "wbxml_decode=failed (可能加密/非明文)")
+			c.PossiblyEncrypted = true
+			c.Summary = append(c.Summary, "wbxml_decode=failed (可能加密/非明文)")
 		}
 		return c
 	}
 
 	// WAP SI / SL
 	if isLikelySIContentType(c.ContentType) || isLikelySIWBXML(c.Payload) {
-		c.Kind = binaryKindWAPSI
+		c.Kind = ContentKindWAPSI
 		c.Label = "WAP SI Push"
 		addSISLHints(&c, c.Payload)
 		return c
 	}
 	if isLikelySLContentType(c.ContentType) || isLikelySLWBXML(c.Payload) {
-		c.Kind = binaryKindWAPSL
+		c.Kind = ContentKindWAPSL
 		c.Label = "WAP SL Push"
 		addSISLHints(&c, c.Payload)
 		return c
@@ -134,51 +119,26 @@ func classifyBinarySMS(t *tpdu.TPDU, msg []byte) binarySMSClassification {
 
 	// MMS Notification
 	if isLikelyMMSContentType(c.ContentType) || isLikelyMMSNotification(c.Payload) {
-		c.Kind = binaryKindMMSNotification
+		c.Kind = ContentKindMMSNotification
 		c.Label = "MMS Notification"
 		addMMSHints(&c, c.Payload)
 		return c
 	}
 
 	// SIM OTA (23.048) 分类识别（不解密）
-	if isLikelySIMOTA(t, c.Payload, c.ContentType, hasDestPort, destPort) {
-		c.Kind = binaryKindSIMOTA
+	if isLikelySIMOTA(metadata, c.Payload, c.ContentType) {
+		c.Kind = ContentKindSIMOTA
 		c.Label = "SIM OTA 23.048"
 		if spi, kic, kid, ok := tryParseSIMOTAHeader(c.Payload); ok {
-			c.SummaryLines = append(c.SummaryLines,
+			c.Summary = append(c.Summary,
 				fmt.Sprintf("spi=0x%04x kic=0x%02x kid=0x%02x", spi, kic, kid))
 		}
-		c.IsPossEncrypted = true
-		c.SummaryLines = append(c.SummaryLines, "decrypt=not_attempted")
+		c.PossiblyEncrypted = true
+		c.Summary = append(c.Summary, "decrypt=not_attempted")
 		return c
 	}
 
 	return c
-}
-
-func formatBinaryClassification(c binarySMSClassification) string {
-	var sb strings.Builder
-	sb.WriteString("[")
-	sb.WriteString(c.Label)
-	sb.WriteString("]")
-	sb.WriteString("\n")
-	if c.HasDestPort {
-		sb.WriteString(fmt.Sprintf("dest_port=%d\n", c.DestPort))
-	}
-	for _, line := range c.SummaryLines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		sb.WriteString(line)
-		sb.WriteString("\n")
-	}
-	if c.IsPossEncrypted {
-		sb.WriteString("security=可能加密\n")
-	}
-	sb.WriteString("raw=")
-	sb.WriteString(c.RawHex)
-	return sb.String()
 }
 
 type wspPush struct {
@@ -293,6 +253,11 @@ func isLikelyMMSContentType(ct string) bool {
 	return ct == "application/vnd.wap.mms-message"
 }
 
+func isLikelyOMAWBXML(data []byte) bool {
+	pid, ok := wbxmlPublicID(data)
+	return ok && pid == 0x0b
+}
+
 func wbxmlPublicID(data []byte) (uint32, bool) {
 	if len(data) < 3 {
 		return 0, false
@@ -316,12 +281,12 @@ func isLikelySLWBXML(data []byte) bool {
 	return ok && (pid == 0x06 || pid == 0x07)
 }
 
-func addSISLHints(c *binarySMSClassification, payload []byte) {
+func addSISLHints(c *Content, payload []byte) {
 	if u := extractURL(payload); u != "" {
-		c.SummaryLines = append(c.SummaryLines, "url="+u)
+		c.Summary = append(c.Summary, "url="+u)
 	}
 	if hint := extractPrintableHint(payload, 80); hint != "" {
-		c.SummaryLines = append(c.SummaryLines, "hint="+hint)
+		c.Summary = append(c.Summary, "hint="+hint)
 	}
 }
 
@@ -368,18 +333,18 @@ func isLikelyMMSNotification(payload []byte) bool {
 	return false
 }
 
-func addMMSHints(c *binarySMSClassification, payload []byte) {
+func addMMSHints(c *Content, payload []byte) {
 	if txid := extractTaggedCString(payload, 0x98); txid != "" {
-		c.SummaryLines = append(c.SummaryLines, "x_mms_transaction_id="+txid)
+		c.Summary = append(c.Summary, "x_mms_transaction_id="+txid)
 	}
 	if loc := extractTaggedCString(payload, 0x83); loc != "" {
-		c.SummaryLines = append(c.SummaryLines, "content_location="+loc)
+		c.Summary = append(c.Summary, "content_location="+loc)
 	}
 	if size, ok := extractTaggedUint(payload, 0x8e); ok {
-		c.SummaryLines = append(c.SummaryLines, fmt.Sprintf("message_size=%d", size))
+		c.Summary = append(c.Summary, fmt.Sprintf("message_size=%d", size))
 	}
 	if u := extractURL(payload); u != "" {
-		c.SummaryLines = append(c.SummaryLines, "url="+u)
+		c.Summary = append(c.Summary, "url="+u)
 	}
 }
 
@@ -409,25 +374,22 @@ func extractTaggedUint(data []byte, tag byte) (uint32, bool) {
 	return 0, false
 }
 
-func isLikelySIMOTA(t *tpdu.TPDU, payload []byte, ct string, hasDestPort bool, destPort uint16) bool {
+func isLikelySIMOTA(metadata BinaryMetadata, payload []byte, ct string) bool {
 	// 不把已识别的 WAP Push 家族误判成 SIM OTA
 	if ct != "" {
 		if isLikelyOMAContentType(ct) || isLikelySIContentType(ct) || isLikelySLContentType(ct) || isLikelyMMSContentType(ct) {
 			return false
 		}
 	}
-	if hasDestPort && destPort == wapPushPort16 {
+	if metadata.PortBits != 0 && metadata.DestinationPort == WAPPushPort {
 		return false
 	}
 
-	pidVal := byte(t.PID)
-	dcsVal := byte(t.DCS)
-
 	// SMS-PP 下载常见 PID=0x7F；DCS class2 也常见于 SIM 下载。
-	if pidVal == 0x7f {
+	if metadata.PID == 0x7f {
 		return true
 	}
-	if isLikelyClass2(dcsVal) {
+	if isLikelyClass2(metadata.DCS) {
 		_, _, _, ok := tryParseSIMOTAHeader(payload)
 		if ok {
 			return true

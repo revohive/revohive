@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestVoWiFiHostImportsExternalRuntimehostOnly(t *testing.T) {
+func TestVoWiFiHostImportsApprovedPublicPackages(t *testing.T) {
 	repoRoot := filepath.Clean(filepath.Join("..", ".."))
 	scanRoots := []string{"cmd", "internal"}
 	allowedVoWiFiImports := map[string]bool{
@@ -22,6 +22,7 @@ func TestVoWiFiHostImportsExternalRuntimehostOnly(t *testing.T) {
 		"github.com/iniwex5/vowifi-go/runtimehost/simauth":     true,
 		"github.com/iniwex5/vowifi-go/runtimehost/voiceclient": true,
 		"github.com/iniwex5/vowifi-go/runtimehost/voicehost":   true,
+		"github.com/iniwex5/vowifi-go/smscodec":                true,
 	}
 	var offenders []string
 	fset := token.NewFileSet()
@@ -64,7 +65,7 @@ func TestVoWiFiHostImportsExternalRuntimehostOnly(t *testing.T) {
 	}
 
 	if len(offenders) > 0 {
-		t.Fatalf("VoHive must import only approved vowifi-go runtimehost public packages:\n%s", strings.Join(offenders, "\n"))
+		t.Fatalf("VoHive must import only approved vowifi-go public packages:\n%s", strings.Join(offenders, "\n"))
 	}
 }
 

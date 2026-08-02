@@ -76,8 +76,9 @@ func (r vowifiSMSHistoryRecorder) RecordReceived(e eventhost.SMSReceived) (vowif
 	}
 	localPhone := r.localPhone(imsi)
 	ts := r.eventTime(e.Time)
+	content := e.Content.DisplayText()
 
-	dup, err := db.HasDuplicateReceivedSMS(imsi, localPhone, e.Sender, localPhone, e.Content, ts, vowifiReceivedSMSDuplicateWindow)
+	dup, err := db.HasDuplicateReceivedSMS(imsi, localPhone, e.Sender, localPhone, content, ts, vowifiReceivedSMSDuplicateWindow)
 	if err != nil {
 		return vowifiSMSRecordResult{}, err
 	}
@@ -85,7 +86,7 @@ func (r vowifiSMSHistoryRecorder) RecordReceived(e eventhost.SMSReceived) (vowif
 		return vowifiSMSRecordResult{Duplicate: true}, nil
 	}
 
-	err = db.SaveSMSWithLocalPhone(imsi, localPhone, strings.TrimSpace(e.Sender), localPhone, e.Content, 1, 0, ts)
+	err = db.SaveSMSWithLocalPhone(imsi, localPhone, strings.TrimSpace(e.Sender), localPhone, content, 1, 0, ts)
 	if err != nil {
 		return vowifiSMSRecordResult{}, err
 	}

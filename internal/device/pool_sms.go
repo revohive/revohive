@@ -14,9 +14,8 @@ import (
 	qmicore "github.com/iniwex5/vohive/internal/qmi"
 	"github.com/iniwex5/vohive/internal/smsnotify"
 	"github.com/iniwex5/vohive/pkg/logger"
-	"github.com/iniwex5/vohive/pkg/smscodec"
+	"github.com/iniwex5/vowifi-go/smscodec"
 
-	qmimanager "github.com/iniwex5/quectel-qmi-go/pkg/manager"
 	"github.com/iniwex5/quectel-qmi-go/pkg/qmi"
 )
 
@@ -49,14 +48,23 @@ func (w *Worker) qmiSMSStorageHasIndex(storage uint8, index uint32) bool {
 	return false
 }
 
-func (w *Worker) readIncomingSMSQMI(storage uint8, index uint32) (*qmimanager.DecodedSMS, uint8, error) {
+func (w *Worker) readIncomingSMSQMI(storage uint8, index uint32) (smscodec.DeliverMessage, uint8, error) {
 	smsCore := w.smsQMICore()
 	if smsCore == nil {
-		return nil, storage, fmt.Errorf("qmi sms core not available")
+		return smscodec.DeliverMessage{}, storage, fmt.Errorf("qmi sms core not available")
+	}
+	read := func(candidate uint8) (smscodec.DeliverMessage, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		raw, err := smsCore.WMSRawReadMessage(ctx, candidate, index)
+		if err != nil {
+			return smscodec.DeliverMessage{}, err
+		}
+		return smscodec.DecodeIncomingPDU(raw)
 	}
 
 	if storage == 0 || storage == 1 {
-		sms, err := smsCore.ReadSMS(storage, index)
+		sms, err := read(storage)
 		if err == nil {
 			return sms, storage, nil
 		}
@@ -72,23 +80,23 @@ func (w *Worker) readIncomingSMSQMI(storage uint8, index uint32) (*qmimanager.De
 				"fallback_storage", alternate,
 				"err", err,
 			)
-			sms, fallbackErr := smsCore.ReadSMS(alternate, index)
+			sms, fallbackErr := read(alternate)
 			if fallbackErr == nil {
 				return sms, alternate, nil
 			}
-			return nil, alternate, fallbackErr
+			return smscodec.DeliverMessage{}, alternate, fallbackErr
 		}
-		return nil, storage, err
+		return smscodec.DeliverMessage{}, storage, err
 	}
 
 	for _, candidate := range []uint8{1, 0} {
-		sms, err := smsCore.ReadSMS(candidate, index)
+		sms, err := read(candidate)
 		if err == nil {
 			return sms, candidate, nil
 		}
 	}
 
-	return nil, storage, fmt.Errorf("QMI 短信读取失败: index=%d", index)
+	return smscodec.DeliverMessage{}, storage, fmt.Errorf("QMI 短信读取失败: index=%d", index)
 }
 
 func (w *Worker) CheckAllSMSQMI() error {
@@ -167,13 +175,13 @@ func (w *Worker) CheckAllSMSQMI() error {
 func (w *Worker) handleNewSMSQMI(storage uint8, index uint32) {
 	logger.Info(fmt.Sprintf("[%s] 收到新短信通知 (QMI)", w.ID), "index", index, "storage", storage)
 
-	sms, actualStorage, err := w.readIncomingSMSQMI(storage, index)
+	message, actualStorage, err := w.readIncomingSMSQMI(storage, index)
 	if err != nil {
 		logger.Error(fmt.Sprintf("[%s] 读取短信失败 (QMI)", w.ID), "index", index, "storage", storage, "err", err)
 		return
 	}
 
-	w.processDecodedSMSQMI(sms)
+	w.processDecodedSMSQMI(message)
 
 	if smsCore := w.smsQMICore(); smsCore != nil {
 		if err := smsCore.WMSDeleteMessage(context.Background(), actualStorage, index); err != nil {
@@ -200,7 +208,7 @@ func (w *Worker) handleNewSMSRawQMI(info qmicore.RawSMSIndication) {
 		"format", info.Format,
 	)
 
-	sms, err := qmimanager.DecodeIncomingSMSPDU(info.PDU, qmiSMSStorageUnknown, ^uint32(0))
+	message, err := smscodec.DecodeIncomingPDU(info.PDU)
 	if err != nil {
 		logger.Error(fmt.Sprintf("[%s] 解析原始短信失败 (QMI)", w.ID),
 			"pdu_len", len(info.PDU),
@@ -214,7 +222,7 @@ func (w *Worker) handleNewSMSRawQMI(info qmicore.RawSMSIndication) {
 		return
 	}
 
-	w.processDecodedSMSQMI(sms)
+	w.processDecodedSMSQMI(message)
 	w.ackRawSMSQMI(info, "processed")
 }
 
@@ -249,28 +257,19 @@ func rawSMSPDUHexForLog(pdu []byte) string {
 	return strings.ToUpper(hex.EncodeToString(pdu[:maxRawSMSLogBytes])) + "...(truncated)"
 }
 
-func (w *Worker) processDecodedSMSQMI(sms *qmimanager.DecodedSMS) {
-	if sms == nil {
-		return
-	}
-
-	if sms.IsConcat {
-		concat := smscodec.ConcatInfo{
-			IsConcat: true,
-			Ref:      sms.ConcatRef,
-			Total:    sms.ConcatTotal,
-			Seq:      sms.ConcatSeq,
-		}
-		logger.Debug(fmt.Sprintf("[%s] 收到 QMI 短信分片", w.ID), "ref", sms.ConcatRef, "seq", sms.ConcatSeq, "total", sms.ConcatTotal)
-		complete, full := w.reassembler.Add(sms.Sender, concat, sms.Message)
+func (w *Worker) processDecodedSMSQMI(message smscodec.DeliverMessage) {
+	if message.Concat.IsConcat {
+		logger.Debug(fmt.Sprintf("[%s] 收到 QMI 短信分片", w.ID), "ref", message.Concat.Ref, "seq", message.Concat.Seq, "total", message.Concat.Total)
+		complete, full := w.reassembler.Add(message.Sender, message.Concat, message.Content)
 		if !complete {
 			return
 		}
-		sms.Message = full
-		logger.Info(fmt.Sprintf("[%s] QMI 长短信重组完成", w.ID), "total", sms.ConcatTotal)
+		message.Content = full
+		logger.Info(fmt.Sprintf("[%s] QMI 长短信重组完成", w.ID), "total", message.Concat.Total)
+		message.Concat = smscodec.ConcatInfo{}
 	}
 
-	w.processSMS(sms.Sender, sms.Message, sms.Timestamp)
+	w.processSMS(message)
 }
 
 func (w *Worker) cleanupFragmentCache(ttl time.Duration) {
@@ -418,11 +417,15 @@ func (w *Worker) ProbeDeviceHealth() (bool, error) {
 	return false, nil
 }
 
-func (w *Worker) processSMS(sender, content string, timestamp time.Time) {
-	logger.Info(fmt.Sprintf("[%s] 处理新短信", w.ID), "sender", sender, "content_len", len(content))
+func (w *Worker) processSMS(message smscodec.DeliverMessage) {
+	if message.Timestamp.IsZero() {
+		message.Timestamp = time.Now()
+	}
+	content := message.Content.DisplayText()
+	logger.Info(fmt.Sprintf("[%s] 处理新短信", w.ID), "sender", message.Sender, "content_len", len(content), "content_kind", message.Content.Kind)
 
-	if smsnotify.ShouldSuppressReceivedSMS(content) {
-		logger.Info(fmt.Sprintf("[%s] 短信已过滤（运营商 OTA/不可解码二进制包）", w.ID), "sender", sender)
+	if smsnotify.ShouldSuppressReceivedSMS(message.Content) {
+		logger.Info(fmt.Sprintf("[%s] 短信已过滤（运营商 OTA/不可解码二进制包）", w.ID), "sender", message.Sender)
 		return
 	}
 
@@ -438,12 +441,12 @@ func (w *Worker) processSMS(sender, content string, timestamp time.Time) {
 		}
 	}
 	if imsi != "" {
-		if err := db.SaveSMS(imsi, sender, "", content, 1, 0, timestamp); err != nil {
+		if err := db.SaveSMS(imsi, message.Sender, "", content, 1, 0, message.Timestamp); err != nil {
 			logger.Warn(fmt.Sprintf("[%s] 保存短信到数据库失败", w.ID), "err", err)
 		}
 	}
 
 	if notifier := w.Pool.getNotifier(); notifier != nil {
-		notifier.NotifySMS(w.ID, sender, content, timestamp)
+		notifier.NotifySMS(w.ID, message.Sender, content, message.Timestamp)
 	}
 }

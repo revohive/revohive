@@ -3,7 +3,6 @@ package smscodec
 import (
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 )
@@ -12,7 +11,7 @@ type Fragment struct {
 	Ref     int
 	Total   int
 	Seq     int
-	Content string
+	Content Content
 	Time    time.Time
 }
 
@@ -25,7 +24,7 @@ func NewReassembler() *Reassembler {
 	return &Reassembler{cache: make(map[string][]Fragment)}
 }
 
-func (r *Reassembler) Add(sender string, concat ConcatInfo, content string) (complete bool, fullContent string) {
+func (r *Reassembler) Add(sender string, concat ConcatInfo, content Content) (complete bool, fullContent Content) {
 	if !concat.IsConcat {
 		return true, content
 	}
@@ -33,11 +32,11 @@ func (r *Reassembler) Add(sender string, concat ConcatInfo, content string) (com
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	key := fmt.Sprintf("%s_%d", sender, concat.Ref)
+	key := fmt.Sprintf("%s_%d_%d", sender, concat.Ref, concat.RefBits)
 	fragments := r.cache[key]
 	for _, f := range fragments {
 		if f.Seq == concat.Seq {
-			return false, ""
+			return false, Content{}
 		}
 	}
 	fragments = append(fragments, Fragment{
@@ -50,16 +49,16 @@ func (r *Reassembler) Add(sender string, concat ConcatInfo, content string) (com
 	r.cache[key] = fragments
 
 	if len(fragments) != concat.Total {
-		return false, ""
+		return false, Content{}
 	}
 
 	sort.Slice(fragments, func(i, j int) bool { return fragments[i].Seq < fragments[j].Seq })
-	var full strings.Builder
+	parts := make([]Content, 0, len(fragments))
 	for _, f := range fragments {
-		full.WriteString(f.Content)
+		parts = append(parts, f.Content)
 	}
 	delete(r.cache, key)
-	return true, full.String()
+	return true, AssembleContents(parts)
 }
 
 func (r *Reassembler) Cleanup(ttl time.Duration) {

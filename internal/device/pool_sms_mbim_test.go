@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/iniwex5/vohive/internal/backend"
-	"github.com/iniwex5/vohive/pkg/smscodec"
+	"github.com/iniwex5/vowifi-go/smscodec"
 )
 
 func TestSMSModeMBIMString(t *testing.T) {
@@ -17,35 +17,35 @@ func TestSMSModeMBIMString(t *testing.T) {
 
 func TestDecodeMBIMDeliverPDU(t *testing.T) {
 	pduHex := "00" + "04038101F100006250724190410A3754747A0E4ABBCD6F793B4C4FBFDDA0F41CE47ED341617B38CD0E8BD96590F92D07E5DF7539283C1EBFEB6E3A889E87971B"
-	sender, text, ts, concat, err := decodeMBIMDeliverPDUHex(pduHex)
+	message, err := decodeMBIMDeliverPDUHex(pduHex)
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
-	if sender != "101" {
-		t.Fatalf("sender=%q want 101", sender)
+	if message.Sender != "101" {
+		t.Fatalf("sender=%q want 101", message.Sender)
 	}
-	if text != "This information is not available for your account type" {
+	if text := message.Content.DisplayText(); text != "This information is not available for your account type" {
 		t.Fatalf("text=%q", text)
 	}
-	if ts.IsZero() {
+	if message.Timestamp.IsZero() {
 		t.Fatal("timestamp should be populated")
 	}
-	if concat.IsConcat {
-		t.Fatalf("concat=%+v, want non-concat", concat)
+	if message.Concat.IsConcat {
+		t.Fatalf("concat=%+v, want non-concat", message.Concat)
 	}
 }
 
 func TestDecodeMBIMDeliverPDUConcatMetadata(t *testing.T) {
 	pduHex := smscodecFixedSlotPaddedPDU()
-	sender, text, ts, concat, err := decodeMBIMDeliverPDUHex(pduHex)
+	message, err := decodeMBIMDeliverPDUHex(pduHex)
 	if err != nil {
 		t.Fatalf("decodeMBIMDeliverPDUHex() error = %v", err)
 	}
-	if sender == "" || text == "" || ts.IsZero() {
-		t.Fatalf("unexpected decode result sender=%q text=%q ts=%v", sender, text, ts)
+	if message.Sender == "" || message.Content.DisplayText() == "" || message.Timestamp.IsZero() {
+		t.Fatalf("unexpected decode result sender=%q text=%q ts=%v", message.Sender, message.Content.DisplayText(), message.Timestamp)
 	}
-	if !concat.IsConcat || concat.Total != 4 || concat.Seq != 2 {
-		t.Fatalf("concat=%+v, want total=4 seq=2", concat)
+	if !message.Concat.IsConcat || message.Concat.Total != 4 || message.Concat.Seq != 2 {
+		t.Fatalf("concat=%+v, want total=4 seq=2", message.Concat)
 	}
 }
 
@@ -117,11 +117,11 @@ func (s *mbimInboxBackendStub) DeleteSMS(_ context.Context, index int) error {
 
 func TestDrainMBIMInboxReassemblesAndDeletesSegments(t *testing.T) {
 	pduHex := smscodecFixedSlotPaddedPDU()
-	sender, part2, ts, concat, err := decodeMBIMDeliverPDUHex(pduHex)
+	message, err := decodeMBIMDeliverPDUHex(pduHex)
 	if err != nil {
 		t.Fatalf("decodeMBIMDeliverPDUHex() error = %v", err)
 	}
-	if !concat.IsConcat {
+	if !message.Concat.IsConcat {
 		t.Fatal("fixture should be concat")
 	}
 
@@ -139,23 +139,23 @@ func TestDrainMBIMInboxReassemblesAndDeletesSegments(t *testing.T) {
 		Pool:        pool,
 		reassembler: smscodec.NewReassembler(),
 	}
-	w.reassembler.Add(sender, smscodec.ConcatInfo{IsConcat: true, Ref: concat.Ref, Total: 4, Seq: 1}, "part1-")
-	w.reassembler.Add(sender, smscodec.ConcatInfo{IsConcat: true, Ref: concat.Ref, Total: 4, Seq: 3}, "-part3")
-	w.reassembler.Add(sender, smscodec.ConcatInfo{IsConcat: true, Ref: concat.Ref, Total: 4, Seq: 4}, "-part4")
+	w.reassembler.Add(message.Sender, smscodec.ConcatInfo{IsConcat: true, Ref: message.Concat.Ref, RefBits: message.Concat.RefBits, Total: 4, Seq: 1}, smscodec.NewTextContent("part1-"))
+	w.reassembler.Add(message.Sender, smscodec.ConcatInfo{IsConcat: true, Ref: message.Concat.Ref, RefBits: message.Concat.RefBits, Total: 4, Seq: 3}, smscodec.NewTextContent("-part3"))
+	w.reassembler.Add(message.Sender, smscodec.ConcatInfo{IsConcat: true, Ref: message.Concat.Ref, RefBits: message.Concat.RefBits, Total: 4, Seq: 4}, smscodec.NewTextContent("-part4"))
 
 	w.drainMBIMInbox(context.Background(), "test")
 
 	if len(notifier.sms) != 1 {
 		t.Fatalf("notifier sms count = %d, want 1", len(notifier.sms))
 	}
-	if notifier.sms[0].Sender != sender {
-		t.Fatalf("sender = %q, want %q", notifier.sms[0].Sender, sender)
+	if notifier.sms[0].Sender != message.Sender {
+		t.Fatalf("sender = %q, want %q", notifier.sms[0].Sender, message.Sender)
 	}
-	if notifier.sms[0].Content != "part1-"+part2+"-part3-part4" {
+	if notifier.sms[0].Content != "part1-"+message.Content.DisplayText()+"-part3-part4" {
 		t.Fatalf("content = %q", notifier.sms[0].Content)
 	}
-	if notifier.sms[0].Timestamp.IsZero() || !notifier.sms[0].Timestamp.Equal(ts) {
-		t.Fatalf("timestamp = %v, want decoded timestamp %v", notifier.sms[0].Timestamp, ts)
+	if notifier.sms[0].Timestamp.IsZero() || !notifier.sms[0].Timestamp.Equal(message.Timestamp) {
+		t.Fatalf("timestamp = %v, want decoded timestamp %v", notifier.sms[0].Timestamp, message.Timestamp)
 	}
 	if len(backendStub.deletedIdx) != 1 || backendStub.deletedIdx[0] != 1 {
 		t.Fatalf("deletedIdx = %v, want [1]", backendStub.deletedIdx)

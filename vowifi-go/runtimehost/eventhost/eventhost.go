@@ -3,6 +3,8 @@ package eventhost
 import (
 	"context"
 	"time"
+
+	"github.com/iniwex5/vowifi-go/smscodec"
 )
 
 const (
@@ -28,7 +30,7 @@ type Dispatcher interface {
 type SMSReceived struct {
 	DevID   string
 	Sender  string
-	Content string
+	Content smscodec.Content
 	Time    time.Time
 }
 

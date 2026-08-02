@@ -1,9 +1,11 @@
 package smscodec
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
+	smspdu "github.com/warthog618/sms"
 	"github.com/warthog618/sms/encoding/tpdu"
 )
 
@@ -40,7 +42,7 @@ func TestParseWSPPushContentTypeToken(t *testing.T) {
 	}
 }
 
-func TestClassifyBinarySMS_OmaCPByPort(t *testing.T) {
+func TestClassifyBinarySMS_OMACPByWBXMLOnWAPPushPort(t *testing.T) {
 	msg := buildTestWBXML()
 	tp := &tpdu.TPDU{
 		UDH: tpdu.UserDataHeader{
@@ -48,15 +50,26 @@ func TestClassifyBinarySMS_OmaCPByPort(t *testing.T) {
 		},
 	}
 	c := classifyBinarySMS(tp, msg)
-	if c.Kind != binaryKindOmaCP {
+	if c.Kind != ContentKindOMACP {
 		t.Fatalf("应识别为 OMA CP，实际: %s", c.Kind)
 	}
-	out := formatBinaryClassification(c)
+	out := c.DisplayText()
 	if !strings.Contains(out, "[OMA CP 运营商配置短信]") {
 		t.Fatalf("输出缺少 OMA CP 标签: %s", out)
 	}
 	if !strings.Contains(out, "raw=") {
 		t.Fatalf("输出缺少 raw 字段: %s", out)
+	}
+}
+
+func TestClassifyBinarySMSDoesNotTreatWAPPushPortAsOMACP(t *testing.T) {
+	c := ClassifyBinarySMS([]byte{0xde, 0xad, 0xbe, 0xef}, BinaryMetadata{
+		DestinationPort: WAPPushPort,
+		SourcePort:      9200,
+		PortBits:        16,
+	})
+	if c.Kind != ContentKindBinary || c.PossiblyEncrypted {
+		t.Fatalf("classification = %+v", c)
 	}
 }
 
@@ -68,10 +81,10 @@ func TestClassifyBinarySMS_WAPSI(t *testing.T) {
 	msg = append(msg, body...)
 
 	c := classifyBinarySMS(&tpdu.TPDU{}, msg)
-	if c.Kind != binaryKindWAPSI {
+	if c.Kind != ContentKindWAPSI {
 		t.Fatalf("应识别为 WAP SI，实际: %s", c.Kind)
 	}
-	out := formatBinaryClassification(c)
+	out := c.DisplayText()
 	if !strings.Contains(out, "url=https://example.com/si") {
 		t.Fatalf("应提取 URL，实际: %s", out)
 	}
@@ -89,10 +102,10 @@ func TestClassifyBinarySMS_MMSNotification(t *testing.T) {
 	msg = append(msg, body...)
 
 	c := classifyBinarySMS(&tpdu.TPDU{}, msg)
-	if c.Kind != binaryKindMMSNotification {
+	if c.Kind != ContentKindMMSNotification {
 		t.Fatalf("应识别为 MMS Notification，实际: %s", c.Kind)
 	}
-	out := formatBinaryClassification(c)
+	out := c.DisplayText()
 	if !strings.Contains(out, "x_mms_transaction_id=tx1") {
 		t.Fatalf("应提取 transaction id，实际: %s", out)
 	}
@@ -106,10 +119,10 @@ func TestClassifyBinarySMS_SIMOTA(t *testing.T) {
 	msg := []byte{0x00, 0x05, 0x11, 0x22, 0x33, 0x44, 0x55}
 	tp := &tpdu.TPDU{PID: 0x7F}
 	c := classifyBinarySMS(tp, msg)
-	if c.Kind != binaryKindSIMOTA {
+	if c.Kind != ContentKindSIMOTA {
 		t.Fatalf("应识别为 SIM OTA，实际: %s", c.Kind)
 	}
-	out := formatBinaryClassification(c)
+	out := c.DisplayText()
 	if !strings.Contains(out, "[SIM OTA 23.048]") {
 		t.Fatalf("缺少 SIM OTA 标签: %s", out)
 	}
@@ -121,11 +134,71 @@ func TestClassifyBinarySMS_SIMOTA(t *testing.T) {
 func TestClassifyBinarySMS_UnknownFallback(t *testing.T) {
 	msg := []byte{0xde, 0xad, 0xbe, 0xef}
 	c := classifyBinarySMS(&tpdu.TPDU{}, msg)
-	if c.Kind != binaryKindUnknown {
+	if c.Kind != ContentKindBinary {
 		t.Fatalf("应回退 unknown，实际: %s", c.Kind)
 	}
-	out := formatBinaryClassification(c)
+	out := c.DisplayText()
 	if !strings.Contains(out, "[二进制数据]") || !strings.Contains(out, "raw=deadbeef") {
 		t.Fatalf("unknown 输出不符合预期: %s", out)
+	}
+}
+
+func TestDecodeDeliverTPDUReturnsStructuredOMACP(t *testing.T) {
+	wbxml := buildTestWBXML()
+	wsp := append([]byte{0x01, 0x06, 0x01, 0xB0}, wbxml...)
+	template := tpdu.TPDU{}
+	template.SetUDH(tpdu.UserDataHeader{
+		{ID: 0x05, Data: []byte{0x0B, 0x84, 0x23, 0xF0}},
+	})
+	pdus, err := smspdu.Encode(
+		wsp,
+		smspdu.WithTemplate(template),
+		smspdu.AsDeliver,
+		smspdu.From("+15551230000"),
+		smspdu.As8Bit,
+	)
+	if err != nil {
+		t.Fatalf("Encode() error = %v", err)
+	}
+	if len(pdus) != 1 {
+		t.Fatalf("TPDU count = %d, want 1", len(pdus))
+	}
+	raw, err := pdus[0].MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary() error = %v", err)
+	}
+
+	message, err := DecodeDeliverTPDU(raw)
+	if err != nil {
+		t.Fatalf("DecodeDeliverTPDU() error = %v", err)
+	}
+	if message.Content.Kind != ContentKindOMACP || message.Content.OMACP == nil {
+		t.Fatalf("content = %+v", message.Content)
+	}
+	if message.Content.Binary.PortBits != 16 || message.Content.Binary.DestinationPort != 2948 {
+		t.Fatalf("binary metadata = %+v", message.Content.Binary)
+	}
+	if !bytes.Equal(message.Content.Raw, wsp) {
+		t.Fatalf("raw payload = %x, want %x", message.Content.Raw, wsp)
+	}
+}
+
+func TestAssembleContentsClassifiesCompleteBinaryPayload(t *testing.T) {
+	raw := buildTestWBXML()
+	metadata := BinaryMetadata{DestinationPort: 2948, SourcePort: 9200, PortBits: 16}
+	parts := []Content{
+		ClassifyBinarySMS(raw[:3], metadata),
+		ClassifyBinarySMS(raw[3:], metadata),
+	}
+	if parts[0].OMACP != nil || parts[1].OMACP != nil {
+		t.Fatalf("partial classifications = %+v / %+v", parts[0], parts[1])
+	}
+
+	assembled := AssembleContents(parts)
+	if assembled.Kind != ContentKindOMACP || assembled.OMACP == nil || assembled.PossiblyEncrypted {
+		t.Fatalf("assembled = %+v", assembled)
+	}
+	if !bytes.Equal(assembled.Raw, raw) {
+		t.Fatalf("assembled raw = %x, want %x", assembled.Raw, raw)
 	}
 }

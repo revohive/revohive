@@ -54,10 +54,11 @@ func (d poolVoWiFiRuntimeDispatcher) Dispatch(ctx context.Context, e eventhost.E
 			logger.Info("VoWiFi 短信重复（通过数据库去重兜底），不进行重复通知推送", "device", sms.DevID, "sender", sms.Sender)
 			return
 		}
+		content := sms.Content.DisplayText()
 		if withSource, ok := notifier.(SMSSourceNotifier); ok {
-			withSource.NotifySMSWithSource(sms.DevID, sms.Sender, sms.Content, "VoWiFi", sms.Time)
+			withSource.NotifySMSWithSource(sms.DevID, sms.Sender, content, "VoWiFi", sms.Time)
 		} else {
-			notifier.NotifySMS(sms.DevID, sms.Sender, sms.Content, sms.Time)
+			notifier.NotifySMS(sms.DevID, sms.Sender, content, sms.Time)
 		}
 	}
 

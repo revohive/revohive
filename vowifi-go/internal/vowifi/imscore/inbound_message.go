@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/emiago/sipgo/sip"
-	"github.com/iniwex5/vowifi-go/internal/smscodec"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
+	"github.com/iniwex5/vowifi-go/smscodec"
 	"go.uber.org/zap"
 )
 
@@ -27,7 +27,7 @@ type InboundSMSResult struct {
 	Kind           string
 	MessageRef     byte
 	Sender         string
-	Content        string
+	Content        smscodec.Content
 	Report         smscodec.StatusReport
 	DeliveryState  string
 	SIPResponse    *sip.Response
@@ -142,7 +142,7 @@ func (s *Service) handleInboundRPData(ctx context.Context, req *sip.Request, rpd
 		return out, nil
 	}
 
-	sender, text, ts, concat, err := smscodec.DecodeDeliverTPDU(parsed.UserData)
+	message, err := smscodec.DecodeDeliverTPDU(parsed.UserData)
 	if err != nil {
 		res := sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Bad Request", nil)
 		return InboundSMSResult{Kind: "bad-tpdu", SIPResponse: res}, err
@@ -150,38 +150,46 @@ func (s *Service) handleInboundRPData(ctx context.Context, req *sip.Request, rpd
 	if err := s.prepareRPAck(req, &out, rpMR); err != nil {
 		return out, err
 	}
-	if strings.TrimSpace(sender) == "" {
-		sender = parsed.Originator
+	if strings.TrimSpace(message.Sender) == "" {
+		message.Sender = parsed.Originator
 	}
-	if ts.IsZero() {
-		ts = s.now()
+	if message.Timestamp.IsZero() {
+		message.Timestamp = s.now()
 	}
 	s.maybeNotifySMSReady(ctx)
 	var fragmentAckKey string
 	var fragmentAckSeq int
-	if concat.IsConcat {
-		assembled := s.handleSMSFragment(sender, text, concat, parsed.Originator, fragmentLocalIdentity(s, req), firstHeaderValue(req, "Call-ID"))
+	localIdentity := fragmentLocalIdentity(s, req)
+	if message.Concat.IsConcat {
+		assembled := s.handleSMSFragment(message.Sender, message.Content, message.Concat, parsed.Originator, localIdentity, firstHeaderValue(req, "Call-ID"))
 		fragmentAckKey = assembled.Key
 		fragmentAckSeq = assembled.Seq
 		if !assembled.Complete {
 			out.Kind = "fragment"
-			out.Sender = sender
-			out.Content = ""
+			out.Sender = message.Sender
+			out.Content = smscodec.Content{}
 			out.fragmentAckKey = fragmentAckKey
 			out.fragmentAckSeq = fragmentAckSeq
 			s.completeRPAck(ctx, &out, sendAckSync)
 			return out, nil
 		}
-		text = assembled.Content
+		message.Content = assembled.Content
 	}
-	out.Sender = sender
-	out.Content = text
+	out.Sender = message.Sender
+	out.Content = message.Content
+	if !s.shouldDispatchMTSMS(message.Sender, parsed.Originator, parsed.Destination, localIdentity, message.Timestamp, message.Content, message.Concat) {
+		out.Kind = "duplicate"
+		out.fragmentAckKey = fragmentAckKey
+		out.fragmentAckSeq = fragmentAckSeq
+		s.completeRPAck(ctx, &out, sendAckSync)
+		return out, nil
+	}
 	if s.dispatch != nil {
 		s.dispatch.Dispatch(ctx, eventhost.SMSReceived{
 			DevID:   s.deviceID,
-			Sender:  sender,
-			Content: text,
-			Time:    ts,
+			Sender:  message.Sender,
+			Content: message.Content,
+			Time:    message.Timestamp,
 		})
 	}
 	out.fragmentAckKey = fragmentAckKey

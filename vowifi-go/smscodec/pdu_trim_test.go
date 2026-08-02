@@ -38,15 +38,15 @@ func TestDecodeDeliverTPDUTrimsFixedSlotPadding(t *testing.T) {
 	smscLen := int(b[0])
 	tpduBytes := b[1+smscLen:]
 
-	_, text, _, concat, err := DecodeDeliverTPDU(tpduBytes)
+	message, err := DecodeDeliverTPDU(tpduBytes)
 	if err != nil {
 		t.Fatalf("DecodeDeliverTPDU() error = %v", err)
 	}
-	if text == "" {
+	if message.Content.DisplayText() == "" {
 		t.Fatal("DecodeDeliverTPDU() text is empty")
 	}
-	if !concat.IsConcat || concat.Total != 4 || concat.Seq != 2 {
-		t.Fatalf("concat=%+v, want total=4 seq=2", concat)
+	if !message.Concat.IsConcat || message.Concat.Total != 4 || message.Concat.Seq != 2 {
+		t.Fatalf("concat=%+v, want total=4 seq=2", message.Concat)
 	}
 }
 
@@ -56,18 +56,18 @@ func TestDecodeDeliverTPDUAcceptsNonZeroGSM7SpareBits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sender, text, _, concat, err := DecodeDeliverTPDU(tpduBytes)
+	message, err := DecodeDeliverTPDU(tpduBytes)
 	if err != nil {
 		t.Fatalf("DecodeDeliverTPDU() error = %v", err)
 	}
-	if sender != "101" {
-		t.Fatalf("sender=%q want 101", sender)
+	if message.Sender != "101" {
+		t.Fatalf("sender=%q want 101", message.Sender)
 	}
-	if text != "This information is not available for your account type" {
+	if text := message.Content.DisplayText(); text != "This information is not available for your account type" {
 		t.Fatalf("text=%q", text)
 	}
-	if concat.IsConcat {
-		t.Fatalf("concat=%+v, want non-concat", concat)
+	if message.Concat.IsConcat {
+		t.Fatalf("concat=%+v, want non-concat", message.Concat)
 	}
 }
 

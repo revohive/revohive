@@ -9,10 +9,11 @@ import (
 	"time"
 
 	"github.com/emiago/sipgo/sip"
-	"github.com/iniwex5/vowifi-go/internal/smscodec"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
+	"github.com/iniwex5/vowifi-go/smscodec"
 	smspdu "github.com/warthog618/sms"
+	"github.com/warthog618/sms/encoding/tpdu"
 )
 
 func TestServiceHandleInboundMESSAGEReceivesSMSAndSendsRPACK(t *testing.T) {
@@ -44,7 +45,7 @@ func TestServiceHandleInboundMESSAGEReceivesSMSAndSendsRPACK(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleInboundMESSAGE: %v", err)
 	}
-	if out.Kind != "rp-data" || out.MessageRef != 0x33 || out.Sender != "+15551230000" || out.Content != "hello" {
+	if out.Kind != "rp-data" || out.MessageRef != 0x33 || out.Sender != "+15551230000" || out.Content.DisplayText() != "hello" {
 		t.Fatalf("out=%+v", out)
 	}
 	if out.SIPResponse == nil || out.SIPResponse.StatusCode != sip.StatusOK {
@@ -54,7 +55,7 @@ func TestServiceHandleInboundMESSAGEReceivesSMSAndSendsRPACK(t *testing.T) {
 		t.Fatalf("events=%+v", dispatch.events)
 	}
 	received := dispatch.events[1].(eventhost.SMSReceived)
-	if received.Sender != "+15551230000" || received.Content != "hello" {
+	if received.Sender != "+15551230000" || received.Content.DisplayText() != "hello" {
 		t.Fatalf("received=%+v", received)
 	}
 	if out.AckRequest == nil || len(ackTx.requests) != 1 || ackTx.requests[0] != out.AckRequest {
@@ -74,6 +75,120 @@ func TestServiceHandleInboundMESSAGEReceivesSMSAndSendsRPACK(t *testing.T) {
 	}
 	if got := out.AckRequest.Recipient.String(); got != "sip:smsc@ims.example" {
 		t.Fatalf("RP-ACK From fallback Request-URI=%q", got)
+	}
+}
+
+func TestInboundMTSMSFingerprintSuppressesDuplicateBeforeDispatch(t *testing.T) {
+	dispatch := &fakeDispatcher{}
+	ackTx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil), nil
+		},
+	}
+	now := time.Unix(400, 0)
+	svc := NewService(Config{
+		DeviceID:     "dev-dedup",
+		IMSI:         "001010123456789",
+		Dispatch:     dispatch,
+		SIPTransport: ackTx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			IMEI:      "356938031234561",
+			LocalHost: "192.0.2.10",
+			LocalPort: 5060,
+			Transport: "udp",
+		},
+		Now: func() time.Time { return now },
+	})
+
+	deliver := buildDeliverTPDUForTest(t, "+15551230000", "same network message")
+	first := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x70, deliver, "+15551239999"), "dedup-call-1")
+	firstOut, err := svc.HandleInboundMESSAGE(context.Background(), first)
+	if err != nil || firstOut.Kind != "rp-data" {
+		t.Fatalf("first result=%+v error=%v", firstOut, err)
+	}
+
+	duplicate := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x71, deliver, "+15551239999"), "dedup-call-2")
+	duplicateOut, err := svc.HandleInboundMESSAGE(context.Background(), duplicate)
+	if err != nil {
+		t.Fatalf("duplicate HandleInboundMESSAGE() error = %v", err)
+	}
+	if duplicateOut.Kind != "duplicate" || duplicateOut.Content.DisplayText() != "same network message" {
+		t.Fatalf("duplicate result = %+v", duplicateOut)
+	}
+	events := dispatch.snapshot()
+	if len(events) != 2 || events[0].Type() != eventhost.EventTypeSMSReady || events[1].Type() != eventhost.EventTypeSMSReceived {
+		t.Fatalf("events after duplicate = %+v", events)
+	}
+	if len(ackTx.requests) != 2 || !bytes.Equal(ackTx.requests[1].Body(), smscodec.BuildRPAck(0x71)) {
+		t.Fatalf("duplicate RP-ACK requests = %d", len(ackTx.requests))
+	}
+	if got := svc.fragmentAuditSnapshot()["mt_sms_dedup_hit"].(int64); got != 1 {
+		t.Fatalf("mt_sms_dedup_hit = %d, want 1", got)
+	}
+
+	now = now.Add(mtSMSFingerprintWindow + time.Second)
+	afterWindow := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x72, deliver, "+15551239999"), "dedup-call-3")
+	afterWindowOut, err := svc.HandleInboundMESSAGE(context.Background(), afterWindow)
+	if err != nil || afterWindowOut.Kind != "rp-data" {
+		t.Fatalf("after-window result=%+v error=%v", afterWindowOut, err)
+	}
+	if events := dispatch.snapshot(); len(events) != 3 || events[2].Type() != eventhost.EventTypeSMSReceived {
+		t.Fatalf("events after window = %+v", events)
+	}
+}
+
+func TestInboundBinarySMSDispatchesStructuredClassification(t *testing.T) {
+	dispatch := &fakeDispatcher{}
+	ackTx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil), nil
+		},
+	}
+	svc := NewService(Config{
+		DeviceID:     "dev-binary",
+		IMSI:         "001010123456789",
+		Dispatch:     dispatch,
+		SIPTransport: ackTx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			IMEI:      "356938031234561",
+			LocalHost: "192.0.2.10",
+			LocalPort: 5060,
+			Transport: "udp",
+		},
+	})
+
+	payload := []byte{0x00, 0x05, 0x11, 0x22, 0x33, 0x44, 0x55}
+	pdus, err := smspdu.Encode(
+		payload,
+		smspdu.WithTemplate(tpdu.TPDU{PID: 0x7f}),
+		smspdu.AsDeliver,
+		smspdu.From("+15551230000"),
+		smspdu.As8Bit,
+	)
+	if err != nil || len(pdus) != 1 {
+		t.Fatalf("Encode binary deliver parts=%d error=%v", len(pdus), err)
+	}
+	deliver, err := pdus[0].MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary() error = %v", err)
+	}
+	req := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x73, deliver, "+15551239999"), "binary-call-1")
+	out, err := svc.HandleInboundMESSAGE(context.Background(), req)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE() error = %v", err)
+	}
+	if out.Content.Kind != smscodec.ContentKindSIMOTA || !out.Content.PossiblyEncrypted || !bytes.Equal(out.Content.Raw, payload) {
+		t.Fatalf("out content = %+v", out.Content)
+	}
+	events := dispatch.snapshot()
+	if len(events) != 2 {
+		t.Fatalf("events = %+v", events)
+	}
+	received := events[1].(eventhost.SMSReceived)
+	if received.Content.Kind != smscodec.ContentKindSIMOTA || !bytes.Equal(received.Content.Raw, payload) {
+		t.Fatalf("received content = %+v", received.Content)
 	}
 }
 
@@ -242,7 +357,7 @@ func TestAsyncRPAckJobMarksFragmentOnlyAfterNetworkConfirmation(t *testing.T) {
 	if len(tpdus) < 2 {
 		t.Fatalf("expected multipart TPDU, got %d", len(tpdus))
 	}
-	_, _, _, concat, err := smscodec.DecodeDeliverTPDU(tpdus[1])
+	decoded, err := smscodec.DecodeDeliverTPDU(tpdus[1])
 	if err != nil {
 		t.Fatalf("DecodeDeliverTPDU: %v", err)
 	}
@@ -256,13 +371,13 @@ func TestAsyncRPAckJobMarksFragmentOnlyAfterNetworkConfirmation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("RP-ACK transaction did not start")
 	}
-	key := buildFragmentSessionKey("+15551230000", concat, "+15551239999", fragmentLocalIdentity(svc, req))
-	if fragmentAckedForTest(svc, key, concat.Seq) {
+	key := buildFragmentSessionKey("+15551230000", decoded.Concat, "+15551239999", fragmentLocalIdentity(svc, req))
+	if fragmentAckedForTest(svc, key, decoded.Concat.Seq) {
 		t.Fatal("fragment marked acknowledged before RP-ACK received a 2xx response")
 	}
 	close(ackTx.release)
 	waitForRPAckJobsForTest(t, svc)
-	if !fragmentAckedForTest(svc, key, concat.Seq) {
+	if !fragmentAckedForTest(svc, key, decoded.Concat.Seq) {
 		t.Fatal("fragment was not marked acknowledged after RP-ACK received 2xx")
 	}
 }
@@ -592,7 +707,7 @@ func TestServiceHandleInboundMESSAGEReassemblesConcatSMSAndDedups(t *testing.T) 
 	if err != nil {
 		t.Fatalf("HandleInboundMESSAGE second: %v", err)
 	}
-	if out.Kind != "fragment" || out.Content != "" {
+	if out.Kind != "fragment" || out.Content.DisplayText() != "" {
 		t.Fatalf("second out=%+v", out)
 	}
 	if len(dispatch.events) != 1 || dispatch.events[0].Type() != eventhost.EventTypeSMSReady {
@@ -619,14 +734,14 @@ func TestServiceHandleInboundMESSAGEReassemblesConcatSMSAndDedups(t *testing.T) 
 	if err != nil {
 		t.Fatalf("HandleInboundMESSAGE first: %v", err)
 	}
-	if out.Kind != "rp-data" || out.Content != text || out.Sender != "+15551230000" {
+	if out.Kind != "rp-data" || out.Content.DisplayText() != text || out.Sender != "+15551230000" {
 		t.Fatalf("assembled out=%+v want %q", out, text)
 	}
 	if len(dispatch.events) != 2 || dispatch.events[1].Type() != eventhost.EventTypeSMSReceived {
 		t.Fatalf("events after assemble=%+v", dispatch.events)
 	}
 	received := dispatch.events[1].(eventhost.SMSReceived)
-	if received.Content != text || received.Sender != "+15551230000" {
+	if received.Content.DisplayText() != text || received.Sender != "+15551230000" {
 		t.Fatalf("received=%+v", received)
 	}
 	if len(ackTx.requests) != 3 || !bytes.Equal(ackTx.requests[2].Body(), smscodec.BuildRPAck(0x53)) {
@@ -674,7 +789,7 @@ func TestServiceFragmentCleanupDegradesIncompleteAndCountsLateOrphan(t *testing.
 	if len(tpdus) < 2 {
 		t.Fatalf("expected concat deliver parts, got %d", len(tpdus))
 	}
-	_, secondText, _, secondConcat, err := smscodec.DecodeDeliverTPDU(tpdus[1])
+	secondMessage, err := smscodec.DecodeDeliverTPDU(tpdus[1])
 	if err != nil {
 		t.Fatalf("DecodeDeliverTPDU second: %v", err)
 	}
@@ -704,8 +819,9 @@ func TestServiceFragmentCleanupDegradesIncompleteAndCountsLateOrphan(t *testing.
 	if received.Sender != "+15551230000" {
 		t.Fatalf("received sender=%q", received.Sender)
 	}
-	if !strings.HasPrefix(received.Content, "[incomplete 1/") || !strings.Contains(received.Content, "missing=") || !strings.Contains(received.Content, secondText) {
-		t.Fatalf("received content=%q", received.Content)
+	receivedText := received.Content.DisplayText()
+	if !strings.HasPrefix(receivedText, "[incomplete 1/") || !strings.Contains(receivedText, "missing=") || !strings.Contains(receivedText, secondMessage.Content.DisplayText()) {
+		t.Fatalf("received content=%q", receivedText)
 	}
 	if log, ok := events[2].(eventhost.LogNotify); !ok || !strings.Contains(log.Message, "VoWiFi incomplete SMS") {
 		t.Fatalf("event[2]=%T %+v", events[2], events[2])
@@ -722,8 +838,8 @@ func TestServiceFragmentCleanupDegradesIncompleteAndCountsLateOrphan(t *testing.
 	if len(failures) != 1 {
 		t.Fatalf("recent_failures=%+v", failures)
 	}
-	if failures[0].Reason != "timeout_degraded" || failures[0].Received != 1 || failures[0].Total != secondConcat.Total || failures[0].MissingSeq == "" {
-		t.Fatalf("failure=%+v concat=%+v", failures[0], secondConcat)
+	if failures[0].Reason != "timeout_degraded" || failures[0].Received != 1 || failures[0].Total != secondMessage.Concat.Total || failures[0].MissingSeq == "" {
+		t.Fatalf("failure=%+v concat=%+v", failures[0], secondMessage.Concat)
 	}
 	if len(failures[0].AckedSeq) != 1 || failures[0].AckedSeq[0] != "2" {
 		t.Fatalf("acked seq=%+v", failures[0].AckedSeq)

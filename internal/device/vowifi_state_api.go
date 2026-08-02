@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/iniwex5/vohive/pkg/smscodec"
 	"github.com/iniwex5/vowifi-go/runtimehost"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
+	"github.com/iniwex5/vowifi-go/smscodec"
 )
 
 func (p *Pool) GetVoWiFiApp() *runtimehost.Instance {

@@ -22,11 +22,10 @@ import (
 	qmicore "github.com/iniwex5/vohive/internal/qmi"
 	"github.com/iniwex5/vohive/internal/vowifihost"
 	"github.com/iniwex5/vohive/pkg/logger"
-	"github.com/iniwex5/vohive/pkg/smscodec"
 	"github.com/iniwex5/vowifi-go/runtimehost"
 	"github.com/iniwex5/vowifi-go/runtimehost/voicehost"
+	"github.com/iniwex5/vowifi-go/smscodec"
 
-	qmimanager "github.com/iniwex5/quectel-qmi-go/pkg/manager"
 	"github.com/iniwex5/quectel-qmi-go/pkg/qmi"
 )
 
@@ -40,8 +39,6 @@ const (
 	smsModeMBIM                  // MBIM SMS service 驱动（SMS_READ indication + 定时轮询）
 )
 
-const qmiSMSStorageUnknown uint8 = 0xFF
-
 type qmiSMSCore interface {
 	OnNewSMSWithStorage(func(storage uint8, index uint32))
 	OnNewSMSRaw(func(qmicore.RawSMSIndication))
@@ -49,7 +46,7 @@ type qmiSMSCore interface {
 		Index uint32
 		Tag   qmi.MessageTagType
 	}, error)
-	ReadSMS(preferredStorage uint8, index uint32) (*qmimanager.DecodedSMS, error)
+	WMSRawReadMessage(ctx context.Context, storageType uint8, index uint32) ([]byte, error)
 	WMSDeleteMessage(ctx context.Context, storageType uint8, index uint32) error
 	AckRawSMS(ctx context.Context, info qmicore.RawSMSIndication, success bool) error
 }

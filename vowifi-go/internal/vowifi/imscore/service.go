@@ -13,10 +13,10 @@ import (
 
 	"github.com/emiago/sipgo/sip"
 	swusim "github.com/iniwex5/vowifi-go/engine/sim"
-	"github.com/iniwex5/vowifi-go/internal/smscodec"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/sipkit"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
+	"github.com/iniwex5/vowifi-go/smscodec"
 	"go.uber.org/zap"
 )
 
@@ -224,6 +224,9 @@ type Service struct {
 	fragmentTimeoutDegrade      int64
 	fragmentOrphanLate          int64
 	fragmentDup                 int64
+	mtSMSSeenMu                 sync.Mutex
+	mtSMSSeen                   map[string]time.Time
+	mtSMSDedupHit               atomic.Int64
 }
 
 func NewService(cfg Config) *Service {

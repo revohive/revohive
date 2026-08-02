@@ -19,14 +19,14 @@ import (
 	"github.com/iniwex5/vohive/internal/apduarbiter"
 	"github.com/iniwex5/vohive/internal/config"
 	"github.com/iniwex5/vohive/pkg/logger"
-	"github.com/iniwex5/vohive/pkg/smscodec"
+	"github.com/iniwex5/vowifi-go/smscodec"
 	"github.com/warthog618/sms/encoding/gsm7"
 
 	"go.bug.st/serial"
 )
 
 // SMSCallback 短信回调函数类型
-type SMSCallback func(sender, content string, timestamp time.Time)
+type SMSCallback func(smscodec.DeliverMessage)
 
 // rxMsg 串口接收到的消息包装
 type rxMsg struct {
@@ -1504,20 +1504,20 @@ func (m *Manager) readAndProcessSMSFromStorage(storage, index string) {
 	}
 
 	// 解码 PDU
-	sender, content, timestamp := m.decodePDU(pduHex)
+	message := m.decodePDU(pduHex)
 
 	// 如果内容为空（说明是分片且未完成），则不进行回调
-	if content == "" {
+	if message.Content.DisplayText() == "" {
 		// 删除已读分片 (非常重要，否则SIM卡满了)
 		m.ExecuteAT("AT+CMGD="+index, 3*time.Second)
 		return
 	}
 
-	logger.Debug(fmt.Sprintf("[%s] 短信内容", m.cfg.ID), "sender", sender, "content", content)
+	logger.Debug(fmt.Sprintf("[%s] 短信内容", m.cfg.ID), "sender", message.Sender, "content", message.Content.DisplayText())
 
 	// 回调通知
 	if m.smsCallback != nil {
-		m.smsCallback(sender, content, timestamp)
+		m.smsCallback(message)
 	}
 
 	// 删除已读短信
@@ -1638,14 +1638,13 @@ func (m *Manager) cleanupOldFragments() {
 }
 
 // decodePDU 解码 PDU
-func (m *Manager) decodePDU(raw string) (sender, content string, timestamp time.Time) {
-	timestamp = time.Now()
+func (m *Manager) decodePDU(raw string) smscodec.DeliverMessage {
+	fallbackTime := time.Now()
 
 	b, err := hex.DecodeString(raw)
 	if err != nil {
 		logger.Error(fmt.Sprintf("[%s] PDU 十六进制解码失败", m.cfg.ID), "err", err)
-		content = fmt.Sprintf("[解码失败] %s", raw)
-		return
+		return smscodec.DeliverMessage{Content: smscodec.NewTextContent(fmt.Sprintf("[解码失败] %s", raw)), Timestamp: fallbackTime}
 	}
 
 	// 跳过 SMSC 头部
@@ -1656,29 +1655,27 @@ func (m *Manager) decodePDU(raw string) (sender, content string, timestamp time.
 		}
 	}
 
-	var concat smscodec.ConcatInfo
-	sender, content, msgTime, concat, err := smscodec.DecodeDeliverTPDU(b)
+	message, err := smscodec.DecodeDeliverTPDU(b)
 	if err != nil {
 		logger.Error(fmt.Sprintf("[%s] TPDU 解析失败", m.cfg.ID), "err", err)
-		content = fmt.Sprintf("[PDU 解析失败] %s", raw)
-		return
+		return smscodec.DeliverMessage{Content: smscodec.NewTextContent(fmt.Sprintf("[PDU 解析失败] %s", raw)), Timestamp: fallbackTime}
 	}
-	if !msgTime.IsZero() {
-		timestamp = msgTime
+	if message.Timestamp.IsZero() {
+		message.Timestamp = fallbackTime
 	}
 
-	if concat.IsConcat {
-		logger.Debug(fmt.Sprintf("[%s] 收到短信分片", m.cfg.ID), "ref", concat.Ref, "seq", concat.Seq, "total", concat.Total)
-		complete, full := m.reassembler.Add(sender, concat, content)
+	if message.Concat.IsConcat {
+		logger.Debug(fmt.Sprintf("[%s] 收到短信分片", m.cfg.ID), "ref", message.Concat.Ref, "seq", message.Concat.Seq, "total", message.Concat.Total)
+		complete, full := m.reassembler.Add(message.Sender, message.Concat, message.Content)
 		if !complete {
-			return "", "", time.Time{}
+			return smscodec.DeliverMessage{}
 		}
-		content = full
-		logger.Info(fmt.Sprintf("[%s] 长短信重组完成", m.cfg.ID), "total", concat.Total)
-		return sender, content, timestamp
+		message.Content = full
+		logger.Info(fmt.Sprintf("[%s] 长短信重组完成", m.cfg.ID), "total", message.Concat.Total)
+		message.Concat = smscodec.ConcatInfo{}
 	}
 
-	return sender, content, timestamp
+	return message
 }
 
 // ExecuteAT 执行 AT 命令 (普通优先级)
@@ -1940,9 +1937,9 @@ func (m *Manager) CheckAllSMS() {
 	}
 
 	for _, pduHex := range pdus {
-		sender, content, timestamp := m.decodePDU(pduHex)
-		if m.smsCallback != nil && content != "" {
-			m.smsCallback(sender, content, timestamp)
+		message := m.decodePDU(pduHex)
+		if m.smsCallback != nil && message.Content.DisplayText() != "" {
+			m.smsCallback(message)
 		}
 	}
 
