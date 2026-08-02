@@ -35,10 +35,10 @@ type SIPTransport interface {
 	Do(context.Context, *sip.Request) (*sip.Response, error)
 }
 
-type SIPInboundMESSAGEHandler func(context.Context, *sip.Request) (*sip.Response, error)
+type SIPInboundHandler func(context.Context, *sip.Request) (*sip.Response, error)
 
 type SIPInboundTransport interface {
-	SetInboundMESSAGEHandler(SIPInboundMESSAGEHandler)
+	SetInboundHandler(sip.RequestMethod, SIPInboundHandler)
 	StartInbound(context.Context) error
 }
 
@@ -64,97 +64,109 @@ type SMSPartResult struct {
 }
 
 type Config struct {
-	DeviceID              string
-	TraceID               string
-	IMSI                  string
-	SMSC                  string
-	DeliveryStore         messaging.DeliveryStore
-	Dispatch              eventhost.Dispatcher
-	SMSTransport          SMSTransport
-	SIPTransport          SIPTransport
-	SIM                   swusim.AKAProvider
-	IPSec3GPPInstaller    IPSec3GPPInstaller
-	RegisterErrorHandler  func(error)
-	Logger                *zap.Logger
-	SIP                   SIPMessageConfig
-	RegisterRetryInterval time.Duration
-	SubmitReportTimeout   time.Duration
-	Now                   func() time.Time
-	NewMessageID          func() string
+	DeviceID                  string
+	TraceID                   string
+	IMSI                      string
+	SMSC                      string
+	DeliveryStore             messaging.DeliveryStore
+	Dispatch                  eventhost.Dispatcher
+	SMSTransport              SMSTransport
+	SIPTransport              SIPTransport
+	SIM                       swusim.AKAProvider
+	IPSec3GPPInstaller        IPSec3GPPInstaller
+	RegisterErrorHandler      func(error)
+	Logger                    *zap.Logger
+	SIP                       SIPMessageConfig
+	RegisterRetryInterval     time.Duration
+	RegistrationRecoveryDelay time.Duration
+	SubmitReportTimeout       time.Duration
+	Now                       func() time.Time
+	NewMessageID              func() string
 }
 
 type Service struct {
-	deviceID                  string
-	traceID                   string
-	imsi                      string
-	smsc                      string
-	store                     messaging.DeliveryStore
-	dispatch                  eventhost.Dispatcher
-	smsTx                     SMSTransport
-	sipTx                     SIPTransport
-	sim                       swusim.AKAProvider
-	logger                    *zap.Logger
-	domain                    string
-	privateID                 string
-	publicID                  string
-	mcc                       string
-	mnc                       string
-	imei                      string
-	deviceModel               string
-	localHost                 string
-	localPort                 int
-	transport                 string
-	userAgent                 string
-	routeSet                  []string
-	pani                      string
-	icsiRef                   string
-	supportedHeader           string
-	allowHeader               string
-	contactAccessType         string
-	contactUserMode           string
-	contactUser               string
-	contactParamOrder         []string
-	expiresSeconds            int
-	registerRouteMode         string
-	includePANIAuthenticated  bool
-	secAgreeMode              string
-	usePlainDigestPlaceholder bool
-	securityClient            []SecurityMechanism
-	securityClientHeader      string
-	securityVerifyHeader      string
-	securityClientSPI         uint32
-	securityClientSPIs        uint32
-	securityClientPort        int
-	securityClientPortS       int
-	remoteAddr                string
-	ipsec3gppInstaller        IPSec3GPPInstaller
-	ipsec3gppCleanup          func() error
-	ipsec3gppInstalled        bool
-	securityInstallMu         sync.Mutex
-	registerRetryInterval     time.Duration
-	submitReportTimeout       time.Duration
-	registerErrorHandler      func(error)
-	now                       func() time.Time
-	newID                     func() string
-	rpMR                      atomic.Uint32
-	registered                atomic.Bool
-	smsReady                  atomic.Bool
-	startMu                   sync.Mutex
-	cancel                    context.CancelFunc
-	done                      chan struct{}
-	pendingReportMu           sync.Mutex
-	pendingReportByCallID     map[string]*smsPendingReport
-	pendingReportByNormID     map[string]*smsPendingReport
-	pendingReportsByRPMR      map[int][]*smsPendingReport
-	fragmentMu                sync.Mutex
-	fragmentCache             map[string][]smsFragment
-	fragmentRecent            map[string]time.Time
-	fragmentAuditFailures     []fragmentAuditFailure
-	fragmentArrivedTotal      int64
-	fragmentAssembledOK       int64
-	fragmentTimeoutDegrade    int64
-	fragmentOrphanLate        int64
-	fragmentDup               int64
+	deviceID                    string
+	traceID                     string
+	imsi                        string
+	smsc                        string
+	store                       messaging.DeliveryStore
+	dispatch                    eventhost.Dispatcher
+	smsTx                       SMSTransport
+	sipTx                       SIPTransport
+	sim                         swusim.AKAProvider
+	logger                      *zap.Logger
+	domain                      string
+	privateID                   string
+	publicID                    string
+	mcc                         string
+	mnc                         string
+	imei                        string
+	deviceModel                 string
+	localHost                   string
+	localPort                   int
+	transport                   string
+	userAgent                   string
+	routeSet                    []string
+	pani                        string
+	icsiRef                     string
+	supportedHeader             string
+	allowHeader                 string
+	contactAccessType           string
+	contactUserMode             string
+	contactUser                 string
+	contactParamOrder           []string
+	expiresSeconds              int
+	registerRouteMode           string
+	includePANIAuthenticated    bool
+	secAgreeMode                string
+	usePlainDigestPlaceholder   bool
+	securityClient              []SecurityMechanism
+	securityClientHeader        string
+	securityVerifyHeader        string
+	securityClientSPI           uint32
+	securityClientSPIs          uint32
+	securityClientPort          int
+	securityClientPortS         int
+	remoteAddr                  string
+	ipsec3gppInstaller          IPSec3GPPInstaller
+	ipsec3gppCleanup            func() error
+	ipsec3gppInstalled          bool
+	protectedRoute              protectedSIPRoute
+	securityInstallMu           sync.Mutex
+	registerRetryInterval       time.Duration
+	registrationRecoveryDelay   time.Duration
+	submitReportTimeout         time.Duration
+	registerErrorHandler        func(error)
+	now                         func() time.Time
+	newID                       func() string
+	rpMR                        atomic.Uint32
+	sipCSeq                     atomic.Uint32
+	registered                  atomic.Bool
+	smsReady                    atomic.Bool
+	registrationRecoveryPending atomic.Bool
+	registerMu                  sync.Mutex
+	lifecycleMu                 sync.RWMutex
+	associatedPublicAOR         string
+	registerRefreshAt           time.Time
+	subscription                registrationEventSubscription
+	lifecycleWake               chan struct{}
+	startMu                     sync.Mutex
+	runCtx                      context.Context
+	cancel                      context.CancelFunc
+	done                        chan struct{}
+	pendingReportMu             sync.Mutex
+	pendingReportByCallID       map[string]*smsPendingReport
+	pendingReportByNormID       map[string]*smsPendingReport
+	pendingReportsByRPMR        map[int][]*smsPendingReport
+	fragmentMu                  sync.Mutex
+	fragmentCache               map[string][]smsFragment
+	fragmentRecent              map[string]time.Time
+	fragmentAuditFailures       []fragmentAuditFailure
+	fragmentArrivedTotal        int64
+	fragmentAssembledOK         int64
+	fragmentTimeoutDegrade      int64
+	fragmentOrphanLate          int64
+	fragmentDup                 int64
 }
 
 func NewService(cfg Config) *Service {
@@ -169,6 +181,10 @@ func NewService(cfg Config) *Service {
 	submitReportTimeout := cfg.SubmitReportTimeout
 	if submitReportTimeout == 0 {
 		submitReportTimeout = defaultMOSubmitReportTimeout
+	}
+	recoveryDelay := cfg.RegistrationRecoveryDelay
+	if recoveryDelay <= 0 {
+		recoveryDelay = defaultRegistrationRecoveryDelay
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -231,10 +247,12 @@ func NewService(cfg Config) *Service {
 		securityClientPortS:       sipCfg.SecurityClientPortS,
 		remoteAddr:                strings.TrimSpace(sipCfg.RemoteAddr),
 		registerRetryInterval:     cfg.RegisterRetryInterval,
+		registrationRecoveryDelay: recoveryDelay,
 		submitReportTimeout:       submitReportTimeout,
 		registerErrorHandler:      cfg.RegisterErrorHandler,
 		now:                       now,
 		newID:                     newID,
+		lifecycleWake:             make(chan struct{}, 1),
 	}
 }
 

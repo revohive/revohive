@@ -47,6 +47,8 @@ func (s *Service) Register(ctx context.Context) error {
 	if s == nil {
 		return ErrNotRegistered
 	}
+	s.registerMu.Lock()
+	defer s.registerMu.Unlock()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -54,21 +56,22 @@ func (s *Service) Register(ctx context.Context) error {
 		return ErrNoSIPTransport
 	}
 
-	req, err := s.buildREGISTER("", 1)
+	initialCSeq := s.nextSIPCSeq()
+	req, err := s.buildREGISTER("", initialCSeq)
 	if err != nil {
 		return err
 	}
-	s.logREGISTERRequest(1, false, req)
+	s.logREGISTERRequest(initialCSeq, false, req)
 	startedAt := time.Now()
 	res, err := s.sipTx.Do(ctx, req)
 	if err != nil {
-		s.logREGISTERError(1, false, err, time.Since(startedAt))
+		s.logREGISTERError(initialCSeq, false, err, time.Since(startedAt))
 		return err
 	}
 	if res == nil {
 		return errors.New("IMS REGISTER empty response")
 	}
-	s.logREGISTERResponse(1, false, res, time.Since(startedAt))
+	s.logREGISTERResponse(initialCSeq, false, res, time.Since(startedAt))
 	if res.IsSuccess() {
 		if verify := securityVerifyHeaderValue(res); verify != "" {
 			s.securityVerifyHeader = verify
@@ -102,7 +105,8 @@ func (s *Service) Register(ctx context.Context) error {
 	if err := s.installIPSec3GPP(ctx, auth); err != nil {
 		return err
 	}
-	authReq, err := s.buildREGISTER(auth.Authorization, 2)
+	authCSeq := s.nextSIPCSeq()
+	authReq, err := s.buildREGISTER(auth.Authorization, authCSeq)
 	if err != nil {
 		return err
 	}
@@ -110,17 +114,17 @@ func (s *Service) Register(ctx context.Context) error {
 		authReq.RemoveHeader("Authorization")
 		authReq.AppendHeader(sip.NewHeader("Proxy-Authorization", auth.Authorization))
 	}
-	s.logREGISTERRequest(2, true, authReq)
+	s.logREGISTERRequest(authCSeq, true, authReq)
 	startedAt = time.Now()
 	authRes, err := s.sipTx.Do(ctx, authReq)
 	if err != nil {
-		s.logREGISTERError(2, true, err, time.Since(startedAt))
+		s.logREGISTERError(authCSeq, true, err, time.Since(startedAt))
 		return err
 	}
 	if authRes == nil {
 		return errors.New("IMS REGISTER(auth) empty response")
 	}
-	s.logREGISTERResponse(2, true, authRes, time.Since(startedAt))
+	s.logREGISTERResponse(authCSeq, true, authRes, time.Since(startedAt))
 	if !authRes.IsSuccess() {
 		return fmt.Errorf("IMS REGISTER(auth) failed: %d %s", authRes.StatusCode, authRes.Reason)
 	}
@@ -409,6 +413,7 @@ func (s *Service) registerRouteHeaderValue() string {
 }
 
 func (s *Service) acceptREGISTER200(ctx context.Context, res *sip.Response) {
+	s.recordRegisterSuccess(res)
 	first := !s.registered.Swap(true)
 	for _, h := range associatedNumberHeaders(res) {
 		number := imsheaders.ExtractPhoneFromAssociatedMSISDN(h.Value())

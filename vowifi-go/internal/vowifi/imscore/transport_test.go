@@ -110,6 +110,7 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	nonce := base64.StdEncoding.EncodeToString(nonceBytes)
 	securityServer := "ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=18878377; spi-s=18878376; port-c=32909; port-s=6000"
 	registers := make(chan sipRegisterObservation, 2)
+	subscriptions := make(chan sipRegisterObservation, 1)
 	rpAcks := make(chan string, 1)
 	responseErrors := make(chan error, 2)
 	server.OnRegister(func(req *sip.Request, tx sip.ServerTransaction) {
@@ -130,6 +131,14 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	server.OnMessage(func(req *sip.Request, tx sip.ServerTransaction) {
 		rpAcks <- req.String()
 		if err := tx.Respond(sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)); err != nil {
+			responseErrors <- err
+		}
+	})
+	server.OnSubscribe(func(req *sip.Request, tx sip.ServerTransaction) {
+		subscriptions <- sipRegisterObservation{transport: req.Transport(), source: req.Source(), wire: req.String()}
+		res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
+		res.AppendHeader(sip.NewHeader("Expires", "2695"))
+		if err := tx.Respond(res); err != nil {
 			responseErrors <- err
 		}
 	})
@@ -194,7 +203,8 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 		},
 		Now: func() time.Time { return time.Unix(600, 0) },
 	})
-	tx.SetInboundMESSAGEHandler(svc.handleInboundMESSAGEFromTransport)
+	tx.SetInboundHandler(sip.MESSAGE, svc.handleInboundMESSAGEFromTransport)
+	tx.SetInboundHandler(sip.NOTIFY, svc.handleInboundNOTIFYFromTransport)
 	if err := tx.StartInbound(ctx); err != nil {
 		t.Fatalf("StartInbound: %v", err)
 	}
@@ -240,6 +250,28 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 		t.Fatalf("P-CSCF response: %v", err)
 	default:
 	}
+	if err := svc.SubscribeRegistration(ctx); err != nil {
+		t.Fatalf("SubscribeRegistration: %v", err)
+	}
+	var subscription sipRegisterObservation
+	select {
+	case subscription = <-subscriptions:
+	case <-ctx.Done():
+		t.Fatalf("SUBSCRIBE observation timeout: %v", ctx.Err())
+	}
+	if !strings.EqualFold(subscription.transport, "tcp") || sourcePort(t, subscription.source) != clientPolicy.FlowC.LocalPort {
+		t.Fatalf("SUBSCRIBE transport=%q source=%q", subscription.transport, subscription.source)
+	}
+	for _, want := range []string{
+		"SUBSCRIBE sip:001010123456789@ims.example SIP/2.0",
+		"Route: <sip:[2001:db8::20]:6000;lr>",
+		"Event: reg",
+		"Accept: application/reginfo+xml",
+	} {
+		if !strings.Contains(subscription.wire, want) {
+			t.Fatalf("SUBSCRIBE missing %q:\n%s", want, subscription.wire)
+		}
+	}
 
 	reverseConn, err := serverNetwork.DialContext(ctx, "tcp6",
 		&net.TCPAddr{IP: serverIP, Port: serverPolicy.FlowS.LocalPort},
@@ -264,11 +296,24 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	if err := reverseConn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatalf("reverse SetDeadline: %v", err)
 	}
-	if _, err := reverseConn.Write([]byte(inbound.String())); err != nil {
-		t.Fatalf("write protected inbound MESSAGE: %v", err)
+	notify := registrationNOTIFYForTest(t, reginfoXMLForTest(
+		`<contact id="other" state="active"><uri>sip:001010123456789@[2001:db8::10]:50366</uri></contact>`,
+	))
+	if _, err := reverseConn.Write([]byte(notify.String())); err != nil {
+		t.Fatalf("write protected inbound NOTIFY: %v", err)
 	}
 	response := make([]byte, 4096)
 	n, err := reverseConn.Read(response)
+	if err != nil {
+		t.Fatalf("read protected inbound NOTIFY response: %v", err)
+	}
+	if !strings.Contains(string(response[:n]), "SIP/2.0 200 OK") {
+		t.Fatalf("protected inbound NOTIFY response:\n%s", response[:n])
+	}
+	if _, err := reverseConn.Write([]byte(inbound.String())); err != nil {
+		t.Fatalf("write protected inbound MESSAGE: %v", err)
+	}
+	n, err = reverseConn.Read(response)
 	if err != nil {
 		t.Fatalf("read protected inbound response: %v", err)
 	}

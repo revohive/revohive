@@ -4,6 +4,9 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/emiago/sipgo/sip"
+	"go.uber.org/zap"
 )
 
 const defaultRegisterRetryInterval = 30 * time.Second
@@ -24,12 +27,15 @@ func (s *Service) Start(ctx context.Context) error {
 		return nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	s.runCtx = runCtx
 	s.cancel = cancel
 	s.done = make(chan struct{})
 	if inbound, ok := s.sipTx.(SIPInboundTransport); ok {
-		inbound.SetInboundMESSAGEHandler(s.handleInboundMESSAGEFromTransport)
+		inbound.SetInboundHandler(sip.MESSAGE, s.handleInboundMESSAGEFromTransport)
+		inbound.SetInboundHandler(sip.NOTIFY, s.handleInboundNOTIFYFromTransport)
 		if err := inbound.StartInbound(runCtx); err != nil {
 			cancel()
+			s.runCtx = nil
 			s.cancel = nil
 			s.done = nil
 			return err
@@ -50,6 +56,7 @@ func (s *Service) Close() error {
 	s.startMu.Lock()
 	cancel := s.cancel
 	done := s.done
+	s.runCtx = nil
 	s.cancel = nil
 	s.startMu.Unlock()
 	if cancel != nil {
@@ -93,12 +100,22 @@ func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Dur
 
 func (s *Service) keepaliveLoop(ctx context.Context, interval time.Duration) {
 	for {
-		if !s.IsRegistered() {
+		if s.registrationDue(time.Now()) {
 			if err := s.Register(ctx); err != nil && ctx.Err() == nil {
+				s.deferRegisterRetry(interval)
 				s.notifyRegisterError(err)
 			}
 		}
-		timer := time.NewTimer(interval)
+		if s.subscriptionDue(time.Now()) {
+			if err := s.SubscribeRegistration(ctx); err != nil && ctx.Err() == nil {
+				s.logger.Warn("IMS 注册事件订阅失败，将重试",
+					zap.String("trace_id", s.traceID),
+					zap.String("device_id", s.deviceID),
+					zap.Error(err),
+				)
+			}
+		}
+		timer := time.NewTimer(s.nextLifecycleWait(interval))
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
@@ -108,6 +125,13 @@ func (s *Service) keepaliveLoop(ctx context.Context, interval time.Duration) {
 				}
 			}
 			return
+		case <-s.lifecycleWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		case <-timer.C:
 		}
 	}

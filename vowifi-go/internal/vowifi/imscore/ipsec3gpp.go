@@ -13,6 +13,13 @@ import (
 
 var ErrIPSec3GPPInstallerUnavailable = errors.New("ipsec3gpp: installer not configured")
 
+type protectedSIPRoute struct {
+	RemoteIP    string
+	LocalPortC  int
+	LocalPortS  int
+	RemotePortS int
+}
+
 type IPSec3GPPInstaller interface {
 	InstallIPSec3GPP(context.Context, ipsec3gpp.Policy) (func() error, error)
 }
@@ -79,6 +86,12 @@ func (s *Service) installIPSec3GPP(ctx context.Context, auth AKAChallengeResult)
 	s.transport = "tcp"
 	s.ipsec3gppCleanup = cleanup
 	s.ipsec3gppInstalled = true
+	s.protectedRoute = protectedSIPRoute{
+		RemoteIP:    policy.RemoteIP.String(),
+		LocalPortC:  policy.LocalPortC,
+		LocalPortS:  policy.LocalPortS,
+		RemotePortS: policy.RemotePortS,
+	}
 	s.logIPSec3GPPPolicy("IMS IPSec3GPP 策略已安装", policy)
 	s.logIPSec3GPPReceiverReady(policy)
 	return nil
@@ -92,11 +105,21 @@ func (s *Service) closeIPSec3GPP() error {
 	cleanup := s.ipsec3gppCleanup
 	s.ipsec3gppCleanup = nil
 	s.ipsec3gppInstalled = false
+	s.protectedRoute = protectedSIPRoute{}
 	s.securityInstallMu.Unlock()
 	if cleanup != nil {
 		return cleanup()
 	}
 	return nil
+}
+
+func (s *Service) protectedSIPRoute() (protectedSIPRoute, bool) {
+	if s == nil {
+		return protectedSIPRoute{}, false
+	}
+	s.securityInstallMu.Lock()
+	defer s.securityInstallMu.Unlock()
+	return s.protectedRoute, s.ipsec3gppInstalled
 }
 
 func (s *Service) IPSec3GPPInstalled() bool {

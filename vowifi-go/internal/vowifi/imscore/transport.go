@@ -50,7 +50,7 @@ type SIPNetworkTransport struct {
 	activeClient       *sipgo.Client
 	activeRemoteAddr   string
 	activeNetwork      string
-	inboundHandler     SIPInboundMESSAGEHandler
+	inboundHandlers    map[sip.RequestMethod]SIPInboundHandler
 	inboundAddr        string
 	started            bool
 	serveCancel        context.CancelFunc
@@ -166,8 +166,8 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		timeout:             cfg.Timeout,
 		sipDump:             sipDump,
 		bootstrapServeDone:  make(chan struct{}),
+		inboundHandlers:     make(map[sip.RequestMethod]SIPInboundHandler),
 	}
-	server.OnMessage(t.handleInboundMESSAGE)
 	return t, nil
 }
 
@@ -244,13 +244,18 @@ func (t *SIPNetworkTransport) StartInbound(ctx context.Context) error {
 	return nil
 }
 
-func (t *SIPNetworkTransport) SetInboundMESSAGEHandler(handler SIPInboundMESSAGEHandler) {
-	if t == nil {
+func (t *SIPNetworkTransport) SetInboundHandler(method sip.RequestMethod, handler SIPInboundHandler) {
+	if t == nil || t.server == nil || method == "" {
 		return
 	}
 	t.mu.Lock()
-	t.inboundHandler = handler
+	if handler == nil {
+		delete(t.inboundHandlers, method)
+	} else {
+		t.inboundHandlers[method] = handler
+	}
 	t.mu.Unlock()
+	t.server.OnRequest(method, t.handleInboundRequest)
 }
 
 func (t *SIPNetworkTransport) InboundAddr() string {
@@ -464,13 +469,13 @@ func (t *SIPNetworkTransport) Close() error {
 	return t.closeErr
 }
 
-func (t *SIPNetworkTransport) handleInboundMESSAGE(req *sip.Request, tx sip.ServerTransaction) {
+func (t *SIPNetworkTransport) handleInboundRequest(req *sip.Request, tx sip.ServerTransaction) {
 	ctx := context.Background()
 	if tx != nil {
 		ctx = sip.ServerTransactionContext(tx)
 	}
 	t.mu.RLock()
-	handler := t.inboundHandler
+	handler := t.inboundHandlers[req.Method]
 	t.mu.RUnlock()
 	var res *sip.Response
 	var err error

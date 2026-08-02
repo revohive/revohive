@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+const maxSIPPlaintextBuffer = 4 << 20
 
 type sipPacketObservation struct {
 	Direction   string
@@ -23,6 +26,19 @@ type sipPlaintextLogger struct {
 	mu       sync.Mutex
 	file     *os.File
 	sequence uint64
+	streams  map[sipPlaintextStreamKey]*sipPlaintextStream
+}
+
+type sipPlaintextStreamKey struct {
+	direction   string
+	network     string
+	source      string
+	destination string
+}
+
+type sipPlaintextStream struct {
+	payload   []byte
+	timestamp time.Time
 }
 
 func newSIPPlaintextLogger(path string) (*sipPlaintextLogger, error) {
@@ -41,7 +57,10 @@ func newSIPPlaintextLogger(path string) (*sipPlaintextLogger, error) {
 		_ = file.Close()
 		return nil, fmt.Errorf("secure SIP dump file %q: %w", path, err)
 	}
-	return &sipPlaintextLogger{file: file}, nil
+	return &sipPlaintextLogger{
+		file:    file,
+		streams: make(map[sipPlaintextStreamKey]*sipPlaintextStream),
+	}, nil
 }
 
 func closeSIPPlaintextLogger(logger *sipPlaintextLogger) error {
@@ -62,6 +81,7 @@ func (l *sipPlaintextLogger) Close() error {
 	}
 	err := l.file.Close()
 	l.file = nil
+	l.streams = nil
 	return err
 }
 
@@ -69,24 +89,82 @@ func (l *sipPlaintextLogger) observe(observation sipPacketObservation) {
 	if l == nil {
 		return
 	}
-	payload, startLine, ok := sipPlaintextPayload(observation.Payload)
-	if !ok {
+	observation = normalizeSIPPacketObservation(observation)
+	if observation.Network != "TCP" {
+		payload, startLine, ok := sipPlaintextPayload(observation.Payload)
+		if !ok {
+			return
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.writeObservationLocked(observation, payload, startLine)
 		return
 	}
-	timestamp := observation.Timestamp
-	if timestamp.IsZero() {
-		timestamp = time.Now().UTC()
-	}
-	network := strings.ToUpper(strings.TrimSpace(observation.Network))
-	if network == "" {
-		network = "UDP"
-	}
-	direction := strings.ToUpper(strings.TrimSpace(observation.Direction))
-	if direction == "" {
-		direction = "UNKNOWN"
-	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.file == nil {
+		return
+	}
+	key := sipPlaintextStreamKey{
+		direction:   observation.Direction,
+		network:     observation.Network,
+		source:      observation.Source,
+		destination: observation.Destination,
+	}
+	stream := l.streams[key]
+	if stream == nil {
+		stream = &sipPlaintextStream{timestamp: observation.Timestamp}
+		l.streams[key] = stream
+	}
+	stream.payload = append(stream.payload, observation.Payload...)
+	if len(stream.payload) > maxSIPPlaintextBuffer {
+		delete(l.streams, key)
+		return
+	}
+	for len(stream.payload) > 0 {
+		payload, startLine, consumed, state := nextSIPPlaintextFrame(stream.payload)
+		switch state {
+		case sipPlaintextFrameComplete:
+			frameObservation := observation
+			frameObservation.Timestamp = stream.timestamp
+			l.writeObservationLocked(frameObservation, payload, startLine)
+			stream.payload = stream.payload[consumed:]
+			stream.timestamp = observation.Timestamp
+		case sipPlaintextFrameIncomplete:
+			stream.payload = stream.payload[consumed:]
+			if len(stream.payload) == 0 {
+				delete(l.streams, key)
+			}
+			return
+		default:
+			delete(l.streams, key)
+			return
+		}
+	}
+	delete(l.streams, key)
+}
+
+func normalizeSIPPacketObservation(observation sipPacketObservation) sipPacketObservation {
+	if observation.Timestamp.IsZero() {
+		observation.Timestamp = time.Now().UTC()
+	}
+	observation.Network = strings.ToUpper(strings.TrimSpace(observation.Network))
+	if observation.Network == "" {
+		observation.Network = "UDP"
+	}
+	observation.Direction = strings.ToUpper(strings.TrimSpace(observation.Direction))
+	if observation.Direction == "" {
+		observation.Direction = "UNKNOWN"
+	}
+	return observation
+}
+
+func (l *sipPlaintextLogger) writeObservationLocked(
+	observation sipPacketObservation,
+	payload []byte,
+	startLine string,
+) {
 	if l.file == nil {
 		return
 	}
@@ -96,17 +174,87 @@ func (l *sipPlaintextLogger) observe(observation sipPacketObservation) {
 	fmt.Fprintf(&dump,
 		"\n========== SIP #%d %s %s SMOKE %s -> %s (%d bytes, %s) ==========\n",
 		sequence,
-		direction,
-		network,
+		observation.Direction,
+		observation.Network,
 		observation.Source,
 		observation.Destination,
 		len(payload),
-		timestamp.UTC().Format("2006-01-02T15:04:05.000Z"),
+		observation.Timestamp.UTC().Format("2006-01-02T15:04:05.000Z"),
 	)
 	dump.WriteString(renderSIPBytes(payload))
 	dump.WriteByte('\n')
 	fmt.Fprintf(&dump, "========== end SIP #%d: %s ==========\n\n", sequence, startLine)
 	_, _ = l.file.WriteString(dump.String())
+}
+
+type sipPlaintextFrameState uint8
+
+const (
+	sipPlaintextFrameIncomplete sipPlaintextFrameState = iota
+	sipPlaintextFrameComplete
+	sipPlaintextFrameInvalid
+)
+
+func nextSIPPlaintextFrame(raw []byte) ([]byte, string, int, sipPlaintextFrameState) {
+	offset := 0
+	for offset < len(raw) && (raw[offset] == '\r' || raw[offset] == '\n') {
+		offset++
+	}
+	if offset == len(raw) {
+		return nil, "", offset, sipPlaintextFrameIncomplete
+	}
+	payload := raw[offset:]
+	lineEnd := bytes.IndexByte(payload, '\n')
+	if lineEnd < 0 {
+		return nil, "", offset, sipPlaintextFrameIncomplete
+	}
+	startLine := strings.TrimSpace(string(payload[:lineEnd]))
+	if !isSIPStartLine(startLine) {
+		return nil, "", 0, sipPlaintextFrameInvalid
+	}
+
+	headerEnd := bytes.Index(payload, []byte("\r\n\r\n"))
+	separatorLength := 4
+	if headerEnd < 0 {
+		headerEnd = bytes.Index(payload, []byte("\n\n"))
+		separatorLength = 2
+	}
+	if headerEnd < 0 {
+		return nil, "", offset, sipPlaintextFrameIncomplete
+	}
+	contentLength, ok := sipPlaintextContentLength(payload[:headerEnd])
+	if !ok {
+		return nil, "", 0, sipPlaintextFrameInvalid
+	}
+	frameLength := headerEnd + separatorLength + contentLength
+	if frameLength > maxSIPPlaintextBuffer {
+		return nil, "", 0, sipPlaintextFrameInvalid
+	}
+	if len(payload) < frameLength {
+		return nil, "", offset, sipPlaintextFrameIncomplete
+	}
+	return payload[:frameLength], startLine, offset + frameLength, sipPlaintextFrameComplete
+}
+
+func sipPlaintextContentLength(header []byte) (int, bool) {
+	for _, line := range bytes.Split(header, []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		separator := bytes.IndexByte(line, ':')
+		if separator < 0 {
+			continue
+		}
+		name := strings.TrimSpace(string(line[:separator]))
+		if !strings.EqualFold(name, "Content-Length") && !strings.EqualFold(name, "l") {
+			continue
+		}
+		value := strings.TrimSpace(string(line[separator+1:]))
+		contentLength, err := strconv.Atoi(value)
+		if err != nil || contentLength < 0 {
+			return 0, false
+		}
+		return contentLength, true
+	}
+	return 0, true
 }
 
 func sipPlaintextPayload(raw []byte) ([]byte, string, bool) {
