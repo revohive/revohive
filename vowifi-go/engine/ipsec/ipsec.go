@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/des"
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -199,6 +201,9 @@ func EncapsulateWithNextHeaderInto(dst []byte, sa *SecurityAssociation, seq uint
 	if sa.IsAEAD {
 		return encapsulateAEADWithNextHeaderInto(dst, sa, seq, payload, nextHeader)
 	}
+	if isNullEncryption(sa.EncryptionAlg) {
+		return encapsulateNullWithNextHeaderInto(dst, sa, seq, payload, nextHeader)
+	}
 	block, err := sa.cipher()
 	if err != nil {
 		return nil, err
@@ -247,6 +252,9 @@ func DecapsulateWithNextHeaderInto(dst []byte, sa *SecurityAssociation, packet [
 	if sa.IsAEAD {
 		return decapsulateAEADWithNextHeaderInto(dst, sa, packet)
 	}
+	if isNullEncryption(sa.EncryptionAlg) {
+		return decapsulateNullWithNextHeaderInto(dst, sa, packet)
+	}
 	block, err := sa.cipher()
 	if err != nil {
 		return nil, 0, err
@@ -293,6 +301,58 @@ func DecapsulateWithNextHeaderInto(dst []byte, sa *SecurityAssociation, packet [
 	// padLen fits via the payloadLen < 0 guard above) — we do not require an
 	// exact 1,2,3,… sequence. Enforcing it would drop authenticated inbound ESP
 	// from a peer using a different padding convention.
+	dst = append(dst, plain[:payloadLen]...)
+	return dst, nextHeader, nil
+}
+
+func encapsulateNullWithNextHeaderInto(dst []byte, sa *SecurityAssociation, seq uint32, payload []byte, nextHeader byte) ([]byte, error) {
+	paddedLen := paddedPayloadLen(len(payload), 4)
+	plain := make([]byte, paddedLen)
+	copy(plain, payload)
+	padLen := paddedLen - len(payload) - 2
+	for i := 0; i < padLen; i++ {
+		plain[len(payload)+i] = byte(i + 1)
+	}
+	plain[paddedLen-2] = byte(padLen)
+	plain[paddedLen-1] = nextHeader
+
+	out := dst
+	out = append(out, make([]byte, 8)...)
+	binary.BigEndian.PutUint32(out[len(out)-8:len(out)-4], sa.SPI)
+	binary.BigEndian.PutUint32(out[len(out)-4:], seq)
+	out = append(out, plain...)
+	out = append(out, integritySum(sa, out)...)
+	return out, nil
+}
+
+func decapsulateNullWithNextHeaderInto(dst []byte, sa *SecurityAssociation, packet []byte) ([]byte, byte, error) {
+	icvLen := sa.effectiveICVLength()
+	if len(packet) < 8+2+icvLen {
+		return nil, 0, ErrPacketTooShort
+	}
+	if binary.BigEndian.Uint32(packet[0:4]) != sa.SPI {
+		return nil, 0, fmt.Errorf("ESP SPI mismatch")
+	}
+	if icvLen > 0 {
+		body, got := packet[:len(packet)-icvLen], packet[len(packet)-icvLen:]
+		want := integritySum(sa, body)
+		if !hmac.Equal(got, want) {
+			return nil, 0, ErrIntegrity
+		}
+	}
+	if err := checkReplay(sa, packet); err != nil {
+		return nil, 0, err
+	}
+	plain := packet[8 : len(packet)-icvLen]
+	if len(plain) < 2 {
+		return nil, 0, ErrInvalidPadding
+	}
+	padLen := int(plain[len(plain)-2])
+	nextHeader := plain[len(plain)-1]
+	payloadLen := len(plain) - padLen - 2
+	if payloadLen < 0 {
+		return nil, 0, ErrInvalidPadding
+	}
 	dst = append(dst, plain[:payloadLen]...)
 	return dst, nextHeader, nil
 }
@@ -437,10 +497,21 @@ func (sa *SecurityAssociation) cipher() (cipher.Block, error) {
 	if sa == nil {
 		return nil, errors.New("nil security association")
 	}
-	if len(sa.EncryptionKey) != 16 && len(sa.EncryptionKey) != 24 && len(sa.EncryptionKey) != 32 {
+	label, _ := sa.EncryptionAlg.(string)
+	switch label {
+	case "", "aes-cbc":
+		if len(sa.EncryptionKey) != 16 && len(sa.EncryptionKey) != 24 && len(sa.EncryptionKey) != 32 {
+			return nil, ErrUnsupportedCipher
+		}
+		return aes.NewCipher(sa.EncryptionKey)
+	case "3des-cbc", "des-ede3-cbc":
+		if len(sa.EncryptionKey) != 24 {
+			return nil, ErrUnsupportedCipher
+		}
+		return des.NewTripleDESCipher(sa.EncryptionKey)
+	default:
 		return nil, ErrUnsupportedCipher
 	}
-	return aes.NewCipher(sa.EncryptionKey)
 }
 
 func (sa *SecurityAssociation) effectiveICVLength() int {
@@ -479,6 +550,8 @@ func integritySum(sa *SecurityAssociation, data []byte) []byte {
 func hashForAlg(alg any) func() hash.Hash {
 	label, _ := alg.(string)
 	switch label {
+	case "hmac-md5-96":
+		return md5.New
 	case "hmac-sha1-96":
 		return sha1.New
 	case "hmac-sha384-192":
@@ -495,6 +568,8 @@ func icvLength(alg any) int {
 	switch label {
 	case "none":
 		return 0
+	case "hmac-md5-96":
+		return 12
 	case "hmac-sha1-96":
 		return 12
 	case "hmac-sha384-192":
@@ -503,6 +578,16 @@ func icvLength(alg any) int {
 		return 32
 	default:
 		return 16
+	}
+}
+
+func isNullEncryption(alg any) bool {
+	label, _ := alg.(string)
+	switch label {
+	case "null", "cipher-null", "cipher_null", "ecb(cipher_null)":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -515,14 +600,18 @@ type ESPPacket = Packet
 type IKEPacket = Packet
 
 type NetEvent struct {
-	Type string
-	Err  error
-	Addr *net.UDPAddr
+	Type    string
+	Err     error
+	Addr    *net.UDPAddr
+	Message string
+	OldPort int
+	NewPort int
 }
 
 type SocketManager struct {
 	localAddr  *net.UDPAddr
 	remoteAddr *net.UDPAddr
+	remoteMu   sync.RWMutex
 	conn       *net.UDPConn
 	ikePackets chan Packet
 	espPackets chan Packet
@@ -533,8 +622,8 @@ type SocketManager struct {
 	// the IKE/ESP channels are non-blocking: if the consumer lags the datagram is
 	// dropped (and counted) rather than stalling the reader — which would also
 	// stall the other traffic class on the shared UDP conn.
-	droppedIKE uint64
-	droppedESP uint64
+	droppedIKE  uint64
+	droppedESP  uint64
 	receivedESP uint64
 	receivedIKE uint64
 }
@@ -630,6 +719,7 @@ func (m *SocketManager) readLoop(ctx context.Context) {
 			}
 			return
 		}
+		m.trackRemotePort(addr)
 		data := copyDatagramBytes(buf[:n])
 		if isNATKeepalivePayload(data) {
 			continue
@@ -668,11 +758,41 @@ func (m *SocketManager) deliver(addr *net.UDPAddr, data []byte, ch chan Packet, 
 	}
 }
 
+func (m *SocketManager) trackRemotePort(addr *net.UDPAddr) {
+	if m == nil || addr == nil || addr.Port <= 0 {
+		return
+	}
+	m.remoteMu.Lock()
+	if m.remoteAddr == nil || !m.remoteAddr.IP.Equal(addr.IP) || m.remoteAddr.Port == addr.Port {
+		m.remoteMu.Unlock()
+		return
+	}
+	oldPort := m.remoteAddr.Port
+	m.remoteAddr.Port = addr.Port
+	m.remoteMu.Unlock()
+
+	msg := fmt.Sprintf("NAT port changed %d -> %d", oldPort, addr.Port)
+	select {
+	case m.netEvents <- NetEvent{
+		Type:    "nat_port_changed",
+		Addr:    cloneUDPAddr(addr),
+		Message: msg,
+		OldPort: oldPort,
+		NewPort: addr.Port,
+	}:
+	default:
+	}
+}
+
 func (m *SocketManager) SendIKE(data []byte) error {
 	if m == nil || m.conn == nil {
 		return errors.New("socket manager not started")
 	}
-	_, err := m.conn.WriteToUDP(prepareIKEUDPPayload(data, m.RemotePort()), m.remoteAddr)
+	remote := m.remoteUDPAddr()
+	if remote == nil {
+		return errors.New("remote address unavailable")
+	}
+	_, err := m.conn.WriteToUDP(prepareIKEUDPPayload(data, remote.Port), remote)
 	return err
 }
 
@@ -680,7 +800,11 @@ func (m *SocketManager) SendESP(data []byte) error {
 	if m == nil || m.conn == nil {
 		return errors.New("socket manager not started")
 	}
-	_, err := m.conn.WriteToUDP(data, m.remoteAddr)
+	remote := m.remoteUDPAddr()
+	if remote == nil {
+		return errors.New("remote address unavailable")
+	}
+	_, err := m.conn.WriteToUDP(data, remote)
 	return err
 }
 
@@ -688,7 +812,11 @@ func (m *SocketManager) SendNATKeepalive() error {
 	if m == nil || m.conn == nil {
 		return errors.New("socket manager not started")
 	}
-	_, err := m.conn.WriteToUDP([]byte{NATKeepaliveByte}, m.remoteAddr)
+	remote := m.remoteUDPAddr()
+	if remote == nil {
+		return errors.New("remote address unavailable")
+	}
+	_, err := m.conn.WriteToUDP([]byte{NATKeepaliveByte}, remote)
 	return err
 }
 
@@ -739,7 +867,9 @@ func (m *SocketManager) ReceiveESP(ctx context.Context) (Packet, error) {
 
 func (m *SocketManager) SetRemotePort(port int) {
 	if m != nil && m.remoteAddr != nil {
+		m.remoteMu.Lock()
 		m.remoteAddr.Port = port
+		m.remoteMu.Unlock()
 	}
 }
 
@@ -757,6 +887,8 @@ func (m *SocketManager) RemotePort() int {
 	if m == nil || m.remoteAddr == nil {
 		return 0
 	}
+	m.remoteMu.RLock()
+	defer m.remoteMu.RUnlock()
 	return m.remoteAddr.Port
 }
 
@@ -771,7 +903,9 @@ func (m *SocketManager) RemoteIP() net.IP {
 	if m == nil || m.remoteAddr == nil {
 		return nil
 	}
-	return m.remoteAddr.IP
+	m.remoteMu.RLock()
+	defer m.remoteMu.RUnlock()
+	return cloneIP(m.remoteAddr.IP)
 }
 
 func (m *SocketManager) LocalAddrString() string {
@@ -788,11 +922,41 @@ func (m *SocketManager) RemoteAddrString() string {
 	if m == nil || m.remoteAddr == nil {
 		return ""
 	}
+	m.remoteMu.RLock()
+	defer m.remoteMu.RUnlock()
 	return m.remoteAddr.String()
 }
 
 func (m *SocketManager) Stats() map[string]any {
 	return map[string]any{"local": m.LocalAddrString(), "remote": m.RemoteAddrString()}
+}
+
+func (m *SocketManager) remoteUDPAddr() *net.UDPAddr {
+	if m == nil || m.remoteAddr == nil {
+		return nil
+	}
+	m.remoteMu.RLock()
+	defer m.remoteMu.RUnlock()
+	return cloneUDPAddr(m.remoteAddr)
+}
+
+func cloneUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
+	if addr == nil {
+		return nil
+	}
+	out := *addr
+	out.IP = cloneIP(addr.IP)
+	if addr.Zone != "" {
+		out.Zone = addr.Zone
+	}
+	return &out
+}
+
+func cloneIP(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	return append(net.IP(nil), ip...)
 }
 
 func (m *SocketManager) RawFD() uintptr     { return 0 }

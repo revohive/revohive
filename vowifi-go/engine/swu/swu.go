@@ -60,18 +60,18 @@ func (e *NegotiationError) Error() string {
 }
 
 type Session struct {
-	mu               sync.RWMutex
-	cfg              *Config
-	logger           *zap.Logger
-	spii             uint64
-	spir             uint64
-	childSPIi        uint32
-	ni               []byte
-	nr               []byte
-	dh               *enginecrypto.DiffieHellman
+	mu        sync.RWMutex
+	cfg       *Config
+	logger    *zap.Logger
+	spii      uint64
+	spir      uint64
+	childSPIi uint32
+	ni        []byte
+	nr        []byte
+	dh        *enginecrypto.DiffieHellman
 	// forcedDHGroup overrides the configured DH group for an IKE_SA_INIT retry
 	// after the responder answers INVALID_KE_PAYLOAD with its preferred group.
-	forcedDHGroup uint16
+	forcedDHGroup    uint16
 	prf              enginecrypto.PRF
 	encKeyLen        int
 	integKeyLen      int
@@ -123,20 +123,21 @@ type Session struct {
 	reauthMu         sync.Mutex
 	lastRekeyTime    time.Time
 	lastIKERekeyTime time.Time
+	authLifetime     int
 	// IKE control plane (binary connectOnce 0x1322660 / ikeDispatchLoop
 	// 0x130d400). The dispatcher is the single resident reader of the IKE
 	// transport; all outgoing encrypted IKE goes through taskMgr, which gives
 	// windowed retransmission (G1), keeps ikePackets drained (G2), and
 	// serializes requests by message ID (G3).
-	sessionCtx       context.Context
-	sessionCancel    context.CancelFunc
-	transport        IKETransport
-	taskMgr          *TaskManager
-	ikeMu            sync.Mutex
-	ikeStarted       bool
-	ikeControlAlive  bool
-	lastInboundTime  time.Time
-	ikeFrags         *ikeFragmentCollector
+	sessionCtx      context.Context
+	sessionCancel   context.CancelFunc
+	transport       IKETransport
+	taskMgr         *TaskManager
+	ikeMu           sync.Mutex
+	ikeStarted      bool
+	ikeControlAlive bool
+	lastInboundTime time.Time
+	ikeFrags        *ikeFragmentCollector
 	// onSessionDown, when set, is invoked instead of cancelling sessionCtx when
 	// the peer tears the SA down (Delete-IKE / Redirect) or is unreachable (DPD
 	// exhaustion). It is the hook a future runtimehost reconnect loop would use;
@@ -600,6 +601,15 @@ func (s *Session) Established() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.established
+}
+
+func (s *Session) CPConfig() ikev2.CPConfig {
+	if s == nil {
+		return ikev2.CPConfig{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneCPConfig(s.cpConfig)
 }
 
 func (s *Session) Close() error {
@@ -1170,6 +1180,7 @@ func (s *Session) installChildSAsWithSeed(sa *ikev2.EncryptedPayloadSA, childSPI
 	if err != nil {
 		return err
 	}
+	authLifetime := authLifetimeSecondsFromESPProposal(proposal)
 	keymat, err := s.deriveChildSAKeyMaterialFromSeed(spec.encKeyLen, spec.integKeyLen, seed)
 	if err != nil {
 		return err
@@ -1205,6 +1216,9 @@ func (s *Session) installChildSAsWithSeed(sa *ikev2.EncryptedPayloadSA, childSPI
 	s.childSPIr = childSPIr
 	s.childSAOut = childSAOut
 	s.childSAIn = childSAIn
+	if authLifetime > 0 {
+		s.authLifetime = authLifetime
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -2382,6 +2396,23 @@ func selectedESPProposal(sa *ikev2.EncryptedPayloadSA) (ikev2.Proposal, error) {
 		}
 	}
 	return ikev2.Proposal{}, errors.New("Child SA response missing ESP proposal")
+}
+
+func authLifetimeSecondsFromESPProposal(proposal ikev2.Proposal) int {
+	for _, transform := range proposal.Transforms {
+		for _, attr := range transform.Attributes {
+			if attr.Type != ikev2.Attr3GPPAuthLifetime || len(attr.Data) < 4 {
+				continue
+			}
+			lifetime := binary.BigEndian.Uint32(attr.Data[:4])
+			maxInt := int(^uint(0) >> 1)
+			if uint64(lifetime) > uint64(maxInt) {
+				return maxInt
+			}
+			return int(lifetime)
+		}
+	}
+	return 0
 }
 
 func espChildSAKeySpec(proposal ikev2.Proposal) (childSAKeySpec, error) {
@@ -4251,12 +4282,18 @@ func (s *Session) childSARekeyIntervalSeconds() int {
 	if s == nil || s.cfg == nil {
 		return 0
 	}
+	if lifetime := s.authLifetimeIntervalSeconds(); lifetime > 0 {
+		return int(0.8 * float64(lifetime))
+	}
 	return s.cfg.ChildSARekeyIntervalSeconds
 }
 
 func (s *Session) ikeSARekeyIntervalSeconds() int {
 	if s == nil || s.cfg == nil {
 		return 0
+	}
+	if lifetime := s.authLifetimeIntervalSeconds(); lifetime > 0 {
+		return int(0.875 * float64(lifetime))
 	}
 	return s.cfg.IKESARekeyIntervalSeconds
 }
@@ -4265,7 +4302,22 @@ func (s *Session) reauthIntervalSeconds() int {
 	if s == nil || s.cfg == nil {
 		return 0
 	}
+	if lifetime := s.authLifetimeIntervalSeconds(); lifetime > 60 {
+		capSeconds := lifetime - 30
+		if s.cfg.ReauthIntervalSeconds == 0 || s.cfg.ReauthIntervalSeconds > capSeconds {
+			return capSeconds
+		}
+	}
 	return s.cfg.ReauthIntervalSeconds
+}
+
+func (s *Session) authLifetimeIntervalSeconds() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.authLifetime
 }
 
 func secondsDuration(seconds int) time.Duration {

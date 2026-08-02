@@ -9,6 +9,8 @@ const (
 	EventTypeSMSReceived        = "sms_received"
 	EventTypeSMSSent            = "sms_sent"
 	EventTypeLocalNumberLearned = "local_number_learned"
+	EventTypeIMSRegistered      = "ims_registered"
+	EventTypeSMSReady           = "sms_ready"
 	EventTypeLogNotify          = "log_notify"
 	EventTypeGeneric            = "generic"
 )
@@ -52,6 +54,24 @@ type LocalNumberLearned struct {
 
 func (e LocalNumberLearned) Type() string     { return EventTypeLocalNumberLearned }
 func (e LocalNumberLearned) DeviceID() string { return e.DevID }
+
+type IMSRegistered struct {
+	DevID string
+	IMSI  string
+	Time  time.Time
+}
+
+func (e IMSRegistered) Type() string     { return EventTypeIMSRegistered }
+func (e IMSRegistered) DeviceID() string { return e.DevID }
+
+type SMSReady struct {
+	DevID string
+	IMSI  string
+	Time  time.Time
+}
+
+func (e SMSReady) Type() string     { return EventTypeSMSReady }
+func (e SMSReady) DeviceID() string { return e.DevID }
 
 type LogNotify struct {
 	DevID   string

@@ -1,0 +1,438 @@
+package imscore
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/emiago/sipgo/sip"
+	"github.com/iniwex5/vowifi-go/internal/smscodec"
+	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
+	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
+)
+
+type fakeSMSTransport struct {
+	sent []OutboundSMSMessage
+	err  error
+}
+
+func (f *fakeSMSTransport) SendSMSRPData(_ context.Context, msg OutboundSMSMessage) (SMSPartResult, error) {
+	f.sent = append(f.sent, msg)
+	if f.err != nil {
+		return SMSPartResult{}, f.err
+	}
+	return SMSPartResult{CallID: msg.CallID, SIPCode: 202}, nil
+}
+
+type fakeDeliveryStore struct {
+	createdID string
+	state     string
+	lastError string
+	parts     []messaging.DeliveryPartStatus
+	reports   []messaging.DeliveryPartStatus
+}
+
+func (f *fakeDeliveryStore) CreateSMSDelivery(messageID, _, _, _, _ string, _ int, _ time.Time) error {
+	f.createdID = messageID
+	f.state = "pending"
+	return nil
+}
+
+func (f *fakeDeliveryStore) UpsertSMSDeliveryPart(messageID string, partNo int, callID string, rpMR int, state string, sentAt time.Time) error {
+	f.parts = append(f.parts, messaging.DeliveryPartStatus{
+		PartNo:    partNo,
+		CallID:    callID,
+		RPMR:      rpMR,
+		State:     state,
+		SentAt:    sentAt,
+		CreatedAt: sentAt,
+		UpdatedAt: sentAt,
+	})
+	return nil
+}
+
+func (f *fakeDeliveryStore) MarkSMSDeliveryPartReport(inReplyTo, callID, _ string, rpMR int, state string, sipCode int, rpCause int, errText string, at time.Time) (messaging.DeliveryPartMatch, error) {
+	report := messaging.DeliveryPartStatus{
+		InReplyTo: inReplyTo,
+		CallID:    callID,
+		RPMR:      rpMR,
+		State:     state,
+		SIPCode:   sipCode,
+		RPCause:   rpCause,
+		ErrorText: errText,
+		UpdatedAt: at,
+	}
+	f.reports = append(f.reports, report)
+	for i := range f.parts {
+		if (inReplyTo != "" && f.parts[i].CallID == inReplyTo) || f.parts[i].CallID == callID || f.parts[i].RPMR == rpMR {
+			f.parts[i].State = state
+			f.parts[i].SIPCode = sipCode
+			f.parts[i].RPCause = rpCause
+			f.parts[i].ErrorText = errText
+			f.parts[i].UpdatedAt = at
+			return messaging.DeliveryPartMatch{MessageID: f.createdID, PartNo: f.parts[i].PartNo, State: state}, nil
+		}
+	}
+	return messaging.DeliveryPartMatch{}, nil
+}
+
+func (f *fakeDeliveryStore) RecomputeSMSDelivery(string, time.Time) error {
+	acked := 0
+	for _, p := range f.parts {
+		if p.State == "acked" {
+			acked++
+		}
+	}
+	if len(f.parts) > 0 && acked == len(f.parts) {
+		f.state = "acked"
+	}
+	return nil
+}
+
+func (f *fakeDeliveryStore) UpdateSMSDeliveryState(messageID, state, lastError string, _ int, _ time.Time) error {
+	f.createdID = messageID
+	f.state = state
+	f.lastError = lastError
+	return nil
+}
+
+func (f *fakeDeliveryStore) GetSMSDeliveryStatus(messageID string) (*messaging.DeliveryStatus, error) {
+	if messageID != f.createdID {
+		return nil, messaging.ErrDeliveryNotFound
+	}
+	return &messaging.DeliveryStatus{MessageID: messageID, State: f.state, LastError: f.lastError, Parts: f.parts}, nil
+}
+
+type fakeDispatcher struct {
+	mu     sync.Mutex
+	events []eventhost.Event
+}
+
+func (f *fakeDispatcher) Dispatch(_ context.Context, e eventhost.Event) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, e)
+}
+
+func (f *fakeDispatcher) snapshot() []eventhost.Event {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]eventhost.Event(nil), f.events...)
+}
+
+type smsSIPTransport struct {
+	requests []*sip.Request
+	handler  func(*sip.Request) (*sip.Response, error)
+}
+
+func (t *smsSIPTransport) Do(_ context.Context, req *sip.Request) (*sip.Response, error) {
+	t.requests = append(t.requests, req)
+	if t.handler != nil {
+		return t.handler(req)
+	}
+	return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil), nil
+}
+
+func TestServiceSendSMSWithOptionsBuildsRPDataAndUpdatesStore(t *testing.T) {
+	tx := &fakeSMSTransport{}
+	store := &fakeDeliveryStore{}
+	dispatch := &fakeDispatcher{}
+	svc := NewService(Config{
+		DeviceID:      "dev-1",
+		IMSI:          "001010123456789",
+		DeliveryStore: store,
+		Dispatch:      dispatch,
+		SMSTransport:  tx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			IMEI:      "356938031234561",
+			LocalHost: "192.0.2.10",
+		},
+		NewMessageID: func() string { return "msg-1" },
+		Now:          func() time.Time { return time.Unix(100, 0) },
+	})
+
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if err != nil {
+		t.Fatalf("SendSMSWithOptions: %v", err)
+	}
+	if out.MessageID != "msg-1" || out.PartsTotal != 1 || out.DeliveryState != "pending" {
+		t.Fatalf("outcome=%+v", out)
+	}
+	if len(tx.sent) != 1 {
+		t.Fatalf("sent parts=%d", len(tx.sent))
+	}
+	if tx.sent[0].SIPRequest == nil || !strings.Contains(tx.sent[0].SIPRequest.String(), "Content-Type: application/vnd.3gpp.sms") {
+		t.Fatalf("SIPRequest=%v", tx.sent[0].SIPRequest)
+	}
+	parsed, err := smscodec.ParseRPDataWithAddresses(tx.sent[0].RPDU)
+	if err != nil {
+		t.Fatalf("ParseRPDataWithAddresses: %v", err)
+	}
+	if parsed.Destination != "+12345" || len(parsed.UserData) == 0 {
+		t.Fatalf("parsed RPDU=%+v", parsed)
+	}
+	if store.createdID != "msg-1" || len(store.parts) != 1 || store.parts[0].State != "pending" {
+		t.Fatalf("store=%+v parts=%+v", store, store.parts)
+	}
+	if len(dispatch.events) != 1 || dispatch.events[0].Type() != eventhost.EventTypeSMSSent {
+		t.Fatalf("events=%+v", dispatch.events)
+	}
+}
+
+func TestServiceSendSMSRequiresTransportAndMarksFailure(t *testing.T) {
+	store := &fakeDeliveryStore{}
+	svc := NewService(Config{
+		DeliveryStore: store,
+		SMSTransport:  &fakeSMSTransport{err: errors.New("sip failed")},
+		NewMessageID:  func() string { return "msg-fail" },
+	})
+	_, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if err == nil {
+		t.Fatal("SendSMSWithOptions err=nil")
+	}
+	if store.state != "failed" || store.lastError != "sip failed" {
+		t.Fatalf("store state=%q lastError=%q", store.state, store.lastError)
+	}
+
+	svc = NewService(Config{})
+	if _, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{}); !errors.Is(err, ErrNoTransport) {
+		t.Fatalf("no transport err=%v", err)
+	}
+}
+
+func TestServiceSendSMSWithSIPTransportHandlesRPACK(t *testing.T) {
+	store := &fakeDeliveryStore{}
+	dispatch := &fakeDispatcher{}
+	tx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			res := sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", smscodec.BuildRPAck(0))
+			return res, nil
+		},
+	}
+	svc := NewService(Config{
+		DeviceID:      "dev-1",
+		IMSI:          "001010123456789",
+		DeliveryStore: store,
+		Dispatch:      dispatch,
+		SIPTransport:  tx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			IMEI:      "356938031234561",
+			LocalHost: "192.0.2.10",
+			LocalPort: 5060,
+			Transport: "udp",
+		},
+		NewMessageID: func() string { return "msg-sip" },
+		Now:          func() time.Time { return time.Unix(200, 0) },
+	})
+	svc.registered.Store(true)
+
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if err != nil {
+		t.Fatalf("SendSMSWithOptions: %v", err)
+	}
+	if out.MessageID != "msg-sip" || out.PartsTotal != 1 || out.DeliveryState != "acked" {
+		t.Fatalf("outcome=%+v", out)
+	}
+	if len(tx.requests) != 1 {
+		t.Fatalf("requests=%d", len(tx.requests))
+	}
+	req := tx.requests[0]
+	if req.Method != sip.MESSAGE {
+		t.Fatalf("method=%s", req.Method)
+	}
+	if ct := req.GetHeader("Content-Type"); ct == nil || ct.Value() != smsContentType {
+		t.Fatalf("Content-Type=%v", ct)
+	}
+	if len(req.Body()) == 0 || smscodec.ClassifyRPDU(req.Body()).Name != "rp-data" {
+		t.Fatalf("request body=% x", req.Body())
+	}
+	if store.state != "acked" || len(store.reports) != 1 || store.reports[0].State != "acked" || store.reports[0].SIPCode != sip.StatusAccepted {
+		t.Fatalf("store state=%q reports=%+v", store.state, store.reports)
+	}
+	if len(dispatch.events) != 2 || dispatch.events[0].Type() != eventhost.EventTypeSMSReady || dispatch.events[1].Type() != eventhost.EventTypeSMSSent {
+		t.Fatalf("events=%+v", dispatch.events)
+	}
+}
+
+func TestServiceSendSMSWithSIPTransportWaitsForIndependentRPACK(t *testing.T) {
+	store := &fakeDeliveryStore{}
+	dispatch := &fakeDispatcher{}
+	var svc *Service
+	tx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			class := smscodec.ClassifyRPDU(req.Body())
+			callID := firstHeaderValue(req, "Call-ID")
+			go func() {
+				report := inboundSMSRequestForTest([]byte{smscodec.RPMessageTypeAckMT, class.MessageRef}, "rp-ack-call")
+				report.AppendHeader(sip.NewHeader("In-Reply-To", callID))
+				_, _ = svc.HandleInboundMESSAGE(context.Background(), report)
+			}()
+			return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil), nil
+		},
+	}
+	svc = NewService(Config{
+		DeviceID:            "dev-1",
+		IMSI:                "001010123456789",
+		DeliveryStore:       store,
+		Dispatch:            dispatch,
+		SIPTransport:        tx,
+		SubmitReportTimeout: time.Second,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			IMEI:      "356938031234561",
+			LocalHost: "192.0.2.10",
+			LocalPort: 5060,
+			Transport: "udp",
+		},
+		NewMessageID: func() string { return "msg-independent-ack" },
+		Now:          func() time.Time { return time.Unix(210, 0) },
+	})
+	svc.registered.Store(true)
+
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if err != nil {
+		t.Fatalf("SendSMSWithOptions: %v", err)
+	}
+	if out.MessageID != "msg-independent-ack" || out.DeliveryState != "acked" {
+		t.Fatalf("outcome=%+v", out)
+	}
+	if store.state != "acked" || len(store.reports) != 1 || store.reports[0].State != "acked" || store.reports[0].InReplyTo != "msg-independent-ack-1" {
+		t.Fatalf("store state=%q reports=%+v", store.state, store.reports)
+	}
+	if len(dispatch.events) != 2 || dispatch.events[0].Type() != eventhost.EventTypeSMSReady || dispatch.events[1].Type() != eventhost.EventTypeSMSSent {
+		t.Fatalf("events=%+v", dispatch.events)
+	}
+}
+
+func TestServiceSendSMSWithSIPTransportWaitsForIndependentRPError(t *testing.T) {
+	store := &fakeDeliveryStore{}
+	var svc *Service
+	tx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			class := smscodec.ClassifyRPDU(req.Body())
+			callID := firstHeaderValue(req, "Call-ID")
+			go func() {
+				report := inboundSMSRequestForTest([]byte{smscodec.RPMessageTypeErrorMT, class.MessageRef, 0x01, 0x9c}, "rp-error-call")
+				report.AppendHeader(sip.NewHeader("In-Reply-To", callID))
+				_, _ = svc.HandleInboundMESSAGE(context.Background(), report)
+			}()
+			return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil), nil
+		},
+	}
+	svc = NewService(Config{
+		DeviceID:            "dev-1",
+		IMSI:                "001010123456789",
+		DeliveryStore:       store,
+		SIPTransport:        tx,
+		SubmitReportTimeout: time.Second,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+		NewMessageID: func() string { return "msg-independent-error" },
+	})
+	svc.registered.Store(true)
+
+	_, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if err == nil || !strings.Contains(err.Error(), "RP-ERROR cause 28") {
+		t.Fatalf("err=%v", err)
+	}
+	if store.state != "failed" || !strings.Contains(store.lastError, "RP-ERROR cause 28") {
+		t.Fatalf("store state=%q lastError=%q", store.state, store.lastError)
+	}
+	if len(store.reports) != 1 || store.reports[0].State != "failed" || store.reports[0].RPCause != 28 {
+		t.Fatalf("reports=%+v", store.reports)
+	}
+}
+
+func TestServiceSendSMSWithSIPTransportTimesOutWaitingForSubmitReport(t *testing.T) {
+	store := &fakeDeliveryStore{}
+	dispatch := &fakeDispatcher{}
+	tx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil), nil
+		},
+	}
+	svc := NewService(Config{
+		DeviceID:            "dev-1",
+		IMSI:                "001010123456789",
+		DeliveryStore:       store,
+		Dispatch:            dispatch,
+		SIPTransport:        tx,
+		SubmitReportTimeout: 10 * time.Millisecond,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+		NewMessageID: func() string { return "msg-submit-timeout" },
+	})
+	svc.registered.Store(true)
+
+	_, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if !errors.Is(err, ErrSubmitReportTimeout) {
+		t.Fatalf("err=%v", err)
+	}
+	if store.state != "failed" || store.lastError != ErrSubmitReportTimeout.Error() {
+		t.Fatalf("store state=%q lastError=%q", store.state, store.lastError)
+	}
+	if len(store.reports) != 1 || store.reports[0].State != "timeout" {
+		t.Fatalf("reports=%+v", store.reports)
+	}
+	if len(dispatch.events) != 1 || dispatch.events[0].Type() != eventhost.EventTypeSMSReady {
+		t.Fatalf("events=%+v", dispatch.events)
+	}
+}
+
+func TestServiceSendSMSWithSIPTransportHandlesRPError(t *testing.T) {
+	store := &fakeDeliveryStore{}
+	tx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", []byte{smscodec.RPMessageTypeErrorMT, 0, 1, 28}), nil
+		},
+	}
+	svc := NewService(Config{
+		DeviceID:      "dev-1",
+		IMSI:          "001010123456789",
+		DeliveryStore: store,
+		SIPTransport:  tx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+		NewMessageID: func() string { return "msg-error" },
+	})
+	svc.registered.Store(true)
+
+	_, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if err == nil || !strings.Contains(err.Error(), "RP-ERROR cause 28") {
+		t.Fatalf("err=%v", err)
+	}
+	if store.state != "failed" || store.lastError != "RP-ERROR cause 28" {
+		t.Fatalf("store state=%q lastError=%q", store.state, store.lastError)
+	}
+	if len(store.reports) != 1 || store.reports[0].State != "failed" || store.reports[0].RPCause != 28 {
+		t.Fatalf("reports=%+v", store.reports)
+	}
+}
+
+func TestServiceSendSMSWithSIPTransportRequiresRegistration(t *testing.T) {
+	tx := &smsSIPTransport{}
+	svc := NewService(Config{
+		SIPTransport: tx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+	})
+	if _, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{}); !errors.Is(err, ErrNotRegistered) {
+		t.Fatalf("err=%v", err)
+	}
+	if len(tx.requests) != 0 {
+		t.Fatalf("unexpected requests=%d", len(tx.requests))
+	}
+}

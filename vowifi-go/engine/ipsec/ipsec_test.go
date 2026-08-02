@@ -2,11 +2,13 @@ package ipsec
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
 	"net"
 	"testing"
+	"time"
 )
 
 func TestEncapsulateDecapsulateCBC(t *testing.T) {
@@ -180,6 +182,64 @@ func TestParseIKEPayload(t *testing.T) {
 	}
 }
 
+func TestSocketManagerTracksRemoteNATPortChange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	oldRemote, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("ListenUDP old remote: %v", err)
+	}
+	defer oldRemote.Close()
+	oldPort := oldRemote.LocalAddr().(*net.UDPAddr).Port
+
+	socket, err := NewSocketManager("127.0.0.1:0", oldRemote.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("NewSocketManager: %v", err)
+	}
+	if err := socket.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer socket.Stop()
+
+	sender, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("ListenUDP sender: %v", err)
+	}
+	defer sender.Close()
+	senderPort := sender.LocalAddr().(*net.UDPAddr).Port
+	if senderPort == oldPort {
+		t.Fatalf("test sender unexpectedly used original remote port %d", oldPort)
+	}
+
+	local, err := net.ResolveUDPAddr("udp", socket.LocalAddrString())
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr local: %v", err)
+	}
+	if _, err := sender.WriteToUDP(makeFakeIKEHeader(), local); err != nil {
+		t.Fatalf("WriteToUDP: %v", err)
+	}
+
+	pkt, err := socket.ReceiveIKE(ctx)
+	if err != nil {
+		t.Fatalf("ReceiveIKE: %v", err)
+	}
+	if pkt.Addr == nil || pkt.Addr.Port != senderPort {
+		t.Fatalf("packet addr = %v, want source port %d", pkt.Addr, senderPort)
+	}
+	if got := socket.RemotePort(); got != senderPort {
+		t.Fatalf("RemotePort = %d, want %d", got, senderPort)
+	}
+	select {
+	case ev := <-socket.NetEventsChan():
+		if ev.Type != "nat_port_changed" || ev.OldPort != oldPort || ev.NewPort != senderPort || ev.Addr == nil || ev.Addr.Port != senderPort {
+			t.Fatalf("event = %+v, want NAT port change %d -> %d", ev, oldPort, senderPort)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for NAT port change event")
+	}
+}
+
 // makeFakeIKEHeader builds a minimal 28-byte IKEv2 header: version 0x20 at
 // offset 17 and a valid exchange type (IKE_SA_INIT) at offset 18, so the demux
 // classifies it as IKE.
@@ -187,12 +247,12 @@ func makeFakeIKEHeader() []byte {
 	b := make([]byte, 28)
 	binary.BigEndian.PutUint64(b[0:], 0x1111111111111111) // SPIi
 	binary.BigEndian.PutUint64(b[8:], 0x2222222222222222) // SPIr
-	b[16] = 33   // NextPayload (SA)
-	b[17] = 0x20 // Version 2.0
-	b[18] = 34   // ExchangeType (IKE_SA_INIT)
-	b[19] = 0x08 // Flags
-	binary.BigEndian.PutUint32(b[20:], 0)  // MessageID
-	binary.BigEndian.PutUint32(b[24:], 28) // Length
+	b[16] = 33                                            // NextPayload (SA)
+	b[17] = 0x20                                          // Version 2.0
+	b[18] = 34                                            // ExchangeType (IKE_SA_INIT)
+	b[19] = 0x08                                          // Flags
+	binary.BigEndian.PutUint32(b[20:], 0)                 // MessageID
+	binary.BigEndian.PutUint32(b[24:], 28)                // Length
 	return b
 }
 
@@ -254,8 +314,8 @@ func TestESPAESGCMMatchesIndependentComputation(t *testing.T) {
 
 	// Recompute independently per RFC 4106.
 	key, salt := keymat[:16], keymat[16:20]
-	iv := packet[8:16]              // explicit IV chosen by our SA
-	aad := packet[0:8]              // SPI || 32-bit seq
+	iv := packet[8:16] // explicit IV chosen by our SA
+	aad := packet[0:8] // SPI || 32-bit seq
 	plain := make([]byte, 0, len(payload)+2)
 	plain = append(plain, payload...)
 	plain = append(plain, 0 /* pad length */, nextHeader)

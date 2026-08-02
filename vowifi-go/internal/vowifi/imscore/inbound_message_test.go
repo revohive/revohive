@@ -1,0 +1,541 @@
+package imscore
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/emiago/sipgo/sip"
+	"github.com/iniwex5/vowifi-go/internal/smscodec"
+	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
+	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
+	smspdu "github.com/warthog618/sms"
+)
+
+func TestServiceHandleInboundMESSAGEReceivesSMSAndSendsRPACK(t *testing.T) {
+	dispatch := &fakeDispatcher{}
+	ackTx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil), nil
+		},
+	}
+	svc := NewService(Config{
+		DeviceID:     "dev-1",
+		IMSI:         "001010123456789",
+		Dispatch:     dispatch,
+		SIPTransport: ackTx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			IMEI:      "356938031234561",
+			LocalHost: "192.0.2.10",
+			LocalPort: 5060,
+			Transport: "udp",
+		},
+		Now: func() time.Time { return time.Unix(300, 0) },
+	})
+
+	deliver := buildDeliverTPDUForTest(t, "+15551230000", "hello")
+	rpdu := buildMTRPDUForTest(t, 0x33, deliver, "+15551239999")
+	req := inboundSMSRequestForTest(rpdu, "in-call-1")
+	out, err := svc.HandleInboundMESSAGE(context.Background(), req)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE: %v", err)
+	}
+	if out.Kind != "rp-data" || out.MessageRef != 0x33 || out.Sender != "+15551230000" || out.Content != "hello" {
+		t.Fatalf("out=%+v", out)
+	}
+	if out.SIPResponse == nil || out.SIPResponse.StatusCode != sip.StatusOK {
+		t.Fatalf("response=%v", out.SIPResponse)
+	}
+	if len(dispatch.events) != 2 || dispatch.events[0].Type() != eventhost.EventTypeSMSReady || dispatch.events[1].Type() != eventhost.EventTypeSMSReceived {
+		t.Fatalf("events=%+v", dispatch.events)
+	}
+	received := dispatch.events[1].(eventhost.SMSReceived)
+	if received.Sender != "+15551230000" || received.Content != "hello" {
+		t.Fatalf("received=%+v", received)
+	}
+	if out.AckRequest == nil || len(ackTx.requests) != 1 || ackTx.requests[0] != out.AckRequest {
+		t.Fatalf("ack request missing: out=%+v requests=%d", out, len(ackTx.requests))
+	}
+	if got := out.AckRequest.Body(); !bytes.Equal(got, smscodec.BuildRPAck(0x33)) {
+		t.Fatalf("ack body=% x", got)
+	}
+	if ct := out.AckRequest.GetHeader("Content-Type"); ct == nil || ct.Value() != smsContentType {
+		t.Fatalf("ack Content-Type=%v", ct)
+	}
+	if inReplyTo := out.AckRequest.GetHeader("In-Reply-To"); inReplyTo == nil || inReplyTo.Value() != "in-call-1" {
+		t.Fatalf("ack In-Reply-To=%v", inReplyTo)
+	}
+}
+
+func TestServiceHandleInboundMESSAGERetriesRPACKUntilAccepted(t *testing.T) {
+	dispatch := &fakeDispatcher{}
+	attempts := 0
+	ackTx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			attempts++
+			if attempts == 1 {
+				return sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "Internal Server Error", nil), nil
+			}
+			return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil), nil
+		},
+	}
+	svc := NewService(Config{
+		DeviceID:     "dev-1",
+		IMSI:         "001010123456789",
+		Dispatch:     dispatch,
+		SIPTransport: ackTx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			IMEI:      "356938031234561",
+			LocalHost: "192.0.2.10",
+			LocalPort: 5060,
+			Transport: "udp",
+		},
+		Now: func() time.Time { return time.Unix(310, 0) },
+	})
+
+	deliver := buildDeliverTPDUForTest(t, "+15551230000", "retry")
+	req := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x34, deliver, "+15551239999"), "in-call-retry")
+	out, err := svc.HandleInboundMESSAGE(context.Background(), req)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE: %v", err)
+	}
+	if out.AckSIPCode != sip.StatusAccepted || out.AckError != "" {
+		t.Fatalf("ack result code=%d err=%q", out.AckSIPCode, out.AckError)
+	}
+	if attempts != 2 || len(ackTx.requests) != 2 {
+		t.Fatalf("attempts=%d requests=%d", attempts, len(ackTx.requests))
+	}
+	if !bytes.Equal(ackTx.requests[1].Body(), smscodec.BuildRPAck(0x34)) {
+		t.Fatalf("ack body=% x", ackTx.requests[1].Body())
+	}
+}
+
+func TestServiceHandleInboundMESSAGEUpdatesDeliveryFromStatusReport(t *testing.T) {
+	store := &fakeDeliveryStore{
+		createdID: "msg-out",
+		state:     "pending",
+		parts: []messaging.DeliveryPartStatus{{
+			PartNo: 1,
+			CallID: "out-call-1",
+			RPMR:   0x42,
+			State:  "pending",
+		}},
+	}
+	dispatch := &fakeDispatcher{}
+	svc := NewService(Config{
+		DeviceID:      "dev-1",
+		IMSI:          "001010123456789",
+		DeliveryStore: store,
+		Dispatch:      dispatch,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+		Now: func() time.Time { return time.Unix(400, 0) },
+	})
+
+	req := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x44, statusReportTPDUForTest(0x00), "+15551239999"), "report-call-1")
+	req.AppendHeader(sip.NewHeader("In-Reply-To", "out-call-1"))
+
+	out, err := svc.HandleInboundMESSAGE(context.Background(), req)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE: %v", err)
+	}
+	if out.Kind != "status-report" || out.Report.MessageRef != 0x42 || out.DeliveryState != "acked" {
+		t.Fatalf("out=%+v", out)
+	}
+	if store.state != "acked" || len(store.reports) != 1 || store.reports[0].State != "acked" || store.reports[0].RPMR != 0x42 {
+		t.Fatalf("store state=%q reports=%+v", store.state, store.reports)
+	}
+	if len(dispatch.events) != 1 || dispatch.events[0].Type() != eventhost.EventTypeSMSReady {
+		t.Fatalf("events=%+v", dispatch.events)
+	}
+	if out.AckRequest == nil || !bytes.Equal(out.AckRequest.Body(), smscodec.BuildRPAck(0x44)) {
+		t.Fatalf("ack=%v body=% x", out.AckRequest, out.AckRequest.Body())
+	}
+}
+
+func TestServiceHandleInboundMESSAGEMapsStatusReportTPStatus(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  byte
+		class   smscodec.TPStatusClass
+		state   string
+		cause   int
+		errText string
+		final   bool
+	}{
+		{
+			name:    "still-trying",
+			status:  0x20,
+			class:   smscodec.TPStatusClassTemporaryErrorStillTrying,
+			state:   "pending",
+			cause:   0x20,
+			errText: "congestion",
+			final:   false,
+		},
+		{
+			name:    "permanent",
+			status:  0x46,
+			class:   smscodec.TPStatusClassPermanentError,
+			state:   "failed",
+			cause:   0x46,
+			errText: "validity period expired",
+			final:   true,
+		},
+		{
+			name:    "temporary-no-more-attempts",
+			status:  0x61,
+			class:   smscodec.TPStatusClassTemporaryError,
+			state:   "failed",
+			cause:   0x61,
+			errText: "not making any more transfer attempts",
+			final:   true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &fakeDeliveryStore{
+				createdID: "msg-out-" + tt.name,
+				state:     "pending",
+				parts: []messaging.DeliveryPartStatus{{
+					PartNo: 1,
+					CallID: "out-call-" + tt.name,
+					RPMR:   0x42,
+					State:  "pending",
+				}},
+			}
+			svc := NewService(Config{
+				DeviceID:      "dev-1",
+				DeliveryStore: store,
+				SIP: SIPMessageConfig{
+					Domain:    "ims.example",
+					LocalHost: "192.0.2.10",
+				},
+				Now: func() time.Time { return time.Unix(410, 0) },
+			})
+			req := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x45, statusReportTPDUForTest(tt.status), "+15551239999"), "report-call-"+tt.name)
+			req.AppendHeader(sip.NewHeader("In-Reply-To", "out-call-"+tt.name))
+
+			out, err := svc.HandleInboundMESSAGE(context.Background(), req)
+			if err != nil {
+				t.Fatalf("HandleInboundMESSAGE: %v", err)
+			}
+			if out.Kind != "status-report" || out.DeliveryState != tt.state {
+				t.Fatalf("out=%+v", out)
+			}
+			if out.Report.Status != tt.status || out.Report.StatusClass != tt.class || out.Report.DeliveryState != tt.state || out.Report.Final != tt.final {
+				t.Fatalf("report=%+v", out.Report)
+			}
+			if len(store.reports) != 1 {
+				t.Fatalf("reports=%+v", store.reports)
+			}
+			report := store.reports[0]
+			if report.State != tt.state || report.RPCause != tt.cause {
+				t.Fatalf("stored report=%+v", report)
+			}
+			if !strings.Contains(report.ErrorText, tt.errText) {
+				t.Fatalf("stored error text=%q want contains %q", report.ErrorText, tt.errText)
+			}
+			if out.AckRequest == nil || !bytes.Equal(out.AckRequest.Body(), smscodec.BuildRPAck(0x45)) {
+				t.Fatalf("ack=%v body=% x", out.AckRequest, out.AckRequest.Body())
+			}
+		})
+	}
+}
+
+func TestServiceHandleInboundMESSAGEUpdatesDeliveryFromRPError(t *testing.T) {
+	store := &fakeDeliveryStore{
+		createdID: "msg-out",
+		state:     "pending",
+		parts: []messaging.DeliveryPartStatus{{
+			PartNo: 1,
+			CallID: "out-call-1",
+			RPMR:   0x42,
+			State:  "pending",
+		}},
+	}
+	svc := NewService(Config{
+		DeviceID:      "dev-1",
+		DeliveryStore: store,
+		Now:           func() time.Time { return time.Unix(500, 0) },
+	})
+	req := inboundSMSRequestForTest([]byte{smscodec.RPMessageTypeErrorMT, 0x42, 0x01, 0x9c}, "err-call-1")
+	req.AppendHeader(sip.NewHeader("In-Reply-To", "out-call-1"))
+
+	out, err := svc.HandleInboundMESSAGE(context.Background(), req)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE: %v", err)
+	}
+	if out.Kind != "rp-error" || out.MessageRef != 0x42 {
+		t.Fatalf("out=%+v", out)
+	}
+	if store.state != "pending" || len(store.reports) != 1 || store.reports[0].State != "failed" || store.reports[0].RPCause != 28 {
+		t.Fatalf("store state=%q reports=%+v", store.state, store.reports)
+	}
+}
+
+func TestServiceHandleInboundMESSAGEReassemblesConcatSMSAndDedups(t *testing.T) {
+	dispatch := &fakeDispatcher{}
+	ackTx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil), nil
+		},
+	}
+	svc := NewService(Config{
+		DeviceID:     "dev-1",
+		IMSI:         "001010123456789",
+		Dispatch:     dispatch,
+		SIPTransport: ackTx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			IMEI:      "356938031234561",
+			LocalHost: "192.0.2.10",
+			LocalPort: 5060,
+			Transport: "udp",
+		},
+		Now: func() time.Time { return time.Unix(600, 0) },
+	})
+
+	text := strings.Repeat("long inbound sms ", 18)
+	tpdus := buildDeliverTPDUsForTest(t, "+15551230000", text)
+	if len(tpdus) < 2 {
+		t.Fatalf("expected concat deliver parts, got %d", len(tpdus))
+	}
+
+	second := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x51, tpdus[1], "+15551239999"), "frag-call-2")
+	out, err := svc.HandleInboundMESSAGE(context.Background(), second)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE second: %v", err)
+	}
+	if out.Kind != "fragment" || out.Content != "" {
+		t.Fatalf("second out=%+v", out)
+	}
+	if len(dispatch.events) != 1 || dispatch.events[0].Type() != eventhost.EventTypeSMSReady {
+		t.Fatalf("events after second=%+v", dispatch.events)
+	}
+	if len(ackTx.requests) != 1 || !bytes.Equal(ackTx.requests[0].Body(), smscodec.BuildRPAck(0x51)) {
+		t.Fatalf("second ack requests=%d", len(ackTx.requests))
+	}
+
+	duplicateSecond := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x52, tpdus[1], "+15551239999"), "frag-call-2-dup")
+	out, err = svc.HandleInboundMESSAGE(context.Background(), duplicateSecond)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE duplicate second: %v", err)
+	}
+	if out.Kind != "fragment" || len(dispatch.events) != 1 {
+		t.Fatalf("duplicate out=%+v events=%+v", out, dispatch.events)
+	}
+	if len(ackTx.requests) != 2 || !bytes.Equal(ackTx.requests[1].Body(), smscodec.BuildRPAck(0x52)) {
+		t.Fatalf("duplicate ack requests=%d", len(ackTx.requests))
+	}
+
+	first := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x53, tpdus[0], "+15551239999"), "frag-call-1")
+	out, err = svc.HandleInboundMESSAGE(context.Background(), first)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE first: %v", err)
+	}
+	if out.Kind != "rp-data" || out.Content != text || out.Sender != "+15551230000" {
+		t.Fatalf("assembled out=%+v want %q", out, text)
+	}
+	if len(dispatch.events) != 2 || dispatch.events[1].Type() != eventhost.EventTypeSMSReceived {
+		t.Fatalf("events after assemble=%+v", dispatch.events)
+	}
+	received := dispatch.events[1].(eventhost.SMSReceived)
+	if received.Content != text || received.Sender != "+15551230000" {
+		t.Fatalf("received=%+v", received)
+	}
+	if len(ackTx.requests) != 3 || !bytes.Equal(ackTx.requests[2].Body(), smscodec.BuildRPAck(0x53)) {
+		t.Fatalf("first ack requests=%d", len(ackTx.requests))
+	}
+
+	lateDuplicate := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x54, tpdus[0], "+15551239999"), "frag-call-late")
+	out, err = svc.HandleInboundMESSAGE(context.Background(), lateDuplicate)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE late duplicate: %v", err)
+	}
+	if out.Kind != "fragment" || len(dispatch.events) != 2 {
+		t.Fatalf("late duplicate out=%+v events=%+v", out, dispatch.events)
+	}
+	if len(ackTx.requests) != 4 || !bytes.Equal(ackTx.requests[3].Body(), smscodec.BuildRPAck(0x54)) {
+		t.Fatalf("late duplicate ack requests=%d", len(ackTx.requests))
+	}
+}
+
+func TestServiceFragmentCleanupDegradesIncompleteAndCountsLateOrphan(t *testing.T) {
+	dispatch := &fakeDispatcher{}
+	ackTx := &smsSIPTransport{
+		handler: func(req *sip.Request) (*sip.Response, error) {
+			return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", nil), nil
+		},
+	}
+	now := time.Unix(700, 0)
+	svc := NewService(Config{
+		DeviceID:     "dev-1",
+		IMSI:         "001010123456789",
+		Dispatch:     dispatch,
+		SIPTransport: ackTx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			IMEI:      "356938031234561",
+			LocalHost: "192.0.2.10",
+			LocalPort: 5060,
+			Transport: "udp",
+		},
+		Now: func() time.Time { return now },
+	})
+
+	text := strings.Repeat("fragment timeout degrade ", 12)
+	tpdus := buildDeliverTPDUsForTest(t, "+15551230000", text)
+	if len(tpdus) < 2 {
+		t.Fatalf("expected concat deliver parts, got %d", len(tpdus))
+	}
+	_, secondText, _, secondConcat, err := smscodec.DecodeDeliverTPDU(tpdus[1])
+	if err != nil {
+		t.Fatalf("DecodeDeliverTPDU second: %v", err)
+	}
+
+	second := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x61, tpdus[1], "+15551239999"), "frag-timeout-2")
+	out, err := svc.HandleInboundMESSAGE(context.Background(), second)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE second: %v", err)
+	}
+	if out.Kind != "fragment" {
+		t.Fatalf("second out=%+v", out)
+	}
+	if len(dispatch.snapshot()) != 1 || dispatch.snapshot()[0].Type() != eventhost.EventTypeSMSReady {
+		t.Fatalf("events after second=%+v", dispatch.snapshot())
+	}
+
+	now = now.Add(fragmentRecentWindow + time.Second)
+	svc.cleanupExpiredFragments(fragmentRecentWindow)
+	events := dispatch.snapshot()
+	if len(events) != 3 {
+		t.Fatalf("events after cleanup=%+v", events)
+	}
+	received, ok := events[1].(eventhost.SMSReceived)
+	if !ok {
+		t.Fatalf("event[1]=%T", events[1])
+	}
+	if received.Sender != "+15551230000" {
+		t.Fatalf("received sender=%q", received.Sender)
+	}
+	if !strings.HasPrefix(received.Content, "[incomplete 1/") || !strings.Contains(received.Content, "missing=") || !strings.Contains(received.Content, secondText) {
+		t.Fatalf("received content=%q", received.Content)
+	}
+	if log, ok := events[2].(eventhost.LogNotify); !ok || !strings.Contains(log.Message, "VoWiFi incomplete SMS") {
+		t.Fatalf("event[2]=%T %+v", events[2], events[2])
+	}
+
+	snap := svc.fragmentAuditSnapshot()
+	if got := snap["arrived_total"].(int64); got != 1 {
+		t.Fatalf("arrived_total=%d", got)
+	}
+	if got := snap["timeout_degraded"].(int64); got != 1 {
+		t.Fatalf("timeout_degraded=%d", got)
+	}
+	failures := snap["recent_failures"].([]fragmentAuditFailure)
+	if len(failures) != 1 {
+		t.Fatalf("recent_failures=%+v", failures)
+	}
+	if failures[0].Reason != "timeout_degraded" || failures[0].Received != 1 || failures[0].Total != secondConcat.Total || failures[0].MissingSeq == "" {
+		t.Fatalf("failure=%+v concat=%+v", failures[0], secondConcat)
+	}
+	if len(failures[0].AckedSeq) != 1 || failures[0].AckedSeq[0] != "2" {
+		t.Fatalf("acked seq=%+v", failures[0].AckedSeq)
+	}
+
+	late := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x62, tpdus[0], "+15551239999"), "frag-timeout-1-late")
+	out, err = svc.HandleInboundMESSAGE(context.Background(), late)
+	if err != nil {
+		t.Fatalf("HandleInboundMESSAGE late: %v", err)
+	}
+	if out.Kind != "fragment" {
+		t.Fatalf("late out=%+v", out)
+	}
+	events = dispatch.snapshot()
+	if len(events) != 3 {
+		t.Fatalf("late fragment dispatched events=%+v", events)
+	}
+	snap = svc.fragmentAuditSnapshot()
+	if got := snap["orphan_late_fragment"].(int64); got != 1 {
+		t.Fatalf("orphan_late_fragment=%d", got)
+	}
+	if got := snap["arrived_total"].(int64); got != 2 {
+		t.Fatalf("arrived_total after late=%d", got)
+	}
+	if len(ackTx.requests) != 2 || !bytes.Equal(ackTx.requests[1].Body(), smscodec.BuildRPAck(0x62)) {
+		t.Fatalf("late ack requests=%d", len(ackTx.requests))
+	}
+}
+
+func buildDeliverTPDUForTest(t *testing.T, from, text string) []byte {
+	t.Helper()
+	pdus := buildDeliverTPDUsForTest(t, from, text)
+	if len(pdus) != 1 {
+		t.Fatalf("deliver parts=%d", len(pdus))
+	}
+	return pdus[0]
+}
+
+func buildDeliverTPDUsForTest(t *testing.T, from, text string) [][]byte {
+	t.Helper()
+	pdus, err := smspdu.Encode([]byte(text), smspdu.AsDeliver, smspdu.From(from))
+	if err != nil {
+		t.Fatalf("Encode deliver: %v", err)
+	}
+	out := make([][]byte, 0, len(pdus))
+	for i := range pdus {
+		b, err := pdus[i].MarshalBinary()
+		if err != nil {
+			t.Fatalf("MarshalBinary deliver: %v", err)
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+func statusReportTPDUForTest(status byte) []byte {
+	return []byte{
+		0x02, 0x42, 0x04, 0x91, 0x36, 0x19, 0x51, 0x50, 0x71, 0x32, 0x20,
+		0x05, 0x23, 0x51, 0x40, 0x81, 0x32, 0x20, 0x05, 0x42, status,
+	}
+}
+
+func buildMTRPDUForTest(t *testing.T, messageRef byte, tpdu []byte, originator string) []byte {
+	t.Helper()
+	addr, err := smscodec.EncodeAddress(originator)
+	if err != nil {
+		t.Fatalf("EncodeAddress: %v", err)
+	}
+	if len(tpdu) > 255 {
+		t.Fatalf("TPDU too large: %d", len(tpdu))
+	}
+	out := []byte{smscodec.RPMessageTypeDataMT, messageRef}
+	out = append(out, addr...)
+	out = append(out, 0)
+	out = append(out, byte(len(tpdu)))
+	out = append(out, tpdu...)
+	return out
+}
+
+func inboundSMSRequestForTest(body []byte, callID string) *sip.Request {
+	req := sip.NewRequest(sip.MESSAGE, sip.Uri{Scheme: "sip", User: "001010123456789", Host: "ims.example"})
+	req.SetTransport("UDP")
+	req.AppendHeader(&sip.FromHeader{Address: sip.Uri{Scheme: "sip", User: "smsc", Host: "ims.example"}})
+	req.AppendHeader(&sip.ToHeader{Address: sip.Uri{Scheme: "sip", User: "001010123456789", Host: "ims.example"}})
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		callID = "in-call"
+	}
+	callIDHeader := sip.CallIDHeader(callID)
+	req.AppendHeader(&callIDHeader)
+	req.AppendHeader(&sip.CSeqHeader{SeqNo: 1, MethodName: sip.MESSAGE})
+	req.AppendHeader(sip.NewHeader("Content-Type", smsContentType))
+	req.SetBody(body)
+	return req
+}

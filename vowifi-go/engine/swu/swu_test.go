@@ -54,6 +54,43 @@ func TestBuildAlgorithmPlan(t *testing.T) {
 	}
 }
 
+func TestNegotiatedAuthLifetimeDrivesRekeyAndReauthIntervals(t *testing.T) {
+	s := newIKEAuthFinalTestSession()
+	s.cfg.ChildSARekeyIntervalSeconds = 111
+	s.cfg.IKESARekeyIntervalSeconds = 222
+	s.cfg.ReauthIntervalSeconds = 2000
+
+	sa := ikev2.CreateMultiProposalESP("aes256-sha256-prfsha256-modp2048")
+	sa.Proposals[0].SPI = []byte{0xaa, 0xbb, 0xcc, 0xdd}
+	var lifetime [4]byte
+	binary.BigEndian.PutUint32(lifetime[:], 1000)
+	sa.Proposals[0].Transforms[0].Attributes = append(sa.Proposals[0].Transforms[0].Attributes, ikev2.TransformAttribute{
+		Type: ikev2.Attr3GPPAuthLifetime,
+		Data: lifetime[:],
+	})
+
+	if err := s.installChildSAs(sa, 0xaabbccdd, nil); err != nil {
+		t.Fatalf("installChildSAs: %v", err)
+	}
+	if got := s.authLifetimeIntervalSeconds(); got != 1000 {
+		t.Fatalf("authLifetime = %d, want 1000", got)
+	}
+	if got := s.childSARekeyIntervalSeconds(); got != 800 {
+		t.Fatalf("childSARekeyIntervalSeconds = %d, want 800", got)
+	}
+	if got := s.ikeSARekeyIntervalSeconds(); got != 875 {
+		t.Fatalf("ikeSARekeyIntervalSeconds = %d, want 875", got)
+	}
+	if got := s.reauthIntervalSeconds(); got != 970 {
+		t.Fatalf("reauthIntervalSeconds = %d, want 970", got)
+	}
+
+	s.cfg.ReauthIntervalSeconds = 120
+	if got := s.reauthIntervalSeconds(); got != 120 {
+		t.Fatalf("short configured reauthIntervalSeconds = %d, want 120", got)
+	}
+}
+
 func TestCurrentEAPIdentityBuildsNAIFromIMSI(t *testing.T) {
 	s := NewSession(&Config{IMSI: "001010123456789", MCC: "001", MNC: "01"}, nil)
 	if got, want := s.currentEAPIdentity(), "0001010123456789@nai.epc.mnc001.mcc001.3gppnetwork.org"; got != want {

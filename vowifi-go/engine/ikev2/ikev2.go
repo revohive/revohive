@@ -73,6 +73,11 @@ const (
 	ESNYes uint16 = 1
 
 	AttrKeyLength uint16 = 14
+	// Attr3GPPAuthLifetime is the private ESP transform attribute used by the
+	// vohive binary to derive Child/IKE rekey and reauth timers from the ePDG's
+	// negotiated SA lifetime. It is encoded as a TLV with a 4-byte big-endian
+	// second count.
+	Attr3GPPAuthLifetime uint16 = 16403
 
 	NotifyNATDetectionSourceIP      uint16 = 16388
 	NotifyNATDetectionDestinationIP uint16 = 16389

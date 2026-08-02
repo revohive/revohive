@@ -13,6 +13,8 @@ import (
 
 	swusim "github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/engine/swu"
+	"github.com/iniwex5/vowifi-go/internal/vowifi/imscore"
+	"github.com/iniwex5/vowifi-go/runtimehost/carrier"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/identity"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
@@ -272,6 +274,149 @@ type swuStartConnector func(context.Context, *swu.Config, *zap.Logger) (*swu.Ses
 
 var connectSWUForStart swuStartConnector = connectSWUUDP
 
+type imsServiceFactory func(StartRequest, *identity.PreparedSession, *swu.Config, *swu.Session) messaging.Service
+
+var newIMSServiceForStart imsServiceFactory = defaultIMSServiceForStart
+
+type sipTransportFactory func(StartRequest, *identity.PreparedSession, *swu.Config, *swu.Session, imscore.SIPMessageConfig) imscore.SIPTransport
+
+var newSIPTransportForStart sipTransportFactory = defaultSIPTransportForStart
+
+func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSession, swuCfg *swu.Config, session *swu.Session) messaging.Service {
+	imsi := strings.TrimSpace(req.Profile.IMSI)
+	sipCfg := imscore.SIPMessageConfig{
+		MCC:  req.Profile.MCC,
+		MNC:  req.Profile.MNC,
+		IMEI: req.Profile.IMEI,
+	}
+	if prepared != nil && strings.TrimSpace(prepared.Profile.IMSI) != "" {
+		imsi = prepared.Profile.IMSI
+		sipCfg.Domain = prepared.IMSIdentity.Domain
+		if strings.TrimSpace(sipCfg.Domain) == "" {
+			sipCfg.Domain = prepared.EffectiveCarrier.IMSDomain
+		}
+		if strings.TrimSpace(sipCfg.Domain) == "" {
+			sipCfg.Domain = prepared.EffectiveCarrier.IMSRealm
+		}
+		sipCfg.PrivateIdentity = prepared.IMSIdentity.IMPI
+		sipCfg.PublicIdentity = prepared.IMSIdentity.IMPU
+		sipCfg.MCC = prepared.Profile.MCC
+		sipCfg.MNC = prepared.Profile.MNC
+		sipCfg.IMEI = prepared.Profile.IMEI
+		sipCfg.DeviceModel = prepared.EffectiveCarrier.DeviceModel
+		tpl := prepared.EffectiveCarrier.IMSRegisterTemplate
+		sipCfg.ICSIRef = tpl.ICSIRef
+		sipCfg.SupportedHeader = tpl.SupportedHeader
+		sipCfg.AllowHeader = tpl.AllowHeader
+		sipCfg.SecAgreeMode = tpl.SecAgreeMode
+		sipCfg.StrictSecurityServerOffer = tpl.StrictSecurityServerOffer
+		sipCfg.SecurityClientMechanisms = securityMechanismsForStart(tpl.SecurityClientMechanisms)
+	}
+	if localHost := imsLocalHostForStart(session); localHost != "" {
+		sipCfg.LocalHost = localHost
+	}
+	sipCfg.RemoteAddr = imsPCSCFAddrForStart(session)
+	if sipCfg.Transport == "" {
+		sipCfg.Transport = "udp"
+	}
+	var akaProvider swusim.AKAProvider
+	if req.SIM != nil {
+		akaProvider = req.SIM.runtimeSIMAdapter()
+	}
+	var sipTx imscore.SIPTransport
+	if newSIPTransportForStart != nil {
+		sipTx = newSIPTransportForStart(req, prepared, swuCfg, session, sipCfg)
+	}
+	return imscore.NewService(imscore.Config{
+		DeviceID:           req.DeviceID,
+		IMSI:               imsi,
+		DeliveryStore:      req.DeliveryStore,
+		Dispatch:           req.Dispatch,
+		SIPTransport:       sipTx,
+		SIM:                akaProvider,
+		IPSec3GPPInstaller: imscore.SystemIPSec3GPPInstaller{},
+		SIP:                sipCfg,
+	})
+}
+
+func defaultSIPTransportForStart(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, session *swu.Session, sipCfg imscore.SIPMessageConfig) imscore.SIPTransport {
+	tx, err := imscore.NewSIPUDPTransport(imscore.SIPUDPTransportConfig{
+		UserAgent:           "vowifi-go",
+		LocalHost:           sipCfg.LocalHost,
+		LocalPort:           sipCfg.LocalPort,
+		RemoteAddr:          firstNonEmpty(sipCfg.RemoteAddr, imsPCSCFAddrForStart(session)),
+		Timeout:             30 * time.Second,
+		InnerPacketEndpoint: session.InnerPacketEndpoint(),
+	})
+	if err != nil {
+		return nil
+	}
+	return tx
+}
+
+func securityMechanismsForStart(in []carrier.IPSec3GPPSecurityMechanism) []imscore.SecurityMechanism {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]imscore.SecurityMechanism, 0, len(in))
+	for _, mech := range in {
+		out = append(out, imscore.SecurityMechanism{
+			Alg:  mech.Alg,
+			EAlg: mech.EAlg,
+			Prot: mech.Prot,
+			Mode: mech.Mode,
+		})
+	}
+	return out
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func imsLocalHostForStart(session *swu.Session) string {
+	if session == nil {
+		return ""
+	}
+	cp := session.CPConfig()
+	for _, ip := range cp.IPv4Addrs {
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4.String()
+		}
+	}
+	for _, ip := range cp.IPv6Addrs {
+		if ip16 := ip.To16(); ip16 != nil {
+			return ip16.String()
+		}
+	}
+	return ""
+}
+
+func imsPCSCFAddrForStart(session *swu.Session) string {
+	if session == nil {
+		return ""
+	}
+	cp := session.CPConfig()
+	for _, attr := range cp.Raw {
+		switch attr.Type {
+		case 20:
+			if len(attr.Value) >= net.IPv4len {
+				return net.JoinHostPort(net.IP(attr.Value[:net.IPv4len]).String(), "5060")
+			}
+		case 21:
+			if len(attr.Value) >= net.IPv6len {
+				return net.JoinHostPort(net.IP(attr.Value[:net.IPv6len]).String(), "5060")
+			}
+		}
+	}
+	return ""
+}
+
 func connectSWUUDP(ctx context.Context, cfg *swu.Config, logger *zap.Logger) (*swu.Session, error) {
 	session := swu.NewSession(cfg, logger)
 	if err := session.ConnectUDP(ctx); err != nil {
@@ -412,6 +557,20 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 	if !proceed() {
 		return inst, context.Canceled
 	}
+	prepared := req.Prepared
+	if prepared == nil {
+		p, err := identity.PrepareStart(identity.PrepareStartInput{
+			DeviceID: req.DeviceID,
+			Profile:  req.Profile,
+			Access:   req.Access,
+		})
+		if err != nil {
+			inst.setError("identity_prepare", err.Error(), "identity_prepare_failed")
+			return inst, err
+		}
+		prepared = &p
+		req.Prepared = prepared
+	}
 	swuCfg, err := buildSWUConfig(req)
 	if err != nil {
 		inst.setError("swu_config", err.Error(), "swu_config_failed")
@@ -433,8 +592,23 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 		inst.setError("aborted", "runtime start aborted", "should_run=false")
 		return inst, context.Canceled
 	}
+	serviceReq := req
+	serviceReq.Dispatch = runtimeStateDispatcher{inst: inst, next: req.Dispatch}
+	var service messaging.Service
+	if newIMSServiceForStart != nil {
+		service = newIMSServiceForStart(serviceReq, prepared, swuCfg, session)
+	}
+	if starter, ok := service.(interface{ Start(context.Context) error }); ok {
+		if err := starter.Start(context.WithoutCancel(ctx)); err != nil {
+			closeIMSService(service)
+			_ = session.Close()
+			inst.setError("imscore", err.Error(), "imscore_start_failed")
+			return inst, err
+		}
+	}
 	inst.mu.Lock()
 	inst.swuSession = session
+	inst.service = service
 	inst.state.TunnelReady = true
 	inst.state.Phase = PhaseReady
 	inst.state.LastErrorClass = ""
@@ -444,9 +618,12 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 	if inst.obs == nil {
 		inst.obs = make(map[string]any)
 	}
-	inst.obs["status"] = "tunnel_ready"
+	inst.obs["status"] = inst.state.LastReason
 	inst.obs["phase"] = string(PhaseReady)
 	inst.obs["tunnel_ready"] = true
+	inst.obs["ims_ready"] = inst.state.IMSReady
+	inst.obs["sms_ready"] = inst.state.SMSReady
+	inst.obs["sms_service"] = inst.service != nil
 	inst.obs["epdg"] = swuCfg.RemoteAddr
 	inst.mu.Unlock()
 	inst.publish(ctx, "state")
@@ -566,12 +743,16 @@ func (i *Instance) Stop(ctx context.Context) error {
 	}
 	i.stopped = true
 	session := i.swuSession
+	service := i.service
 	i.swuSession = nil
 	i.state.Phase = PhaseStopped
 	i.state.TunnelReady = false
+	i.state.IMSReady = false
+	i.state.SMSReady = false
 	i.state.UpdatedAt = time.Now()
 	i.state.LastReason = "stopped"
 	i.mu.Unlock()
+	closeIMSService(service)
 	if session != nil {
 		// §2.8 note4: Stop must honour ctx (the host uses a ~10s timeout). SWu
 		// teardown runs netlink/XFRM cleanup that can exceed that on a loaded
@@ -690,5 +871,61 @@ func (i *Instance) publish(ctx context.Context, typ string) {
 		if o != nil {
 			o.OnRuntimeHostEvent(ctx, ev)
 		}
+	}
+}
+
+type runtimeStateDispatcher struct {
+	inst *Instance
+	next eventhost.Dispatcher
+}
+
+func (d runtimeStateDispatcher) Dispatch(ctx context.Context, e eventhost.Event) {
+	if d.inst != nil && e != nil {
+		d.inst.applyIMSRuntimeEvent(ctx, e)
+	}
+	if d.next != nil {
+		d.next.Dispatch(ctx, e)
+	}
+}
+
+func (i *Instance) applyIMSRuntimeEvent(ctx context.Context, e eventhost.Event) {
+	if i == nil || e == nil {
+		return
+	}
+	now := time.Now()
+	var changed bool
+	i.mu.Lock()
+	if i.obs == nil {
+		i.obs = make(map[string]any)
+	}
+	switch e.Type() {
+	case eventhost.EventTypeIMSRegistered:
+		if !i.state.IMSReady || i.state.LastReason != eventhost.EventTypeIMSRegistered {
+			i.state.IMSReady = true
+			i.state.LastReason = eventhost.EventTypeIMSRegistered
+			i.state.UpdatedAt = now
+			i.obs["ims_ready"] = true
+			i.obs["status"] = i.state.LastReason
+			changed = true
+		}
+	case eventhost.EventTypeSMSReady:
+		if !i.state.SMSReady || i.state.LastReason != eventhost.EventTypeSMSReady {
+			i.state.SMSReady = true
+			i.state.LastReason = eventhost.EventTypeSMSReady
+			i.state.UpdatedAt = now
+			i.obs["sms_ready"] = true
+			i.obs["status"] = i.state.LastReason
+			changed = true
+		}
+	}
+	i.mu.Unlock()
+	if changed {
+		i.publish(ctx, "state")
+	}
+}
+
+func closeIMSService(service messaging.Service) {
+	if closer, ok := service.(interface{ Close() error }); ok {
+		_ = closer.Close()
 	}
 }
