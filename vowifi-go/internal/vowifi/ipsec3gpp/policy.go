@@ -44,8 +44,8 @@ func NewPolicy(cfg PolicyConfig) (Policy, error) {
 	if err != nil {
 		return Policy{}, err
 	}
-	client := cfg.ClientOffer
-	server := cfg.ServerOffer
+	client := withSecurityMechanismDefaults(cfg.ClientOffer)
+	server := withSecurityMechanismDefaults(cfg.ServerOffer)
 	if err := validatePolicyMechanism("Security-Client", client); err != nil {
 		return Policy{}, err
 	}

@@ -70,9 +70,13 @@ func (f *fakeSIPTransport) Do(_ context.Context, req *sip.Request) (*sip.Respons
 type fakeIPSec3GPPInstaller struct {
 	policies      []ipsec3gpp.Policy
 	cleanupCalled bool
+	err           error
 }
 
 func (f *fakeIPSec3GPPInstaller) InstallIPSec3GPP(_ context.Context, policy ipsec3gpp.Policy) (func() error, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
 	f.policies = append(f.policies, policy)
 	return func() error {
 		f.cleanupCalled = true
@@ -486,6 +490,140 @@ func TestServiceRegisterAddsSecurityClientAndVerify(t *testing.T) {
 	}
 	if !installer.cleanupCalled {
 		t.Fatal("IPSec3GPP cleanup was not called")
+	}
+}
+
+func TestServiceRegisterAcceptsO2SecurityServerWithoutEAlg(t *testing.T) {
+	nonceBytes := make([]byte, 32)
+	for i := range nonceBytes {
+		nonceBytes[i] = byte(i)
+	}
+	nonce := base64.StdEncoding.EncodeToString(nonceBytes)
+	securityServer := "ipsec-3gpp;q=0.088;alg=hmac-md5-96;mod=trans;spi-c=216257132;spi-s=205126791;port-c=6056;port-s=6060"
+	installer := &fakeIPSec3GPPInstaller{}
+	tx := &fakeSIPTransport{
+		challenge:         `Digest algorithm=AKAv1-MD5,realm="epc.mnc007.mcc262.3gppnetwork.org",nonce="` + nonce + `"`,
+		securityServer:    securityServer,
+		securityInstalled: installer.installed,
+	}
+	svc := NewService(Config{
+		DeviceID:           "wwan0",
+		IMSI:               "262036015762730",
+		SIPTransport:       tx,
+		IPSec3GPPInstaller: installer,
+		SIM: &fakeAKAProvider{res: swusim.AKAResult{
+			RES: []byte{0x11, 0x22, 0x33, 0x44},
+			CK:  bytes.Repeat([]byte{0xa1}, 16),
+			IK:  bytes.Repeat([]byte{0xb2}, 16),
+		}},
+		SIP: SIPMessageConfig{
+			Domain:              "ims.mnc003.mcc262.3gppnetwork.org",
+			PrivateIdentity:     "262036015762730@ims.mnc003.mcc262.3gppnetwork.org",
+			LocalHost:           "2001:db8::10",
+			LocalPort:           50667,
+			RemoteAddr:          "[2001:db8::20]:5060",
+			SecAgreeMode:        "required",
+			SecurityClientSPI:   4016352514,
+			SecurityClientSPIs:  3228772543,
+			SecurityClientPort:  61664,
+			SecurityClientPortS: 56991,
+		},
+	})
+
+	if err := svc.Register(context.Background()); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if len(tx.requests) != 2 {
+		t.Fatalf("requests=%d", len(tx.requests))
+	}
+	if initial := tx.requests[0].GetHeader("Security-Client"); initial == nil || !strings.Contains(initial.Value(), "alg=hmac-md5-96; ealg=null") {
+		t.Fatalf("initial Security-Client=%v", initial)
+	}
+	verify := tx.requests[1].GetHeader("Security-Verify")
+	if verify == nil || verify.Value() != securityServer {
+		t.Fatalf("Security-Verify=%v want raw %q", verify, securityServer)
+	}
+	auth := tx.requests[1].GetHeader("Authorization")
+	if auth == nil || ParseDigestChallenge(auth.Value())["realm"] != "epc.mnc007.mcc262.3gppnetwork.org" {
+		t.Fatalf("Authorization=%v", auth)
+	}
+	if len(installer.policies) != 1 {
+		t.Fatalf("installed policies=%d", len(installer.policies))
+	}
+	policy := installer.policies[0]
+	if policy.FlowC.AuthAlg != "hmac-md5-96" || policy.FlowC.EncAlg != "null" {
+		t.Fatalf("flow-c algorithms = %+v", policy.FlowC)
+	}
+	if policy.FlowC.LocalPort != 61664 || policy.FlowC.RemotePort != 6060 || policy.FlowS.LocalPort != 56991 || policy.FlowS.RemotePort != 6056 {
+		t.Fatalf("policy ports flow-c=%+v flow-s=%+v", policy.FlowC, policy.FlowS)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := svc.GetSecurityVerify(); got != "" {
+		t.Fatalf("Security-Verify retained after close: %q", got)
+	}
+}
+
+func TestServiceRegisterDoesNotRetainSecurityVerifyAfterInstallFailure(t *testing.T) {
+	nonceBytes := make([]byte, 32)
+	for i := range nonceBytes {
+		nonceBytes[i] = byte(i)
+	}
+	nonce := base64.StdEncoding.EncodeToString(nonceBytes)
+	securityServer := "ipsec-3gpp;alg=hmac-md5-96;spi-c=11;spi-s=22;port-c=5070;port-s=5080"
+	installErr := errors.New("install failed")
+	installer := &fakeIPSec3GPPInstaller{err: installErr}
+	tx := &fakeSIPTransport{
+		challenge:      `Digest realm="ims.example", nonce="` + nonce + `", algorithm=AKAv1-MD5`,
+		securityServer: securityServer,
+	}
+	svc := NewService(Config{
+		DeviceID:           "dev-1",
+		IMSI:               "001010123456789",
+		SIPTransport:       tx,
+		IPSec3GPPInstaller: installer,
+		SIM: &fakeAKAProvider{res: swusim.AKAResult{
+			RES: []byte{0x11, 0x22, 0x33, 0x44},
+			CK:  bytes.Repeat([]byte{0xa1}, 16),
+			IK:  bytes.Repeat([]byte{0xb2}, 16),
+		}},
+		SIP: SIPMessageConfig{
+			Domain:              "ims.example",
+			LocalHost:           "192.0.2.10",
+			LocalPort:           53520,
+			RemoteAddr:          "198.51.100.20:5060",
+			SecAgreeMode:        "required",
+			SecurityClientSPI:   7,
+			SecurityClientSPIs:  8,
+			SecurityClientPort:  5062,
+			SecurityClientPortS: 5064,
+		},
+	})
+
+	if err := svc.Register(context.Background()); !errors.Is(err, installErr) {
+		t.Fatalf("Register error=%v want %v", err, installErr)
+	}
+	if got := svc.GetSecurityVerify(); got != "" {
+		t.Fatalf("Security-Verify retained after failed install: %q", got)
+	}
+	installer.err = nil
+	tx.requests = nil
+	tx.securityInstalled = installer.installed
+	if err := svc.Register(context.Background()); err != nil {
+		t.Fatalf("retry Register: %v", err)
+	}
+	if len(tx.requests) != 2 {
+		t.Fatalf("retry requests=%d", len(tx.requests))
+	}
+	if verify := tx.requests[0].GetHeader("Security-Verify"); verify != nil {
+		t.Fatalf("retry bootstrap REGISTER retained Security-Verify: %v", verify)
+	}
+	if verify := tx.requests[1].GetHeader("Security-Verify"); verify == nil || verify.Value() != securityServer {
+		t.Fatalf("retry authenticated Security-Verify=%v want %q", verify, securityServer)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }
 

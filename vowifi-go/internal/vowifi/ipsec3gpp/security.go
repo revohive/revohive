@@ -37,11 +37,13 @@ func ParseSecurityMechanisms(raw string) ([]SecurityMechanism, error) {
 }
 
 func SelectSecurityMechanismPair(clientOffers, serverOffers []SecurityMechanism) (SecurityMechanism, SecurityMechanism, error) {
-	for _, server := range serverOffers {
+	for _, serverOffer := range serverOffers {
+		server := withSecurityMechanismDefaults(serverOffer)
 		if !isIPSec3GPP(server) {
 			continue
 		}
-		for _, client := range clientOffers {
+		for _, clientOffer := range clientOffers {
+			client := withSecurityMechanismDefaults(clientOffer)
 			if securityMechanismCompatible(client, server) {
 				return client, server, nil
 			}
@@ -72,7 +74,7 @@ func parseSecurityMechanism(entry string) (SecurityMechanism, bool, error) {
 	if !strings.EqualFold(strings.TrimSpace(parts[0]), "ipsec-3gpp") {
 		return SecurityMechanism{}, false, nil
 	}
-	mech := SecurityMechanism{Prot: "esp", Mode: "trans"}
+	mech := SecurityMechanism{}
 	for _, part := range parts[1:] {
 		key, value, ok := strings.Cut(part, "=")
 		if !ok {
@@ -115,7 +117,20 @@ func parseSecurityMechanism(entry string) (SecurityMechanism, bool, error) {
 			mech.PortS = v
 		}
 	}
-	return mech, true, nil
+	return withSecurityMechanismDefaults(mech), true, nil
+}
+
+func withSecurityMechanismDefaults(mech SecurityMechanism) SecurityMechanism {
+	if strings.TrimSpace(mech.EAlg) == "" {
+		mech.EAlg = "null"
+	}
+	if strings.TrimSpace(mech.Prot) == "" {
+		mech.Prot = "esp"
+	}
+	if strings.TrimSpace(mech.Mode) == "" {
+		mech.Mode = "trans"
+	}
+	return mech
 }
 
 func splitHeaderList(raw string) []string {

@@ -116,9 +116,6 @@ func (s *Service) exchangeREGISTER(ctx context.Context, expires int, installSecu
 	}
 	s.logREGISTERResponse(initialCSeq, false, res, time.Since(startedAt))
 	if res.IsSuccess() {
-		if verify := securityVerifyHeaderValue(res); verify != "" {
-			s.securityVerifyHeader = verify
-		}
 		s.logREGISTERSuccess(res)
 		return res, nil
 	}
@@ -130,10 +127,8 @@ func (s *Service) exchangeREGISTER(ctx context.Context, expires int, installSecu
 	if challenge == "" {
 		return res, errors.New("missing auth header in 401/407")
 	}
-	if verify := securityVerifyHeaderValue(res); verify != "" {
-		s.securityVerifyHeader = verify
-	}
-	s.logREGISTERChallenge(authHeaderName, res)
+	securityServerHeader := securityVerifyHeaderValue(res)
+	s.logREGISTERChallenge(initialCSeq, authHeaderName, res)
 	auth, err := ProcessAKAChallenge(challenge, AKAChallengeInput{
 		Username: s.privateIdentityUser(),
 		Realm:    s.registerRealm(),
@@ -145,7 +140,7 @@ func (s *Service) exchangeREGISTER(ctx context.Context, expires int, installSecu
 		return res, err
 	}
 	if installSecurity {
-		if err := s.installIPSec3GPP(ctx, auth); err != nil {
+		if err := s.installIPSec3GPP(ctx, auth, securityServerHeader); err != nil {
 			return res, err
 		}
 	}
@@ -171,9 +166,6 @@ func (s *Service) exchangeREGISTER(ctx context.Context, expires int, installSecu
 	s.logREGISTERResponse(authCSeq, true, authRes, time.Since(startedAt))
 	if !authRes.IsSuccess() {
 		return authRes, fmt.Errorf("IMS REGISTER(auth) failed: %d %s", authRes.StatusCode, authRes.Reason)
-	}
-	if verify := securityVerifyHeaderValue(authRes); verify != "" {
-		s.securityVerifyHeader = verify
 	}
 	s.logREGISTERSuccess(authRes)
 	return authRes, nil
@@ -726,14 +718,13 @@ func (s *Service) logREGISTERError(cseq uint32, auth bool, err error, elapsed ti
 	)
 }
 
-func (s *Service) logREGISTERChallenge(headerName string, res *sip.Response) {
+func (s *Service) logREGISTERChallenge(cseq uint32, headerName string, res *sip.Response) {
 	if s == nil || s.logger == nil {
 		return
 	}
-	fields := s.registerLogFields(1, false,
+	fields := s.registerLogFields(cseq, false,
 		zap.String("challenge_header", strings.TrimSpace(headerName)),
 		zap.Bool("security_server_present", res != nil && len(res.GetHeaders("Security-Server")) > 0),
-		zap.Bool("security_verify_saved", strings.TrimSpace(s.securityVerifyHeader) != ""),
 	)
 	s.logger.Info("IMS REGISTER 收到鉴权挑战", fields...)
 }

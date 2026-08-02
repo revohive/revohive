@@ -24,17 +24,18 @@ type IPSec3GPPInstaller interface {
 	InstallIPSec3GPP(context.Context, ipsec3gpp.Policy) (func() error, error)
 }
 
-func (s *Service) installIPSec3GPP(ctx context.Context, auth AKAChallengeResult) error {
+func (s *Service) installIPSec3GPP(ctx context.Context, auth AKAChallengeResult, securityServerHeader string) error {
 	if s == nil || !s.secAgreeEnabled() {
 		return nil
 	}
-	if strings.TrimSpace(s.securityVerifyHeader) == "" {
-		return errors.New("ipsec3gpp: Security-Server unavailable")
-	}
+	securityServerHeader = strings.TrimSpace(securityServerHeader)
 	s.securityInstallMu.Lock()
 	defer s.securityInstallMu.Unlock()
 	if s.ipsec3gppInstalled {
 		return nil
+	}
+	if securityServerHeader == "" {
+		return errors.New("ipsec3gpp: Security-Server unavailable")
 	}
 	if s.ipsec3gppInstaller == nil {
 		return ErrIPSec3GPPInstallerUnavailable
@@ -50,7 +51,7 @@ func (s *Service) installIPSec3GPP(ctx context.Context, auth AKAChallengeResult)
 	if len(clientOffers) == 0 {
 		return errors.New("ipsec3gpp: Security-Client unavailable")
 	}
-	serverOffers, err := ipsec3gpp.ParseSecurityMechanisms(s.securityVerifyHeader)
+	serverOffers, err := ipsec3gpp.ParseSecurityMechanisms(securityServerHeader)
 	if err != nil {
 		return err
 	}
@@ -84,6 +85,7 @@ func (s *Service) installIPSec3GPP(ctx context.Context, auth AKAChallengeResult)
 		return err
 	}
 	s.transport = "tcp"
+	s.securityVerifyHeader = securityServerHeader
 	s.ipsec3gppCleanup = cleanup
 	s.ipsec3gppInstalled = true
 	s.protectedRoute = protectedSIPRoute{
@@ -105,6 +107,7 @@ func (s *Service) closeIPSec3GPP() error {
 	cleanup := s.ipsec3gppCleanup
 	s.ipsec3gppCleanup = nil
 	s.ipsec3gppInstalled = false
+	s.securityVerifyHeader = ""
 	s.protectedRoute = protectedSIPRoute{}
 	s.securityInstallMu.Unlock()
 	if cleanup != nil {

@@ -27,17 +27,59 @@ func TestParseAndSelectSecurityMechanism(t *testing.T) {
 	}
 }
 
-func TestSelectSecurityMechanismPairRejectsMissingAlgorithms(t *testing.T) {
+func TestSelectSecurityMechanismPairDefaultsMissingEncryptionToNull(t *testing.T) {
+	client, err := ParseSecurityMechanisms(`ipsec-3gpp; alg=hmac-md5-96; ealg=null; spi-c=4016352514; spi-s=3228772543; port-c=61664; port-s=56991`)
+	if err != nil {
+		t.Fatalf("ParseSecurityMechanisms client: %v", err)
+	}
+	server, err := ParseSecurityMechanisms(`ipsec-3gpp;q=0.088;alg=hmac-md5-96;mod=trans;spi-c=216257132;spi-s=205126791;port-c=6056;port-s=6060`)
+	if err != nil {
+		t.Fatalf("ParseSecurityMechanisms server: %v", err)
+	}
+	selectedClient, selectedServer, err := SelectSecurityMechanismPair(client, server)
+	if err != nil {
+		t.Fatalf("SelectSecurityMechanismPair: %v", err)
+	}
+	if selectedClient.EAlg != "null" || selectedServer.EAlg != "null" {
+		t.Fatalf("selected ealg client=%q server=%q", selectedClient.EAlg, selectedServer.EAlg)
+	}
+	if selectedServer.Prot != "esp" || selectedServer.Mode != "trans" {
+		t.Fatalf("selected server defaults = %+v", selectedServer)
+	}
+	policy, err := NewPolicy(PolicyConfig{
+		LocalIP:     net.ParseIP("2001:db8::10"),
+		RemoteIP:    net.ParseIP("2001:db8::20"),
+		ClientOffer: selectedClient,
+		ServerOffer: selectedServer,
+		CK:          bytes.Repeat([]byte{0xa1}, 16),
+		IK:          bytes.Repeat([]byte{0xb2}, 16),
+		Replay:      32,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	if policy.FlowC.AuthAlg != "hmac-md5-96" || policy.FlowC.EncAlg != "null" {
+		t.Fatalf("flow-c algorithms = %+v", policy.FlowC)
+	}
+	if policy.FlowC.LocalPort != 61664 || policy.FlowC.RemotePort != 6060 || policy.FlowC.OutboundSPI != 205126791 || policy.FlowC.InboundSPI != 4016352514 {
+		t.Fatalf("flow-c = %+v", policy.FlowC)
+	}
+	if policy.FlowS.LocalPort != 56991 || policy.FlowS.RemotePort != 6056 || policy.FlowS.OutboundSPI != 216257132 || policy.FlowS.InboundSPI != 3228772543 {
+		t.Fatalf("flow-s = %+v", policy.FlowS)
+	}
+}
+
+func TestSelectSecurityMechanismPairRejectsMissingAuthenticationAlgorithm(t *testing.T) {
 	client, err := ParseSecurityMechanisms(`ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7; spi-s=8; port-c=5062; port-s=5064`)
 	if err != nil {
 		t.Fatalf("ParseSecurityMechanisms client: %v", err)
 	}
-	server, err := ParseSecurityMechanisms(`ipsec-3gpp; spi-c=11; spi-s=22; port-c=5060; port-s=5070`)
+	server, err := ParseSecurityMechanisms(`ipsec-3gpp; ealg=aes-cbc; spi-c=11; spi-s=22; port-c=5060; port-s=5070`)
 	if err != nil {
 		t.Fatalf("ParseSecurityMechanisms server: %v", err)
 	}
 	if _, _, err := SelectSecurityMechanismPair(client, server); err == nil {
-		t.Fatal("SelectSecurityMechanismPair accepted missing server algorithms")
+		t.Fatal("SelectSecurityMechanismPair accepted missing server authentication algorithm")
 	}
 }
 
