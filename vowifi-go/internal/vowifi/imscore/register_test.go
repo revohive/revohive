@@ -148,6 +148,9 @@ func TestServiceRegisterCompletesAKAChallenge(t *testing.T) {
 			SecAgreeMode: "off",
 		},
 	})
+	if got := svc.nextSIPCSeq(); got != 1 {
+		t.Fatalf("non-REGISTER CSeq=%d want 1", got)
+	}
 
 	if err := svc.Register(context.Background()); err != nil {
 		t.Fatalf("Register: %v", err)
@@ -160,6 +163,9 @@ func TestServiceRegisterCompletesAKAChallenge(t *testing.T) {
 	}
 	if tx.requests[0].Method != sip.REGISTER || tx.requests[1].Method != sip.REGISTER {
 		t.Fatalf("methods=%s/%s", tx.requests[0].Method, tx.requests[1].Method)
+	}
+	if tx.requests[0].CSeq().SeqNo != 1 || tx.requests[1].CSeq().SeqNo != 2 {
+		t.Fatalf("REGISTER CSeqs=%d/%d want 1/2", tx.requests[0].CSeq().SeqNo, tx.requests[1].CSeq().SeqNo)
 	}
 	auth := tx.requests[1].GetHeader("Authorization")
 	if auth == nil {
@@ -536,6 +542,27 @@ func TestServiceRegisterAcceptsO2SecurityServerWithoutEAlg(t *testing.T) {
 	if len(tx.requests) != 2 {
 		t.Fatalf("requests=%d", len(tx.requests))
 	}
+	initialCallID := tx.requests[0].CallID()
+	authCallID := tx.requests[1].CallID()
+	if initialCallID == nil || authCallID == nil || initialCallID.Value() != authCallID.Value() {
+		t.Fatalf("REGISTER Call-ID changed across challenge: initial=%v auth=%v", initialCallID, authCallID)
+	}
+	initialFrom := tx.requests[0].From()
+	authFrom := tx.requests[1].From()
+	if initialFrom == nil || authFrom == nil {
+		t.Fatalf("REGISTER From missing across challenge: initial=%v auth=%v", initialFrom, authFrom)
+	}
+	initialTag, initialTagOK := initialFrom.Params.Get("tag")
+	authTag, authTagOK := authFrom.Params.Get("tag")
+	if !initialTagOK || !authTagOK || initialTag != authTag {
+		t.Fatalf("REGISTER From tag changed across challenge: initial=%q auth=%q", initialTag, authTag)
+	}
+	if initialCSeq := tx.requests[0].CSeq(); initialCSeq == nil || initialCSeq.SeqNo != 1 {
+		t.Fatalf("initial REGISTER CSeq=%v", initialCSeq)
+	}
+	if authCSeq := tx.requests[1].CSeq(); authCSeq == nil || authCSeq.SeqNo != 2 {
+		t.Fatalf("authenticated REGISTER CSeq=%v", authCSeq)
+	}
 	if initial := tx.requests[0].GetHeader("Security-Client"); initial == nil || !strings.Contains(initial.Value(), "alg=hmac-md5-96; ealg=null") {
 		t.Fatalf("initial Security-Client=%v", initial)
 	}
@@ -556,6 +583,26 @@ func TestServiceRegisterAcceptsO2SecurityServerWithoutEAlg(t *testing.T) {
 	}
 	if policy.FlowC.LocalPort != 61664 || policy.FlowC.RemotePort != 6060 || policy.FlowS.LocalPort != 56991 || policy.FlowS.RemotePort != 6056 {
 		t.Fatalf("policy ports flow-c=%+v flow-s=%+v", policy.FlowC, policy.FlowS)
+	}
+	if err := svc.Register(context.Background()); err != nil {
+		t.Fatalf("refresh Register: %v", err)
+	}
+	if len(tx.requests) != 3 {
+		t.Fatalf("requests after refresh=%d", len(tx.requests))
+	}
+	refresh := tx.requests[2]
+	if refreshCallID := refresh.CallID(); refreshCallID == nil || refreshCallID.Value() != initialCallID.Value() {
+		t.Fatalf("refresh REGISTER Call-ID=%v want %q", refreshCallID, initialCallID.Value())
+	}
+	refreshFrom := refresh.From()
+	if refreshFrom == nil {
+		t.Fatal("refresh REGISTER From missing")
+	}
+	if refreshTag, ok := refreshFrom.Params.Get("tag"); !ok || refreshTag != initialTag {
+		t.Fatalf("refresh REGISTER From tag=%q present=%t want %q", refreshTag, ok, initialTag)
+	}
+	if refreshCSeq := refresh.CSeq(); refreshCSeq == nil || refreshCSeq.SeqNo != 3 {
+		t.Fatalf("refresh REGISTER CSeq=%v", refreshCSeq)
 	}
 	if err := svc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)

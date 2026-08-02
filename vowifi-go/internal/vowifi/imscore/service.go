@@ -14,6 +14,7 @@ import (
 	"github.com/emiago/sipgo/sip"
 	swusim "github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/internal/smscodec"
+	"github.com/iniwex5/vowifi-go/internal/vowifi/sipkit"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
 	"go.uber.org/zap"
@@ -126,6 +127,9 @@ type Service struct {
 	includePANIAuthenticated    bool
 	secAgreeMode                string
 	usePlainDigestPlaceholder   bool
+	registerCallID              string
+	registerFromTag             string
+	registerCSeq                uint32
 	securityClient              []SecurityMechanism
 	securityClientHeader        string
 	securityVerifyHeader        string
@@ -223,6 +227,7 @@ func NewService(cfg Config) *Service {
 	if strings.EqualFold(strings.TrimSpace(sipCfg.ContactUserMode), "uuid") {
 		contactUser = newContactUUID()
 	}
+	localHost := strings.TrimSpace(sipCfg.LocalHost)
 	businessCtx, businessCancel := context.WithCancel(context.Background())
 	return &Service{
 		deviceID:                  strings.TrimSpace(cfg.DeviceID),
@@ -243,7 +248,7 @@ func NewService(cfg Config) *Service {
 		mnc:                       strings.TrimSpace(sipCfg.MNC),
 		imei:                      strings.TrimSpace(sipCfg.IMEI),
 		deviceModel:               strings.TrimSpace(sipCfg.DeviceModel),
-		localHost:                 strings.TrimSpace(sipCfg.LocalHost),
+		localHost:                 localHost,
 		localPort:                 sipCfg.LocalPort,
 		transport:                 strings.TrimSpace(sipCfg.Transport),
 		userAgent:                 userAgent,
@@ -263,6 +268,8 @@ func NewService(cfg Config) *Service {
 		includePANIAuthenticated:  sipCfg.IncludePANIAuthenticated,
 		secAgreeMode:              strings.TrimSpace(sipCfg.SecAgreeMode),
 		usePlainDigestPlaceholder: sipCfg.UsePlainDigestPlaceholder,
+		registerCallID:            sipkit.NewCallID(localHost),
+		registerFromTag:           sipkit.NewTag(),
 		securityClient:            append([]SecurityMechanism(nil), sipCfg.SecurityClientMechanisms...),
 		securityClientSPI:         sipCfg.SecurityClientSPI,
 		securityClientSPIs:        sipCfg.SecurityClientSPIs,

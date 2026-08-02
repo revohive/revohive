@@ -15,6 +15,7 @@ func TestBuildIMSRequest(t *testing.T) {
 		To:         SIPURI("+12345", "ims.example"),
 		Contact:    SIPURI("001010123456789", "192.0.2.10"),
 		CallID:     "call-1",
+		FromTag:    "from-tag-1",
 		CSeq:       7,
 		LocalHost:  "192.0.2.10",
 		LocalPort:  5060,
@@ -33,6 +34,7 @@ func TestBuildIMSRequest(t *testing.T) {
 	for _, want := range []string{
 		"MESSAGE sip:+12345@ims.example SIP/2.0\r\n",
 		"Via: SIP/2.0/UDP 192.0.2.10:5060;branch=z9hG4bK-test;rport\r\n",
+		"From: <sip:001010123456789@ims.example>;tag=from-tag-1\r\n",
 		"Call-ID: call-1\r\n",
 		"CSeq: 7 MESSAGE\r\n",
 		"Content-Type: application/vnd.3gpp.sms\r\n",

@@ -99,7 +99,7 @@ func (s *Service) exchangeREGISTER(ctx context.Context, expires int, installSecu
 		return nil, ErrNoSIPTransport
 	}
 
-	initialCSeq := s.nextSIPCSeq()
+	initialCSeq := s.nextRegisterCSeq()
 	req, err := s.buildREGISTERWithExpires("", initialCSeq, expires)
 	if err != nil {
 		return nil, err
@@ -144,7 +144,7 @@ func (s *Service) exchangeREGISTER(ctx context.Context, expires int, installSecu
 			return res, err
 		}
 	}
-	authCSeq := s.nextSIPCSeq()
+	authCSeq := s.nextRegisterCSeq()
 	authReq, err := s.buildREGISTERWithExpires(auth.Authorization, authCSeq, expires)
 	if err != nil {
 		return res, err
@@ -343,6 +343,8 @@ func (s *Service) buildREGISTERWithExpires(authorization string, cseq uint32, ex
 		To:            sipkit.SIPURI(user, domain),
 		Contact:       contact,
 		ContactParams: contactParams,
+		CallID:        s.registerCallID,
+		FromTag:       s.registerFromTag,
 		CSeq:          cseq,
 		LocalHost:     localHost,
 		LocalPort:     s.localPort,
@@ -361,6 +363,14 @@ func (s *Service) buildREGISTERWithExpires(authorization string, cseq uint32, ex
 		}
 	}
 	return req, nil
+}
+
+func (s *Service) nextRegisterCSeq() uint32 {
+	s.registerCSeq++
+	if s.registerCSeq == 0 {
+		s.registerCSeq = 1
+	}
+	return s.registerCSeq
 }
 
 func (s *Service) registerContactParams() sip.HeaderParams {

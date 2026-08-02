@@ -232,10 +232,16 @@ func TestServiceStartSubscribesAfterRegister(t *testing.T) {
 		t.Fatalf("methods=%v", methods)
 	}
 	requests := tx.snapshot()
-	for i, want := range []uint32{1, 2, 3} {
+	for i, want := range []uint32{1, 2, 1} {
 		if cseq := requests[i].CSeq(); cseq == nil || cseq.SeqNo != want {
 			t.Fatalf("request %d CSeq=%v want %d", i, cseq, want)
 		}
+	}
+	if requests[0].CallID() == nil || requests[1].CallID() == nil || requests[0].CallID().Value() != requests[1].CallID().Value() {
+		t.Fatalf("REGISTER Call-ID changed across challenge: initial=%v auth=%v", requests[0].CallID(), requests[1].CallID())
+	}
+	if requests[2].CallID() == nil || requests[2].CallID().Value() == requests[0].CallID().Value() {
+		t.Fatalf("SUBSCRIBE Call-ID must be independent: register=%v subscribe=%v", requests[0].CallID(), requests[2].CallID())
 	}
 	if got := requests[2].Recipient.String(); got != "sip:+15551234567@ims.example" {
 		t.Fatalf("SUBSCRIBE recipient=%q", got)

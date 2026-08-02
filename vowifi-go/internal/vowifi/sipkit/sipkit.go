@@ -19,6 +19,7 @@ type IMSRequestConfig struct {
 	Contact       sip.Uri
 	ContactParams sip.HeaderParams
 	CallID        string
+	FromTag       string
 	CSeq          uint32
 	LocalHost     string
 	LocalPort     int
@@ -80,8 +81,12 @@ func BuildIMSRequest(cfg IMSRequestConfig) (*sip.Request, error) {
 
 	maxForwards := sip.MaxForwardsHeader(70)
 	req.AppendHeader(&maxForwards)
+	fromTag := strings.TrimSpace(cfg.FromTag)
+	if fromTag == "" {
+		fromTag = newTag()
+	}
 	fromParams := sip.NewParams()
-	fromParams.Add("tag", newTag())
+	fromParams.Add("tag", fromTag)
 	req.AppendHeader(&sip.FromHeader{Address: cfg.From, Params: fromParams})
 	req.AppendHeader(&sip.ToHeader{Address: cfg.To})
 
@@ -160,11 +165,21 @@ func newTag() string {
 	return randomHex(8)
 }
 
+// NewTag returns a random SIP From-tag value.
+func NewTag() string {
+	return newTag()
+}
+
 func newCallID(host string) string {
 	if h := strings.TrimSpace(host); h != "" {
 		return randomHex(12) + "@" + h
 	}
 	return randomHex(12)
+}
+
+// NewCallID returns a random SIP Call-ID scoped to host when provided.
+func NewCallID(host string) string {
+	return newCallID(host)
 }
 
 func randomHex(n int) string {
