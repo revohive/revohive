@@ -150,46 +150,49 @@ func TestCurrentEAPIdentityBuildsNAIFromIMSI(t *testing.T) {
 	}
 }
 
-func TestGenerateIKESAKeysSplitsKeyMaterial(t *testing.T) {
+func TestGenerateIKESAKeysRFC7296Section214KAT(t *testing.T) {
+	// Expected bytes were generated independently with OpenSSL HMAC-SHA256.
 	s := NewSession(&Config{
 		SPIr:         0x1112131415161718,
-		IKEProposals: []string{"aes256-sha256-prfsha256-modp2048"},
+		IKEProposals: []string{"aes128-sha256-prfsha256-modp2048"},
 	}, nil)
-	ni := bytes.Repeat([]byte{0xAA}, 32)
-	nr := bytes.Repeat([]byte{0xBB}, 32)
+	s.spii = 0x0102030405060708
+	ni := enginecrypto.DecodeHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	nr := enginecrypto.DecodeHex("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+	shared := enginecrypto.DecodeHex(
+		"404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" +
+			"606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+	)
 	s.SetNonces(ni, nil)
-	s.setDHForTest(&enginecrypto.DiffieHellman{Group: ikev2.DH_MODP2048, SharedKey: bytes.Repeat([]byte{0xCC}, 256)})
+	s.setDHForTest(&enginecrypto.DiffieHellman{Group: ikev2.DH_MODP2048, SharedKey: shared})
 	if err := s.GenerateIKESAKeys(nr); err != nil {
 		t.Fatalf("GenerateIKESAKeys: %v", err)
+	}
+
+	if got, want := s.prf.Compute(append(clone(ni), nr...), shared), enginecrypto.DecodeHex("75f3ac8b5afcce9871da3a5d84d0248ecbbd22bf70390b3c000dbda8738199d7"); !bytes.Equal(got, want) {
+		t.Fatalf("SKEYSEED = %x, want %x", got, want)
 	}
 	keys := s.Keys()
 	if keys == nil {
 		t.Fatal("keys nil")
 	}
-	if len(keys.SKD) != 32 || len(keys.SKAi) != 32 || len(keys.SKAr) != 32 ||
-		len(keys.SKEi) != 32 || len(keys.SKEr) != 32 || len(keys.SKPi) != 32 || len(keys.SKPr) != 32 {
-		t.Fatalf("unexpected key lengths: %+v", keys)
-	}
-
-	prf, _ := enginecrypto.GetPRF(ikev2.PRF_HMAC_SHA2_256)
-	skeyseed := prf.Compute(append(append([]byte{}, ni...), nr...), bytes.Repeat([]byte{0xCC}, 256))
-	seed := append(append([]byte{}, ni...), nr...)
-	var spi [16]byte
-	binary.BigEndian.PutUint64(spi[0:8], s.spii)
-	binary.BigEndian.PutUint64(spi[8:16], 0x1112131415161718)
-	seed = append(seed, spi[:]...)
-	keymat, err := enginecrypto.PrfPlus(prf, skeyseed, seed, 224)
-	if err != nil {
-		t.Fatalf("PrfPlus: %v", err)
-	}
-	if !bytes.Equal(keys.SKD, keymat[0:32]) ||
-		!bytes.Equal(keys.SKAi, keymat[32:64]) ||
-		!bytes.Equal(keys.SKAr, keymat[64:96]) ||
-		!bytes.Equal(keys.SKEi, keymat[96:128]) ||
-		!bytes.Equal(keys.SKEr, keymat[128:160]) ||
-		!bytes.Equal(keys.SKPi, keymat[160:192]) ||
-		!bytes.Equal(keys.SKPr, keymat[192:224]) {
-		t.Fatal("keys do not match binary-confirmed split order")
+	for _, check := range []struct {
+		name string
+		got  []byte
+		want string
+	}{
+		{name: "SK_d", got: keys.SKD, want: "38a9688e4fa53379d9708f124497c0fb8e947eb0507b018ec706d534f9e346e1"},
+		{name: "SK_ai", got: keys.SKAi, want: "4c2b11c55a8637526b8053a76f1081b22c8434e0ace51bfc66d98de42b630098"},
+		{name: "SK_ar", got: keys.SKAr, want: "b06ac9e8ef0c81d7607c2fb75a3008a7c80042a1f717dedc1fc72378790fecb4"},
+		{name: "SK_ei", got: keys.SKEi, want: "69b84422e54e263747246ef8cf52063a"},
+		{name: "SK_er", got: keys.SKEr, want: "d9233c350664eac97539146dec5b6aa5"},
+		{name: "SK_pi", got: keys.SKPi, want: "e52b4f4eecc35dbfc871862186b9ef1d7a16233d20d3120d9acaa80c33ff0447"},
+		{name: "SK_pr", got: keys.SKPr, want: "a3527d7ec36d4253a78f38362fe7a2aa7eeb7c6d801c6a316d6db4ecc73b87b0"},
+	} {
+		want := enginecrypto.DecodeHex(check.want)
+		if !bytes.Equal(check.got, want) {
+			t.Errorf("%s = %x, want %x", check.name, check.got, want)
+		}
 	}
 }
 
@@ -826,6 +829,60 @@ func TestBuildIKEAuthFinalPayloadsMatchesBinaryFormula(t *testing.T) {
 	expected := expectedIKEAuthData(s.prf, s.eapKeys.MSK, s.keys.SKPi, s.msgBuffer, s.nr, idBody)
 	if !bytes.Equal(auth.Data, expected) {
 		t.Fatalf("AUTH data mismatch\ngot  %x\nwant %x", auth.Data, expected)
+	}
+}
+
+func TestComputeIKEAuthDataRFC7296Section215KAT(t *testing.T) {
+	// Expected bytes were generated independently with OpenSSL HMAC-SHA256.
+	prf, err := enginecrypto.GetPRF(ikev2.PRF_HMAC_SHA2_256)
+	if err != nil {
+		t.Fatalf("GetPRF: %v", err)
+	}
+	s := &Session{
+		prf: prf,
+		ni:  enginecrypto.DecodeHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
+		nr:  enginecrypto.DecodeHex("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"),
+		keys: &ikev2.IKESAKeys{
+			SKPi: enginecrypto.DecodeHex("e52b4f4eecc35dbfc871862186b9ef1d7a16233d20d3120d9acaa80c33ff0447"),
+			SKPr: enginecrypto.DecodeHex("a3527d7ec36d4253a78f38362fe7a2aa7eeb7c6d801c6a316d6db4ecc73b87b0"),
+		},
+		msgBuffer:     enginecrypto.DecodeHex("c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf"),
+		respMsgBuffer: enginecrypto.DecodeHex("e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"),
+		eapKeys: eap.Keys{MSK: enginecrypto.DecodeHex(
+			"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" +
+				"a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+		)},
+		eapKeySet: true,
+	}
+
+	for _, tc := range []struct {
+		name      string
+		initiator bool
+		idBody    []byte
+		want      string
+	}{
+		{
+			name:      "initiator",
+			initiator: true,
+			idBody:    encodeIDPayloadBody(ikev2.IDTypeRFC822Addr, []byte("0imsi001010123456789@nai.epc.mnc001.mcc001.3gppnetwork.org")),
+			want:      "c97a198151bbb5961d04617f7e36a05d4836ff50470ff05fd8a3aca40c1eada2",
+		},
+		{
+			name:   "responder",
+			idBody: encodeIDPayloadBody(ikev2.IDTypeFQDN, []byte("ims")),
+			want:   "1baac295acaf9ec14167d46ade1b957180ff692329650a107d4a657d19e166c2",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.computeIKEAuthData(tc.initiator, tc.idBody)
+			if err != nil {
+				t.Fatalf("computeIKEAuthData: %v", err)
+			}
+			want := enginecrypto.DecodeHex(tc.want)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("AUTH = %x, want %x", got, want)
+			}
+		})
 	}
 }
 
