@@ -1,12 +1,35 @@
-# VoHive
+# ReVoHive
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm--Noncommercial--1.0.0-blue.svg)](https://polyformproject.org/licenses/noncommercial/1.0.0)
 [![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](apps/vohive/go.mod)
 [![Vue 3](https://img.shields.io/badge/Vue-3-42b883?logo=vue.js)](apps/web/package.json)
 
+> [!CAUTION]
+> 本项目为原VoHive项目的延续，原项目已删库。本项目部分使用了逆向工程重建了vowifi-go模块，但尚未也不承诺完全还原原版功能。本项目仅供个人自用，因违规使用造成的一切法律责任由使用者自行承担，与本项目作者及贡献者无关。
+
 > 面向高通 4G/LTE/5G 模组（Quectel EC20/EC25/EC21/EG25/EM20 等）的综合管理与代理服务平台。
 
-VoHive 把模组热插拔管理、SOCKS5/HTTP 代理编排、短信收发、VoWiFi/IMS 通话、eSIM 全生命周期管理整合到一个服务里,并提供一套现代化的响应式 Web 管理后台。
+
+ReVoHive 把模组热插拔管理、SOCKS5/HTTP 代理编排、短信收发、VoWiFi/IMS 通话、eSIM 全生命周期管理整合到一个服务里,并提供一套现代化的响应式 Web 管理后台。
+
+## VoWiFi当前进度
+
+- [x] 运营商与身份
+- [x] EAP-AKA
+- [x] SWu IKEv2/IPSec
+- [x] IMS 与 SMS-over-IP
+- [ ] E911
+
+暂不考虑提供语音转发功能。
+
+### 已测试的运营商
+
+> [!NOTE]
+> 当前未实现E911，所以美卡无法拉起VoWiFi。
+
+- Vodafone DE
+- O2 DE
+- Giffgaff
 
 ## 核心特性
 
@@ -18,12 +41,6 @@ VoHive 把模组热插拔管理、SOCKS5/HTTP 代理编排、短信收发、VoWi
 | eSIM 管理 | 通过 AT 指令通道直接管理 eSIM 芯片,支持 Profile 下载、启用/停用、重命名、删除 |
 | 全渠道通知 | 重要短信及系统告警可推送至 Telegram、Email、PushPlus、Bark、飞书(Lark/Feishu)、QQ 等 |
 | 多架构构建 | 原生支持 amd64 / arm64 / arm7 跨平台编译,路由器到边缘节点均可部署 |
-
-## 典型应用场景
-
-- **私有 IP 代理池**:单主机挂载多张物理 SIM 卡或多张 eSIM,每张网卡对应独立的 SOCKS5/HTTP 实例,组建自己的移动网络代理。
-- **统一接码/验证码中心**:Web 界面或 API 并行收发多卡短信,并通过 Webhook/Bot 实时推送到个人终端。
-- **VoWiFi 零信号通信**:地下室、弱覆盖场景下,借助宽带网络隧道建立 IMS 连接,保证业务不掉线。
 
 ## 架构与技术栈
 
