@@ -339,7 +339,7 @@ func TestServiceSendSMSWithSIPTransportHandlesRPACK(t *testing.T) {
 		NewMessageID: func() string { return "msg-sip" },
 		Now:          func() time.Time { return time.Unix(200, 0) },
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 
 	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if err != nil {
@@ -403,7 +403,7 @@ func TestServiceSendSMSWithSIPTransportWaitsForIndependentRPACK(t *testing.T) {
 		NewMessageID: func() string { return "msg-independent-ack" },
 		Now:          func() time.Time { return time.Unix(210, 0) },
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 
 	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if err != nil {
@@ -448,7 +448,7 @@ func TestServiceSendSMSWithSIPTransportWaitsForIndependentRPError(t *testing.T) 
 		},
 		NewMessageID: func() string { return "msg-independent-error" },
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 
 	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if err == nil || !strings.Contains(err.Error(), "RP-ERROR cause 28") {
@@ -487,7 +487,7 @@ func TestServiceSendSMSWithSIPTransportTimesOutWaitingForSubmitReport(t *testing
 		},
 		NewMessageID: func() string { return "msg-submit-timeout" },
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 
 	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if !errors.Is(err, ErrSubmitReportTimeout) {
@@ -525,7 +525,7 @@ func TestServiceSendSMSMarksTransactionErrorUnknownWithoutBlindRetry(t *testing.
 		},
 		NewMessageID: func() string { return "msg-submit-unknown" },
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 
 	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if !errors.Is(err, ErrSMSSubmitUnknown) || !errors.Is(err, context.DeadlineExceeded) {
@@ -568,7 +568,7 @@ func TestServiceSendSMSCanResolveUnknownTransactionFromIndependentRPACK(t *testi
 		},
 		NewMessageID: func() string { return "msg-submit-late-ack" },
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 
 	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if err != nil {
@@ -599,7 +599,7 @@ func TestServiceSendSMSMarksPreflightNotSentFailureDefinitive(t *testing.T) {
 		},
 		NewMessageID: func() string { return "msg-submit-not-sent" },
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 
 	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if !errors.Is(err, ErrSIPRequestNotSent) || errors.Is(err, ErrSMSSubmitUnknown) {
@@ -632,7 +632,7 @@ func TestServiceSendSMSWithSIPTransportHandlesRPError(t *testing.T) {
 		},
 		NewMessageID: func() string { return "msg-error" },
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 
 	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if err == nil || !strings.Contains(err.Error(), "RP-ERROR cause 28") {
@@ -688,7 +688,7 @@ func TestServiceSendSMSPreservesNetworkAckWhenDeliveryReportPersistenceFails(t *
 		},
 		NewMessageID: func() string { return "msg-report-write-failure" },
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if err == nil || !strings.Contains(err.Error(), "persist SMS delivery part 1") {
 		t.Fatalf("err=%v", err)
@@ -724,7 +724,7 @@ func TestServiceSendSMSWithSIPTransportRequiresSMSC(t *testing.T) {
 			LocalHost: "192.0.2.10",
 		},
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 	if _, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{}); !errors.Is(err, ErrSMSCUnavailable) {
 		t.Fatalf("err=%v", err)
 	}

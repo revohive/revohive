@@ -155,7 +155,7 @@ func (s *Service) Register(ctx context.Context) error {
 	defer s.registerMu.Unlock()
 	op := registerInitial
 	previousKeepalive := sipKeepalivePolicy{}
-	if s.contactRegistered.Load() {
+	if s.registrationStateSnapshot().ContactRegistered {
 		op = registerRefresh
 		previousKeepalive = s.currentSIPKeepalivePolicy()
 		// RFC 6223 requires a registration keep-alive to be renegotiated by
@@ -177,26 +177,21 @@ func (s *Service) Register(ctx context.Context) error {
 }
 
 func (s *Service) deregister(ctx context.Context) error {
-	if s == nil || !s.contactRegistered.Load() {
+	if s == nil {
 		return nil
 	}
 	s.registerMu.Lock()
 	defer s.registerMu.Unlock()
+	if !s.registrationStateSnapshot().ContactRegistered {
+		return nil
+	}
 	s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
 	res, err := s.exchangeREGISTER(ctx, registerDeregister)
 	if err != nil {
 		return err
 	}
-	s.registered.Store(false)
-	s.contactRegistered.Store(false)
-	s.smsReady.Store(false)
+	s.resetRegistrationState(false)
 	s.clearRegisterAuthorization()
-	s.lifecycleMu.Lock()
-	s.registerRefreshAt = time.Time{}
-	s.registrationExpiresAt = time.Time{}
-	s.nextRegisterAttemptAt = time.Time{}
-	s.subscription = registrationEventSubscription{}
-	s.lifecycleMu.Unlock()
 	s.logger.Info("IMS 主动去注册成功",
 		zap.String("trace_id", s.traceID),
 		zap.String("device_id", s.deviceID),
@@ -688,10 +683,8 @@ func (s *Service) registerRouteHeaderValue() string {
 }
 
 func (s *Service) acceptREGISTER200(ctx context.Context, res *sip.Response) {
-	s.recordRegisterSuccess(res)
-	s.contactRegistered.Store(true)
+	first := s.recordRegisterSuccess(res)
 	s.configureRegistrationKeepalive(res)
-	first := !s.registered.Swap(true)
 	for _, h := range associatedNumberHeaders(res) {
 		number := imsheaders.ExtractPhoneFromAssociatedMSISDN(h.Value())
 		if number == "" || s.dispatch == nil {
@@ -721,7 +714,7 @@ func (s *Service) acceptREGISTER200(ctx context.Context, res *sip.Response) {
 }
 
 func (s *Service) IsRegistered() bool {
-	if s == nil || !s.registered.Load() {
+	if s == nil || !s.registrationStateSnapshot().Registered {
 		return false
 	}
 	return !s.expireRegistrationIfNeeded(s.now())

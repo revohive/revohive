@@ -224,7 +224,9 @@ func (s *Service) handleInboundTransportState(ready bool, err error) {
 		}
 		return
 	}
-	s.smsReady.Store(false)
+	s.updateRegistrationState(func(state *registrationState) {
+		state.SMSReady = false
+	})
 	s.TriggerFastReconnect("inbound_transport_failed")
 }
 
@@ -237,16 +239,8 @@ func (s *Service) TriggerFastReconnect(reason string) {
 		reason = "ims_health_failed"
 	}
 	s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
-	s.registered.Store(false)
-	s.contactRegistered.Store(false)
-	s.smsReady.Store(false)
+	s.resetRegistrationState(false)
 	s.clearRegisterAuthorization()
-	s.lifecycleMu.Lock()
-	s.registerRefreshAt = time.Time{}
-	s.registrationExpiresAt = time.Time{}
-	s.nextRegisterAttemptAt = time.Time{}
-	s.subscription = registrationEventSubscription{}
-	s.lifecycleMu.Unlock()
 	s.logger.Error("IMS 健康检查失败，触发快速重连",
 		zap.String("trace_id", s.traceID),
 		zap.String("device_id", s.deviceID),

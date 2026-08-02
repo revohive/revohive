@@ -179,20 +179,13 @@ type Service struct {
 	now                         func() time.Time
 	newID                       func() string
 	sipCSeq                     atomic.Uint32
-	registered                  atomic.Bool
-	contactRegistered           atomic.Bool
-	smsReady                    atomic.Bool
 	closing                     atomic.Bool
 	reconnectTriggering         atomic.Bool
 	registrationRecoveryPending atomic.Bool
 	smsSendMu                   sync.Mutex
 	registerMu                  sync.Mutex
-	lifecycleMu                 sync.RWMutex
-	associatedPublicAOR         string
-	registerRefreshAt           time.Time
-	registrationExpiresAt       time.Time
-	nextRegisterAttemptAt       time.Time
-	subscription                registrationEventSubscription
+	registrationMu              sync.RWMutex
+	registration                registrationState
 	lifecycleWake               chan struct{}
 	sipKeepaliveMu              sync.RWMutex
 	sipKeepalivePolicy          sipKeepalivePolicy
@@ -372,7 +365,7 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 		if s.sipTx == nil {
 			return messaging.SendOutcome{}, ErrNoTransport
 		}
-		if !s.IsRegistered() {
+		if !s.IsRegistered() || !s.registrationStateSnapshot().ContactRegistered {
 			return messaging.SendOutcome{}, ErrNotRegistered
 		}
 		tx = sipSMSTransport{svc: s}

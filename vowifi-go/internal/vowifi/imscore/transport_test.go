@@ -623,9 +623,9 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 		t.Fatalf("reset first protected inbound peer: %v", err)
 	}
 	waitForTransportState(t, "server flow close", func() bool { return !tx.ServerFlowActive() })
-	if !svc.IsRegistered() || !svc.smsReady.Load() || !tx.InboundTransportReady() {
+	if !svc.IsRegistered() || !svc.registrationStateSnapshot().SMSReady || !tx.InboundTransportReady() {
 		t.Fatalf("server flow close changed service health: registered=%t sms_ready=%t inbound_ready=%t",
-			svc.IsRegistered(), svc.smsReady.Load(), tx.InboundTransportReady())
+			svc.IsRegistered(), svc.registrationStateSnapshot().SMSReady, tx.InboundTransportReady())
 	}
 	secondReverseConn, err := serverNetwork.DialContext(ctx, "tcp6",
 		&net.TCPAddr{IP: serverIP, Port: serverPolicy.FlowS.LocalPort},

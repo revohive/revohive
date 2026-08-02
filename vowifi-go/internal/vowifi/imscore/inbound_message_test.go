@@ -37,6 +37,7 @@ func TestServiceHandleInboundMESSAGEReceivesSMSAndSendsRPACK(t *testing.T) {
 		},
 		Now: func() time.Time { return time.Unix(300, 0) },
 	})
+	setRegistrationStateForTest(svc, true, true, false)
 
 	deliver := buildDeliverTPDUForTest(t, "+15551230000", "hello")
 	rpdu := buildMTRPDUForTest(t, 0x33, deliver, "+15551239999")
@@ -100,6 +101,7 @@ func TestInboundMTSMSFingerprintSuppressesDuplicateBeforeDispatch(t *testing.T) 
 		},
 		Now: func() time.Time { return now },
 	})
+	setRegistrationStateForTest(svc, true, true, false)
 
 	deliver := buildDeliverTPDUForTest(t, "+15551230000", "same network message")
 	first := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x70, deliver, "+15551239999"), "dedup-call-1")
@@ -158,6 +160,7 @@ func TestInboundBinarySMSDispatchesStructuredClassification(t *testing.T) {
 			Transport: "udp",
 		},
 	})
+	setRegistrationStateForTest(svc, true, true, false)
 
 	payload := []byte{0x00, 0x05, 0x11, 0x22, 0x33, 0x44, 0x55}
 	pdus, err := smspdu.Encode(
@@ -531,6 +534,7 @@ func TestServiceHandleInboundMESSAGEUpdatesDeliveryFromStatusReport(t *testing.T
 		},
 		Now: func() time.Time { return time.Unix(400, 0) },
 	})
+	setRegistrationStateForTest(svc, true, true, false)
 
 	req := inboundSMSRequestForTest(buildMTRPDUForTest(t, 0x44, statusReportTPDUForTest(0x00), "+15551239999"), "report-call-1")
 	req.AppendHeader(sip.NewHeader("In-Reply-To", "out-call-1"))
@@ -695,6 +699,7 @@ func TestServiceHandleInboundMESSAGEReassemblesConcatSMSAndDedups(t *testing.T) 
 		},
 		Now: func() time.Time { return time.Unix(600, 0) },
 	})
+	setRegistrationStateForTest(svc, true, true, false)
 
 	text := strings.Repeat("long inbound sms ", 18)
 	tpdus := buildDeliverTPDUsForTest(t, "+15551230000", text)
@@ -783,6 +788,7 @@ func TestServiceFragmentCleanupDegradesIncompleteAndCountsLateOrphan(t *testing.
 		},
 		Now: func() time.Time { return now },
 	})
+	setRegistrationStateForTest(svc, true, true, false)
 
 	text := strings.Repeat("fragment timeout degrade ", 12)
 	tpdus := buildDeliverTPDUsForTest(t, "+15551230000", text)

@@ -183,7 +183,7 @@ func TestServiceCloseDeregistersAuthenticatedContactBeforeTransportClose(t *test
 			t.Fatalf("deregister request %d missing PANI:\n%s", index+1, requests[index].String())
 		}
 	}
-	if svc.IsRegistered() || svc.contactRegistered.Load() {
+	if state := svc.registrationStateSnapshot(); svc.IsRegistered() || state.ContactRegistered {
 		t.Fatal("service remained registered after successful deregistration")
 	}
 }
@@ -289,13 +289,12 @@ func TestUnnegotiatedRegistrationDoesNotProbeOrReconnect(t *testing.T) {
 			SecAgreeMode: "off",
 		},
 	})
-	svc.registered.Store(true)
-	svc.contactRegistered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 	svc.storeRegisterAuthorization(`Digest username="001010123456789@ims.example",realm="ims.example",nonce="cached",uri="sip:ims.example",response="cached-response",algorithm=AKAv1-MD5`, false)
-	svc.lifecycleMu.Lock()
-	svc.registerRefreshAt = time.Now().Add(time.Hour)
-	svc.subscription.RefreshAt = time.Now().Add(time.Hour)
-	svc.lifecycleMu.Unlock()
+	svc.updateRegistrationState(func(state *registrationState) {
+		state.RefreshAt = time.Now().Add(time.Hour)
+		state.Subscription.RefreshAt = time.Now().Add(time.Hour)
+	})
 	if err := svc.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -354,12 +353,11 @@ func TestNegotiatedCRLFKeepaliveFailureTriggersFastReconnect(t *testing.T) {
 			SecAgreeMode: "off",
 		},
 	})
-	svc.registered.Store(true)
-	svc.contactRegistered.Store(true)
-	svc.lifecycleMu.Lock()
-	svc.registerRefreshAt = time.Now().Add(time.Hour)
-	svc.subscription.RefreshAt = time.Now().Add(time.Hour)
-	svc.lifecycleMu.Unlock()
+	setRegistrationStateForTest(svc, true, true, false)
+	svc.updateRegistrationState(func(state *registrationState) {
+		state.RefreshAt = time.Now().Add(time.Hour)
+		state.Subscription.RefreshAt = time.Now().Add(time.Hour)
+	})
 	if err := svc.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -394,8 +392,7 @@ func TestInboundListenerFailureTriggersFastReconnect(t *testing.T) {
 			reconnect <- reason
 		},
 	})
-	svc.registered.Store(true)
-	svc.smsReady.Store(true)
+	setRegistrationStateForTest(svc, true, true, true)
 	svc.handleInboundTransportState(false, errors.New("listener failed"))
 	select {
 	case reason := <-reconnect:
@@ -405,7 +402,7 @@ func TestInboundListenerFailureTriggersFastReconnect(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("inbound listener failure did not trigger reconnect")
 	}
-	if svc.IsRegistered() || svc.smsReady.Load() {
+	if svc.IsRegistered() || svc.registrationStateSnapshot().SMSReady {
 		t.Fatal("inbound listener failure did not clear readiness")
 	}
 }

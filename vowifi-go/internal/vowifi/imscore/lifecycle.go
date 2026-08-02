@@ -117,7 +117,7 @@ func (s *Service) shutdown(ctx context.Context) error {
 	// withdrawing the Contact on the still-protected client flow.
 	s.smsSendMu.Lock()
 	var deregisterErr error
-	if s.contactRegistered.Load() && s.sipTx != nil {
+	if s.registrationStateSnapshot().ContactRegistered && s.sipTx != nil {
 		timeout := s.deregisterTimeout
 		if timeout <= 0 {
 			timeout = defaultDeregisterTimeout
@@ -134,16 +134,8 @@ func (s *Service) shutdown(ctx context.Context) error {
 			)
 		}
 	}
-	s.registered.Store(false)
-	s.contactRegistered.Store(false)
-	s.smsReady.Store(false)
+	s.resetRegistrationState(false)
 	s.clearRegisterAuthorization()
-	s.lifecycleMu.Lock()
-	s.registerRefreshAt = time.Time{}
-	s.registrationExpiresAt = time.Time{}
-	s.nextRegisterAttemptAt = time.Time{}
-	s.subscription = registrationEventSubscription{}
-	s.lifecycleMu.Unlock()
 	s.smsSendMu.Unlock()
 
 	var cleanupErr error
@@ -183,7 +175,6 @@ func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Dur
 func (s *Service) registrationLoop(ctx context.Context, interval time.Duration) {
 	for {
 		now := s.now()
-		s.expireRegistrationIfNeeded(now)
 		if s.registrationDue(now) {
 			if err := s.Register(ctx); err != nil && ctx.Err() == nil {
 				if errors.Is(err, ErrRegisterAuthorizationUnavailable) {

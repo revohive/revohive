@@ -34,7 +34,9 @@ func TestBuildRegistrationSUBSCRIBEMatchesOfficialProtectedFlow(t *testing.T) {
 	})
 	svc.contactUser = "6ea08ee0-c686-4153-aaba-6762f927f652"
 	svc.securityVerifyHeader = "ipsec-3gpp; q=0.1; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=18878377; spi-s=18878376; port-c=32909; port-s=6000"
-	svc.associatedPublicAOR = "sip:+4915229245451@ims.mnc002.mcc262.3gppnetwork.org"
+	svc.updateRegistrationState(func(state *registrationState) {
+		state.AssociatedPublicAOR = "sip:+4915229245451@ims.mnc002.mcc262.3gppnetwork.org"
+	})
 	svc.ipsec3gppInstalled = true
 	svc.protectedRoute = protectedSIPRoute{
 		RemoteIP: "2a01:8f0:400:955::5", LocalPortC: 50961, LocalPortS: 50366, RemotePortS: 6000,
@@ -87,7 +89,7 @@ func TestSubscribeRegistrationUsesGrantedExpiryAndTransactionTimeout(t *testing.
 			ExpiresSeconds: 600000,
 		},
 	})
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 
 	if err := svc.SubscribeRegistration(context.Background()); err != nil {
 		t.Fatalf("SubscribeRegistration: %v", err)
@@ -102,9 +104,7 @@ func TestSubscribeRegistrationUsesGrantedExpiryAndTransactionTimeout(t *testing.
 	if remaining < 4*time.Second || remaining > registrationSubscriptionTimeout {
 		t.Fatalf("SUBSCRIBE transaction deadline remaining=%v", remaining)
 	}
-	svc.lifecycleMu.RLock()
-	snapshot := svc.subscription
-	svc.lifecycleMu.RUnlock()
+	snapshot := svc.registrationStateSnapshot().Subscription
 	if snapshot.LastCode != sip.StatusOK || snapshot.Expires != 2695 || snapshot.LastError != "" {
 		t.Fatalf("subscription=%+v", snapshot)
 	}
@@ -154,7 +154,7 @@ func TestHandleInboundRegistrationNOTIFYLearnsAORAndSchedulesRecovery(t *testing
 		},
 	})
 	svc.contactUser = "contact-id"
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	svc.runCtx = runCtx
@@ -176,9 +176,7 @@ func TestHandleInboundRegistrationNOTIFYLearnsAORAndSchedulesRecovery(t *testing
 	if svc.IsRegistered() {
 		t.Fatal("registration recovery was not scheduled")
 	}
-	svc.lifecycleMu.RLock()
-	aor := svc.associatedPublicAOR
-	svc.lifecycleMu.RUnlock()
+	aor := svc.registrationStateSnapshot().AssociatedPublicAOR
 	if aor != "sip:+15551234567@ims.example" {
 		t.Fatalf("associatedPublicAOR=%q", aor)
 	}

@@ -80,7 +80,12 @@ func (s *Service) notifySMSReady(ctx context.Context, reason string) {
 	if s == nil {
 		return
 	}
-	if s.smsReady.Swap(true) {
+	before, after := s.updateRegistrationState(func(state *registrationState) {
+		if state.Registered && state.ContactRegistered {
+			state.SMSReady = true
+		}
+	})
+	if before.SMSReady || !after.SMSReady {
 		return
 	}
 	s.logSMSCapabilityReady(reason)

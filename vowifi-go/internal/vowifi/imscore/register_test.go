@@ -853,8 +853,7 @@ func TestServiceRefreshStagesAndCommitsAuthenticatedIPSecRekey(t *testing.T) {
 			SecurityClientMechanisms: []SecurityMechanism{{Alg: "hmac-sha-1-96", EAlg: "null"}},
 		},
 	})
-	svc.contactRegistered.Store(true)
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 	svc.storeRegisterAuthorization(`Digest username="001010123456789@ims.example",realm="ims.example",nonce="old",uri="sip:ims.example",response="old-response",algorithm=AKAv1-MD5`, false)
 	svc.securityInstallMu.Lock()
 	svc.ipsec3gppInstalled = true
@@ -951,8 +950,7 @@ func TestServiceRefreshAbortsIncompleteRekeyBeforeAUTS(t *testing.T) {
 			SecurityClientMechanisms: []SecurityMechanism{{Alg: "hmac-sha-1-96", EAlg: "null"}},
 		},
 	})
-	svc.contactRegistered.Store(true)
-	svc.registered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 	svc.storeRegisterAuthorization(`Digest username="001010123456789@ims.example",realm="ims.example",nonce="old",uri="sip:ims.example",response="old-response",algorithm=AKAv1-MD5`, false)
 	svc.securityInstallMu.Lock()
 	svc.ipsec3gppInstalled = true
@@ -994,12 +992,10 @@ func TestRegisterFailurePreservesRetryHintsAndExpiryState(t *testing.T) {
 	if err.RetryAfter != 89*time.Second || err.MinExpires != 0 {
 		t.Fatalf("retry hints=%+v", err)
 	}
-	svc.registered.Store(true)
-	svc.contactRegistered.Store(true)
-	svc.smsReady.Store(true)
-	svc.lifecycleMu.Lock()
-	svc.registrationExpiresAt = now.Add(12 * time.Minute)
-	svc.lifecycleMu.Unlock()
+	setRegistrationStateForTest(svc, true, true, true)
+	svc.updateRegistrationState(func(state *registrationState) {
+		state.ExpiresAt = now.Add(12 * time.Minute)
+	})
 	svc.deferRegisterRetry(err, 30*time.Second)
 	if wait := svc.nextLifecycleWait(30 * time.Second); wait != 30*time.Second {
 		t.Fatalf("lifecycle wait=%v; stale refresh deadline caused a busy loop", wait)
@@ -1014,7 +1010,11 @@ func TestRegisterFailurePreservesRetryHintsAndExpiryState(t *testing.T) {
 		t.Fatal("valid existing registration was cleared by refresh failure")
 	}
 	now = now.Add(12 * time.Minute)
-	if svc.IsRegistered() || svc.contactRegistered.Load() || svc.smsReady.Load() {
+	if svc.IsRegistered() {
+		t.Fatal("expired registration retained IMS readiness")
+	}
+	state := svc.registrationStateSnapshot()
+	if state.ContactRegistered || state.SMSReady {
 		t.Fatal("expired registration retained IMS/SMS readiness")
 	}
 }
@@ -1030,8 +1030,7 @@ func TestFailedRefreshKeepsExistingNegotiatedKeepalive(t *testing.T) {
 		SIPTransport: tx,
 		SIP:          SIPMessageConfig{Domain: "ims.example", LocalHost: "192.0.2.10", Transport: "tcp", SecAgreeMode: "off"},
 	})
-	svc.registered.Store(true)
-	svc.contactRegistered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 	want := sipKeepalivePolicy{minInterval: 48 * time.Second, maxInterval: 60 * time.Second}
 	svc.setSIPKeepalivePolicy(want)
 	if err := svc.Register(context.Background()); err == nil {
@@ -1091,8 +1090,7 @@ func TestRegisterFailureAdvancesAvailableRegistrar(t *testing.T) {
 			Transport:           "udp", SecAgreeMode: "off",
 		},
 	})
-	svc.registered.Store(true)
-	svc.contactRegistered.Store(true)
+	setRegistrationStateForTest(svc, true, true, false)
 	res := sip.NewResponse(sip.StatusServiceUnavailable, "Service Unavailable")
 	res.AppendHeader(sip.NewHeader("Retry-After", "89"))
 	switched, err := svc.advanceRegistrarForNextRetry(context.Background(), newRegisterResponseError(registerRefresh, res, ""))
@@ -1102,7 +1100,7 @@ func TestRegisterFailureAdvancesAvailableRegistrar(t *testing.T) {
 	if len(tx.selected) != 1 || tx.selected[0] != "[2001:db8::30]:5060" || svc.currentRegistrar() != tx.selected[0] {
 		t.Fatalf("selected=%v remote=%q", tx.selected, svc.currentRegistrar())
 	}
-	if svc.IsRegistered() || svc.contactRegistered.Load() {
+	if svc.IsRegistered() || svc.registrationStateSnapshot().ContactRegistered {
 		t.Fatal("registrar switch retained old registration")
 	}
 	if route := svc.registerRouteHeaderValue(); !strings.Contains(route, "[2001:db8::30]:5060") {

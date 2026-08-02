@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/iniwex5/vowifi-go/internal/vowifi/sipkit"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
@@ -144,18 +143,9 @@ func (s *Service) advanceRegistrarForNextRetry(ctx context.Context, err error) (
 	s.securityClientPort = 0
 	s.securityClientPortS = 0
 	s.ensureSecurityClientParameters()
-	s.registered.Store(false)
-	s.contactRegistered.Store(false)
-	s.smsReady.Store(false)
+	s.resetRegistrationState(true)
 	s.clearRegisterAuthorization()
 	s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
-	s.lifecycleMu.Lock()
-	s.associatedPublicAOR = ""
-	s.registerRefreshAt = time.Time{}
-	s.registrationExpiresAt = time.Time{}
-	s.nextRegisterAttemptAt = time.Time{}
-	s.subscription = registrationEventSubscription{}
-	s.lifecycleMu.Unlock()
 	if s.dispatch != nil {
 		s.dispatch.Dispatch(context.Background(), eventhost.IMSRecoveryNeeded{
 			DevID: s.deviceID, Reason: "register_registrar_switch", Time: now,

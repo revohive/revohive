@@ -65,17 +65,25 @@ func (s *Service) SubscribeRegistration(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
-	s.lifecycleMu.Lock()
-	if s.subscription.InFlight {
-		s.lifecycleMu.Unlock()
+	eligible := false
+	started := false
+	s.updateRegistrationState(func(state *registrationState) {
+		eligible = state.Registered && state.ContactRegistered
+		if eligible && !state.Subscription.InFlight {
+			state.Subscription.InFlight = true
+			started = true
+		}
+	})
+	if !eligible {
+		return ErrNotRegistered
+	}
+	if !started {
 		return nil
 	}
-	s.subscription.InFlight = true
-	s.lifecycleMu.Unlock()
 	defer func() {
-		s.lifecycleMu.Lock()
-		s.subscription.InFlight = false
-		s.lifecycleMu.Unlock()
+		s.updateRegistrationState(func(state *registrationState) {
+			state.Subscription.InFlight = false
+		})
 	}()
 
 	req, err := s.buildRegistrationSUBSCRIBE(s.nextSIPCSeq())
@@ -236,8 +244,10 @@ func (s *Service) handleInboundNOTIFYFromTransport(ctx context.Context, req *sip
 	}
 
 	if ownContactTerminated {
-		s.contactRegistered.Store(false)
-		s.smsReady.Store(false)
+		s.updateRegistrationState(func(state *registrationState) {
+			state.ContactRegistered = false
+			state.SMSReady = false
+		})
 		s.clearRegisterAuthorization()
 		s.logger.Warn("IMS 注册事件显示本机 Contact 已终止，将重新注册",
 			zap.String("trace_id", s.traceID),
@@ -342,9 +352,7 @@ func (s *Service) registrationPublicAOR() (sip.Uri, error) {
 	if s == nil {
 		return sip.Uri{}, ErrNotRegistered
 	}
-	s.lifecycleMu.RLock()
-	raw := s.associatedPublicAOR
-	s.lifecycleMu.RUnlock()
+	raw := s.registrationStateSnapshot().AssociatedPublicAOR
 	if strings.TrimSpace(raw) == "" {
 		raw = s.publicID
 	}
@@ -419,9 +427,9 @@ func (s *Service) setAssociatedPublicAOR(raw string) {
 	if err != nil {
 		return
 	}
-	s.lifecycleMu.Lock()
-	s.associatedPublicAOR = uri.String()
-	s.lifecycleMu.Unlock()
+	s.updateRegistrationState(func(state *registrationState) {
+		state.AssociatedPublicAOR = uri.String()
+	})
 }
 
 func associatedPublicAOR(res *sip.Response, domain string) string {
@@ -459,27 +467,25 @@ func (s *Service) registrationDue(now time.Time) bool {
 	if s == nil || s.closing.Load() || s.reconnectTriggering.Load() {
 		return false
 	}
-	s.lifecycleMu.RLock()
-	refreshAt := s.registerRefreshAt
-	nextAttemptAt := s.nextRegisterAttemptAt
-	s.lifecycleMu.RUnlock()
-	if !nextAttemptAt.IsZero() {
-		return !now.Before(nextAttemptAt)
+	s.expireRegistrationIfNeeded(now)
+	state := s.registrationStateSnapshot()
+	if !state.NextAttemptAt.IsZero() {
+		return !now.Before(state.NextAttemptAt)
 	}
-	if !s.IsRegistered() {
+	if !state.Registered {
 		return !s.closing.Load() && !s.reconnectTriggering.Load()
 	}
-	return !refreshAt.IsZero() && !now.Before(refreshAt)
+	return !state.RefreshAt.IsZero() && !now.Before(state.RefreshAt)
 }
 
 func (s *Service) subscriptionDue(now time.Time) bool {
-	if s == nil || !s.IsRegistered() {
+	if s == nil {
 		return false
 	}
-	s.lifecycleMu.RLock()
-	subscription := s.subscription
-	s.lifecycleMu.RUnlock()
-	return !subscription.InFlight && (subscription.RefreshAt.IsZero() || !now.Before(subscription.RefreshAt))
+	s.expireRegistrationIfNeeded(now)
+	state := s.registrationStateSnapshot()
+	return state.Registered && state.ContactRegistered && !state.Subscription.InFlight &&
+		(state.Subscription.RefreshAt.IsZero() || !now.Before(state.Subscription.RefreshAt))
 }
 
 func (s *Service) nextLifecycleWait(fallback time.Duration) time.Duration {
@@ -490,14 +496,9 @@ func (s *Service) nextLifecycleWait(fallback time.Duration) time.Duration {
 		return fallback
 	}
 	now := s.now()
-	s.lifecycleMu.RLock()
-	registerRefreshAt := s.registerRefreshAt
-	registerExpiresAt := s.registrationExpiresAt
-	nextRegisterAttemptAt := s.nextRegisterAttemptAt
-	subscriptionRefreshAt := s.subscription.RefreshAt
-	s.lifecycleMu.RUnlock()
+	state := s.registrationStateSnapshot()
 	wait := fallback
-	for _, refreshAt := range []time.Time{registerRefreshAt, registerExpiresAt, nextRegisterAttemptAt, subscriptionRefreshAt} {
+	for _, refreshAt := range []time.Time{state.RefreshAt, state.ExpiresAt, state.NextAttemptAt, state.Subscription.RefreshAt} {
 		if refreshAt.IsZero() {
 			continue
 		}
@@ -512,35 +513,39 @@ func (s *Service) nextLifecycleWait(fallback time.Duration) time.Duration {
 	return wait
 }
 
-func (s *Service) recordRegisterSuccess(res *sip.Response) {
+func (s *Service) recordRegisterSuccess(res *sip.Response) bool {
 	expires := registerExpiresSeconds(res)
 	if expires <= 0 {
 		expires = s.expiresSeconds
 	}
 	now := s.now()
 	refreshAt := now.Add(registerRefreshDuration(expires))
-	s.lifecycleMu.Lock()
-	s.registerRefreshAt = refreshAt
-	s.registrationExpiresAt = now.Add(time.Duration(expires) * time.Second)
-	s.nextRegisterAttemptAt = time.Time{}
-	s.subscription.RefreshAt = time.Time{}
-	if aor := associatedPublicAOR(res, s.registerRealm()); aor != "" {
-		s.associatedPublicAOR = aor
-	}
-	s.lifecycleMu.Unlock()
+	aor := associatedPublicAOR(res, s.registerRealm())
+	before, _ := s.updateRegistrationState(func(state *registrationState) {
+		state.Registered = true
+		state.ContactRegistered = true
+		state.RefreshAt = refreshAt
+		state.ExpiresAt = now.Add(time.Duration(expires) * time.Second)
+		state.NextAttemptAt = time.Time{}
+		state.Subscription.RefreshAt = time.Time{}
+		if aor != "" {
+			state.AssociatedPublicAOR = aor
+		}
+	})
+	return !before.Registered
 }
 
 func (s *Service) deferRegisterRetry(err error, interval time.Duration) {
 	interval = s.registerRetryDelay(err, interval)
 	now := s.now()
-	s.lifecycleMu.Lock()
-	s.registerRefreshAt = time.Time{}
-	s.nextRegisterAttemptAt = now.Add(interval)
+	s.updateRegistrationState(func(state *registrationState) {
+		state.RefreshAt = time.Time{}
+		state.NextAttemptAt = now.Add(interval)
+	})
 	var responseErr *RegisterResponseError
 	if errors.As(err, &responseErr) && responseErr.StatusCode == statusIntervalTooBrief && responseErr.MinExpires > s.requestedRegisterExpires() {
 		s.registerMinExpires.Store(int64(responseErr.MinExpires))
 	}
-	s.lifecycleMu.Unlock()
 }
 
 func (s *Service) registerRetryDelay(err error, fallback time.Duration) time.Duration {
@@ -592,19 +597,24 @@ func (s *Service) expireRegistrationIfNeeded(now time.Time) bool {
 	if s == nil {
 		return false
 	}
-	s.lifecycleMu.Lock()
-	expiresAt := s.registrationExpiresAt
-	if expiresAt.IsZero() || now.Before(expiresAt) {
-		s.lifecycleMu.Unlock()
+	expired := false
+	before, _ := s.updateRegistrationState(func(state *registrationState) {
+		if state.ExpiresAt.IsZero() || now.Before(state.ExpiresAt) {
+			return
+		}
+		expired = true
+		state.Registered = false
+		state.ContactRegistered = false
+		state.SMSReady = false
+		state.ExpiresAt = time.Time{}
+		state.RefreshAt = time.Time{}
+		state.Subscription = registrationEventSubscription{}
+	})
+	if !expired {
 		return false
 	}
-	s.registrationExpiresAt = time.Time{}
-	s.registerRefreshAt = time.Time{}
-	s.subscription = registrationEventSubscription{}
-	s.lifecycleMu.Unlock()
-	wasRegistered := s.registered.Swap(false)
-	s.contactRegistered.Store(false)
-	s.smsReady.Store(false)
+	expiresAt := before.ExpiresAt
+	wasRegistered := before.Registered
 	s.clearRegisterAuthorization()
 	s.setSIPKeepalivePolicy(sipKeepalivePolicy{})
 	if wasRegistered {
@@ -633,13 +643,13 @@ func (s *Service) recordSubscriptionSuccess(code, expires int) {
 	if refreshAfter > registrationSubscriptionRefreshLeeway {
 		refreshAfter -= registrationSubscriptionRefreshLeeway
 	}
-	s.lifecycleMu.Lock()
-	s.subscription.SentAt = now
-	s.subscription.Expires = expires
-	s.subscription.RefreshAt = now.Add(refreshAfter)
-	s.subscription.LastCode = code
-	s.subscription.LastError = ""
-	s.lifecycleMu.Unlock()
+	s.updateRegistrationState(func(state *registrationState) {
+		state.Subscription.SentAt = now
+		state.Subscription.Expires = expires
+		state.Subscription.RefreshAt = now.Add(refreshAfter)
+		state.Subscription.LastCode = code
+		state.Subscription.LastError = ""
+	})
 }
 
 func (s *Service) recordSubscriptionFailure(err error) {
@@ -648,20 +658,20 @@ func (s *Service) recordSubscriptionFailure(err error) {
 		interval = defaultRegisterRetryInterval
 	}
 	now := s.now()
-	s.lifecycleMu.Lock()
-	s.subscription.SentAt = now
-	s.subscription.RefreshAt = now.Add(interval)
-	s.subscription.LastCode = 0
-	if err != nil {
-		s.subscription.LastError = err.Error()
-	}
-	s.lifecycleMu.Unlock()
+	s.updateRegistrationState(func(state *registrationState) {
+		state.Subscription.SentAt = now
+		state.Subscription.RefreshAt = now.Add(interval)
+		state.Subscription.LastCode = 0
+		if err != nil {
+			state.Subscription.LastError = err.Error()
+		}
+	})
 }
 
 func (s *Service) clearRegistrationSubscription() {
-	s.lifecycleMu.Lock()
-	s.subscription = registrationEventSubscription{}
-	s.lifecycleMu.Unlock()
+	s.updateRegistrationState(func(state *registrationState) {
+		state.Subscription = registrationEventSubscription{}
+	})
 }
 
 func (s *Service) signalLifecycleWake() {
@@ -695,16 +705,8 @@ func (s *Service) scheduleRegistrationRecovery() {
 			return
 		case <-timer.C:
 		}
-		s.registered.Store(false)
-		s.contactRegistered.Store(false)
-		s.smsReady.Store(false)
+		s.resetRegistrationState(false)
 		s.clearRegisterAuthorization()
-		s.lifecycleMu.Lock()
-		s.registerRefreshAt = time.Time{}
-		s.registrationExpiresAt = time.Time{}
-		s.nextRegisterAttemptAt = time.Time{}
-		s.subscription = registrationEventSubscription{}
-		s.lifecycleMu.Unlock()
 		if s.dispatch != nil {
 			s.dispatch.Dispatch(context.Background(), eventhost.IMSRecoveryNeeded{
 				DevID: s.deviceID, Reason: "registration_contact_terminated", Time: s.now(),
