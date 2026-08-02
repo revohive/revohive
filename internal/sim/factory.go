@@ -65,11 +65,14 @@ func (p *channelOrAuthAKAProvider) CalculateAKA(rand16, autn16 []byte) (swusim.A
 	if err == nil {
 		return res, nil
 	}
+	if errors.Is(err, swusim.ErrSyncFailure) {
+		return res, err
+	}
 	if isUICCChannelOpenError(err) {
 		logger.Warn("[sim] 逻辑通道开通道失败，降级到 MBIM Auth AKA", "err", err)
 		return p.auth.CalculateAKA(rand16, autn16)
 	}
-	return swusim.AKAResult{}, err
+	return res, err
 }
 
 // isUICCChannelOpenError reports whether err indicates the UICC channel could
@@ -96,7 +99,7 @@ func BuildAKAProvider(w AKAProviderWorker) swusim.AKAProvider {
 	}
 	if strings.EqualFold(strings.TrimSpace(w.BackendMode()), backend.BackendMBIM) {
 		caps, _ := w.MBIMCapability()
-		
+
 		var mbimAuth swusim.AKAProvider
 		if caps != nil && caps.AuthAKAUsable() {
 			if provider, ok := w.MBIMAKAProvider(); ok && provider != nil {

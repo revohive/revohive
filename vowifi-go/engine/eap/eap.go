@@ -47,6 +47,8 @@ const (
 	AttrKDFInput        byte = 23
 	AttrKDF             byte = 24
 	AttrCheckcode       byte = 134
+	AttrResultInd       byte = 135
+	AttrBidding         byte = 136
 )
 
 var (
@@ -225,6 +227,23 @@ func ATIdentity(identity string) Attribute {
 
 func ATMACPlaceholder() Attribute {
 	return AttributeWithReserved(AttrMAC, make([]byte, 16))
+}
+
+// ATCheckcode carries the SIM/AKA identity-exchange transcript digest.  The
+// first two bytes of the attribute value are reserved, just like AT_MAC.
+func ATCheckcode(checkcode []byte) Attribute {
+	return AttributeWithReserved(AttrCheckcode, checkcode)
+}
+
+// ATResultInd acknowledges a peer's request for a protected result indication.
+func ATResultInd() Attribute {
+	return AttributeWithReserved(AttrResultInd, nil)
+}
+
+func ATNotification(code uint16) Attribute {
+	v := make([]byte, 2)
+	binary.BigEndian.PutUint16(v, code)
+	return NewAttribute(AttrNotification, v)
 }
 
 func ATAUTS(auts []byte) Attribute {

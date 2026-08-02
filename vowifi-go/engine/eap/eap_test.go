@@ -43,6 +43,24 @@ func TestParseAttributes(t *testing.T) {
 	}
 }
 
+func TestOptionalAKAAttributesUseReservedPrefix(t *testing.T) {
+	checkcode := bytes.Repeat([]byte{0xAB}, 20)
+	data := AppendAttributes(ATCheckcode(checkcode), ATResultInd(), ATNotification(32768))
+	attrs, err := ParseAttributes(data)
+	if err != nil {
+		t.Fatalf("ParseAttributes: %v", err)
+	}
+	if got := attrs[AttrCheckcode]; got == nil || len(got.Value) < 2 || !bytes.Equal(got.Value[2:], checkcode) {
+		t.Fatalf("AT_CHECKCODE = %#v", got)
+	}
+	if got := attrs[AttrResultInd]; got == nil || len(got.Value) != 2 || !bytes.Equal(got.Value, []byte{0, 0}) {
+		t.Fatalf("AT_RESULT_IND = %#v", got)
+	}
+	if got := attrs[AttrNotification]; got == nil || !bytes.Equal(got.Value, []byte{0x80, 0x00}) {
+		t.Fatalf("AT_NOTIFICATION = %#v", got)
+	}
+}
+
 func TestBuildSignedEAPResponseAndVerify(t *testing.T) {
 	attrs := AppendAttributes(ATRES([]byte{1, 2, 3, 4}), ATMACPlaceholder())
 	kAut := bytes.Repeat([]byte{0x22}, 16)

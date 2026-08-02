@@ -58,6 +58,7 @@ func TestStartConnectsSWUAndMarksTunnelReady(t *testing.T) {
 		Profile: identity.Profile{IMSI: "001010123456789", MCC: "001", MNC: "01"},
 		EffectiveCarrier: carrier.EffectiveCarrierConfig{
 			IPStack:               "ipv4",
+			AKAChallengeMode:      "recompute",
 			IKEProposals:          []string{"aes128-sha1-prfsha1-modp1024"},
 			ESPProposals:          []string{"aes256-sha256-prfsha256-modp2048"},
 			DPDIntervalSeconds:    42,
@@ -89,6 +90,9 @@ func TestStartConnectsSWUAndMarksTunnelReady(t *testing.T) {
 	}
 	if gotCfg.IPStack != "ipv4" || len(gotCfg.IKEProposals) != 1 || gotCfg.IKEProposals[0] != "aes128-sha1-prfsha1-modp1024" {
 		t.Fatalf("carrier config not propagated: %#v", gotCfg)
+	}
+	if gotCfg.AKAChallengeMode != "recompute" {
+		t.Fatalf("AKAChallengeMode = %q, want recompute", gotCfg.AKAChallengeMode)
 	}
 	if gotCfg.DPDIntervalSeconds != 42 || gotCfg.NATKeepaliveSeconds != 20 || gotCfg.ReauthIntervalSeconds != 180 {
 		t.Fatalf("timer config not propagated: DPD=%d NAT=%d Reauth=%d", gotCfg.DPDIntervalSeconds, gotCfg.NATKeepaliveSeconds, gotCfg.ReauthIntervalSeconds)

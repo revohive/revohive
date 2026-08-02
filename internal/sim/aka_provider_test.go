@@ -140,6 +140,32 @@ func TestATAKAProviderUSIMUsesResolvedFullAID(t *testing.T) {
 	}
 }
 
+func TestATAKAProviderUSIMPropagatesSyncFailureWithoutLeRetry(t *testing.T) {
+	wantAUTS := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E}
+	modem := &akaProviderModemFake{
+		resolvedAID:   "A0000000871002FF44FF128900000100",
+		resolveSource: "qmi_card_status",
+		logicalResponses: []string{
+			"DC0E0102030405060708090A0B0C0D0E9000",
+		},
+	}
+	provider := NewATAKAProvider(modem)
+
+	got, err := provider.CalculateAKAWithPreference(bytes16(0x10), bytes16(0x20), AKAAppPreferenceUSIM)
+	if !errors.Is(err, swusim.ErrSyncFailure) {
+		t.Fatalf("CalculateAKAWithPreference() error = %v, want ErrSyncFailure", err)
+	}
+	if !reflect.DeepEqual(got.AUTS, wantAUTS) {
+		t.Fatalf("AUTS = % X, want % X", got.AUTS, wantAUTS)
+	}
+	if len(modem.logicalCalls) != 1 {
+		t.Fatalf("logicalCalls = %d, want one APDU without Le retry", len(modem.logicalCalls))
+	}
+	if !reflect.DeepEqual(modem.logicalClosed, []int{1}) {
+		t.Fatalf("logicalClosed = %#v, want channel 1 closed", modem.logicalClosed)
+	}
+}
+
 func TestATAKAProviderUSIMOpenFailureDoesNotTryStaticFallbackAID(t *testing.T) {
 	modem := &akaProviderModemFake{
 		resolvedAID:   "A0000000871002FF44FF128900000100",

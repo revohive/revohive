@@ -2,6 +2,7 @@ package sim
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -109,8 +110,11 @@ func (d *ATAKAProvider) CalculateAKAWithPreference(rand16, autn16 []byte, prefer
 	if pref == AKAAppPreferenceUSIM {
 		res, err := d.calculateAKAOnUSIM(rand16, autn16)
 		if err != nil {
+			if errors.Is(err, swusim.ErrSyncFailure) {
+				return res, err
+			}
 			logger.Error("AKA 计算失败：USIM 模式失败", d.withDevice("err", err)...)
-			return AKAResult{}, err
+			return res, err
 		}
 		d.recordAKAProfile("USIM", pref, false)
 		logger.Debug("AKA 路径画像", d.withDevice("selected_app", "USIM", "preference", pref, "fallback", false)...)
@@ -128,15 +132,18 @@ func (d *ATAKAProvider) CalculateAKAWithPreference(rand16, autn16 []byte, prefer
 			)...)
 		return res, nil
 	} else {
+		if errors.Is(err, swusim.ErrSyncFailure) {
+			return res, err
+		}
 		if pref == AKAAppPreferenceISIMStrict {
-			return AKAResult{}, err
+			return res, err
 		}
 		logger.Warn("ISIM 逻辑通道 AKA 失败，回退 USIM 逻辑通道", d.withDevice("err", err)...)
 	}
 
 	res, err := d.calculateAKAOnUSIM(rand16, autn16)
 	if err != nil {
-		return AKAResult{}, err
+		return res, err
 	}
 	d.recordAKAProfile("USIM", pref, true)
 	logger.Debug("AKA 路径画像", d.withDevice("selected_app", "USIM", "preference", pref, "fallback", true)...)
@@ -232,6 +239,9 @@ func (d *ATAKAProvider) calculateAKAOnUSIM(rand16, autn16 []byte) (AKAResult, er
 		logger.Debug("AKA 使用的 SIM 应用", d.withDevice("app", "USIM", "channel", ch)...)
 		return res, nil
 	}
+	if errors.Is(err, swusim.ErrSyncFailure) {
+		return res, err
+	}
 	logger.Warn("USIM 逻辑通道首选 APDU 失败，尝试带 Le 变体", d.withDevice("err", err)...)
 
 	apdu2, err2 := BuildUSIMAuthAPDU(rand16, autn16, true)
@@ -242,6 +252,9 @@ func (d *ATAKAProvider) calculateAKAOnUSIM(rand16, autn16 []byte) (AKAResult, er
 	if err2 == nil {
 		logger.Debug("AKA 使用的 SIM 应用", d.withDevice("app", "USIM", "channel", ch)...)
 		return res2, nil
+	}
+	if errors.Is(err2, swusim.ErrSyncFailure) {
+		return res2, err2
 	}
 	return AKAResult{}, fmt.Errorf("USIM 逻辑通道 AKA 失败: first=%v second=%v", err, err2)
 }
@@ -271,6 +284,9 @@ func (d *ATAKAProvider) calculateAKAOnISIMLogicalChannel(rand16, autn16 []byte) 
 	if err == nil {
 		return res, nil
 	}
+	if errors.Is(err, swusim.ErrSyncFailure) {
+		return res, err
+	}
 	logger.Warn("ISIM 逻辑通道首选 APDU 失败，尝试带 Le 变体", d.withDevice("err", err)...)
 
 	apdu2, err2 := BuildUSIMAuthAPDU(rand16, autn16, true)
@@ -280,6 +296,9 @@ func (d *ATAKAProvider) calculateAKAOnISIMLogicalChannel(rand16, autn16 []byte) 
 	res2, err2 := d.sendLogicalAuth(ch, apdu2)
 	if err2 == nil {
 		return res2, nil
+	}
+	if errors.Is(err2, swusim.ErrSyncFailure) {
+		return res2, err2
 	}
 	return AKAResult{}, fmt.Errorf("ISIM 逻辑通道 AKA 失败: first=%v second=%v", err, err2)
 }

@@ -583,6 +583,7 @@ func buildSWUConfig(req StartRequest) (*swu.Config, error) {
 		IKEProposals:          ikeProposals,
 		ESPProposals:          espProposals,
 		IPStack:               carrierCfg.IPStack,
+		AKAChallengeMode:      carrierCfg.AKAChallengeMode,
 		AllowEncryption:       true,
 		AKAProvider:           akaProvider,
 		DataplaneMode:         req.Dataplane.Mode,

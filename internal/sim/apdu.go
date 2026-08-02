@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/iniwex5/vohive/pkg/logger"
+	swusim "github.com/iniwex5/vowifi-go/engine/sim"
 )
 
 // BuildUSIMAuthAPDU 构造 USIM AKA 鉴权 APDU（RAND/AUTN），用于逻辑通道下发。
@@ -90,7 +91,7 @@ func ParseUSIMAuthResponse(deviceID string, resp []byte) (AKAResult, error) {
 			"device", deviceID,
 			"auts_len", len(auts),
 			"auts", maskHexBytes(auts))
-		return AKAResult{AUTS: auts}, nil
+		return AKAResult{AUTS: auts}, swusim.ErrSyncFailure
 
 	case 0xDD:
 		return AKAResult{}, errors.New("AKA MAC 校验失败")

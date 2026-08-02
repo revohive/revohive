@@ -3,6 +3,7 @@ package swu
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -2204,6 +2205,116 @@ func TestHandleEAPAKAChallenge(t *testing.T) {
 	}
 }
 
+func TestHandleEAPAKAChallengeAnswersOptionalCheckcodeAndResultInd(t *testing.T) {
+	randBytes := bytes.Repeat([]byte{0x10}, 16)
+	autnBytes := bytes.Repeat([]byte{0x20}, 16)
+	akaResult := sim.AKAResult{
+		RES: bytes.Repeat([]byte{0x30}, 8),
+		CK:  bytes.Repeat([]byte{0x40}, 16),
+		IK:  bytes.Repeat([]byte{0x50}, 16),
+	}
+	identity := "0001010123456789@nai.epc.mnc001.mcc001.3gppnetwork.org"
+	keys := eap.DeriveAKAKeys(identity, akaResult.IK, akaResult.CK)
+	s := NewSession(&Config{Identity: identity, AKAProvider: fakeAKAProvider{result: akaResult}}, nil)
+
+	identityReq := (&eap.EAPPacket{
+		Code:       eap.CodeRequest,
+		Identifier: 7,
+		Type:       eap.TypeAKA,
+		Subtype:    eap.SubtypeAKAIdentity,
+		Data:       eap.AppendAttributes(eap.NewAttribute(eap.AttrAnyIDReq, nil)),
+	}).Encode()
+	identityResp, err := s.handleEAP(identityReq)
+	if err != nil {
+		t.Fatalf("identity handleEAP: %v", err)
+	}
+	h := sha1.New()
+	_, _ = h.Write(identityReq)
+	_, _ = h.Write(identityResp)
+	wantCheckcode := h.Sum(nil)
+
+	challenge := signedAKAChallengeRequestWithAttrs(t, 9, keys.KAut,
+		eap.AttributeWithReserved(eap.AttrRAND, randBytes),
+		eap.AttributeWithReserved(eap.AttrAUTN, autnBytes),
+		eap.ATCheckcode(bytes.Repeat([]byte{0xA5}, sha1.Size)),
+		eap.ATResultInd(),
+	)
+	respBytes, err := s.handleEAP(challenge)
+	if err != nil {
+		t.Fatalf("challenge handleEAP: %v", err)
+	}
+	if err := eap.VerifyATMAC(respBytes, eap.TypeAKA, keys.KAut); err != nil {
+		t.Fatalf("VerifyATMAC response: %v", err)
+	}
+	resp, err := eap.Parse(respBytes)
+	if err != nil {
+		t.Fatalf("Parse response: %v", err)
+	}
+	attrs, err := eap.ParseAttributes(resp.Data)
+	if err != nil {
+		t.Fatalf("ParseAttributes response: %v", err)
+	}
+	checkcode := attrs[eap.AttrCheckcode]
+	if checkcode == nil || len(checkcode.Value) < 2 || !bytes.Equal(checkcode.Value[2:], wantCheckcode) {
+		t.Fatalf("AT_CHECKCODE = %#v, want digest %x", checkcode, wantCheckcode)
+	}
+	if attrs[eap.AttrResultInd] == nil {
+		t.Fatal("AT_RESULT_IND missing from challenge response")
+	}
+}
+
+func TestHandleEAPAKAChallengeOmitModeDropsOptionalMetaAttrs(t *testing.T) {
+	akaResult := sim.AKAResult{
+		RES: bytes.Repeat([]byte{0x30}, 8),
+		CK:  bytes.Repeat([]byte{0x40}, 16),
+		IK:  bytes.Repeat([]byte{0x50}, 16),
+	}
+	identity := "0001010123456789@nai.epc.mnc001.mcc001.3gppnetwork.org"
+	keys := eap.DeriveAKAKeys(identity, akaResult.IK, akaResult.CK)
+	s := NewSession(&Config{
+		Identity:         identity,
+		AKAProvider:      fakeAKAProvider{result: akaResult},
+		AKAChallengeMode: "omit",
+	}, nil)
+	challenge := signedAKAChallengeRequestWithAttrs(t, 9, keys.KAut,
+		eap.AttributeWithReserved(eap.AttrRAND, bytes.Repeat([]byte{0x10}, 16)),
+		eap.AttributeWithReserved(eap.AttrAUTN, bytes.Repeat([]byte{0x20}, 16)),
+		eap.ATCheckcode(bytes.Repeat([]byte{0xA5}, sha1.Size)),
+		eap.ATResultInd(),
+	)
+	respBytes, err := s.handleEAP(challenge)
+	if err != nil {
+		t.Fatalf("handleEAP: %v", err)
+	}
+	resp, _ := eap.Parse(respBytes)
+	attrs, _ := eap.ParseAttributes(resp.Data)
+	if attrs[eap.AttrCheckcode] != nil || attrs[eap.AttrResultInd] != nil {
+		t.Fatalf("omit response unexpectedly contains optional attrs: %#v", attrs)
+	}
+}
+
+func TestHandleEAPAKANotificationBuildsEmptyAcknowledgement(t *testing.T) {
+	s := NewSession(&Config{}, nil)
+	req := (&eap.EAPPacket{
+		Code:       eap.CodeRequest,
+		Identifier: 12,
+		Type:       eap.TypeAKA,
+		Subtype:    eap.SubtypeAKANotification,
+		Data:       eap.AppendAttributes(eap.ATNotification(32768)),
+	}).Encode()
+	got, err := s.handleEAP(req)
+	if err != nil {
+		t.Fatalf("handleEAP: %v", err)
+	}
+	resp, err := eap.Parse(got)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if resp.Code != eap.CodeResponse || resp.Identifier != 12 || resp.Subtype != eap.SubtypeAKANotification || len(resp.Data) != 0 {
+		t.Fatalf("notification response = %#v", resp)
+	}
+}
+
 func TestHandleEAPAKAChallengeSyncFailure(t *testing.T) {
 	reqBytes := unsignedAKAChallengeRequest(bytes.Repeat([]byte{0x10}, 16), bytes.Repeat([]byte{0x20}, 16))
 	s := NewSession(&Config{
@@ -2978,16 +3089,21 @@ func (tr *scriptedIKETransport) enqueueEncryptedIKEAuth(messageID uint32, payloa
 
 func signedAKAChallengeRequest(t *testing.T, identifier byte, randBytes, autnBytes, kAut []byte) []byte {
 	t.Helper()
+	return signedAKAChallengeRequestWithAttrs(t, identifier, kAut,
+		eap.AttributeWithReserved(eap.AttrRAND, randBytes),
+		eap.AttributeWithReserved(eap.AttrAUTN, autnBytes),
+	)
+}
+
+func signedAKAChallengeRequestWithAttrs(t *testing.T, identifier byte, kAut []byte, attrs ...eap.Attribute) []byte {
+	t.Helper()
+	attrs = append(attrs, eap.ATMACPlaceholder())
 	req := (&eap.EAPPacket{
 		Code:       eap.CodeRequest,
 		Identifier: identifier,
 		Type:       eap.TypeAKA,
 		Subtype:    eap.SubtypeAKAChallenge,
-		Data: eap.AppendAttributes(
-			eap.AttributeWithReserved(eap.AttrRAND, randBytes),
-			eap.AttributeWithReserved(eap.AttrAUTN, autnBytes),
-			eap.ATMACPlaceholder(),
-		),
+		Data:       eap.AppendAttributes(attrs...),
 	}).Encode()
 	mac, err := eap.CalculateATMAC(req, eap.TypeAKA, kAut)
 	if err != nil {

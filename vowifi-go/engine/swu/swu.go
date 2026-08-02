@@ -113,19 +113,23 @@ type Session struct {
 	eapKeys          eap.Keys
 	eapKeySet        bool
 	eapIdentity      string
-	established      bool
-	nextMessageID    uint32
-	natCancel        context.CancelFunc
-	dpdCancel        context.CancelFunc
-	childRekeyCancel context.CancelFunc
-	ikeRekeyCancel   context.CancelFunc
-	reauthCancel     context.CancelFunc
-	reauthTrigger    chan struct{}
-	rekeyMu          sync.Mutex
-	reauthMu         sync.Mutex
-	lastRekeyTime    time.Time
-	lastIKERekeyTime time.Time
-	authLifetime     int
+	// akaIdentityTranscript is the ordered EAP-AKA/Identity request+response
+	// transcript used to answer an optional AT_CHECKCODE challenge.  The closed
+	// implementation keeps this transcript separately from general EAP tracing.
+	akaIdentityTranscript [][]byte
+	established           bool
+	nextMessageID         uint32
+	natCancel             context.CancelFunc
+	dpdCancel             context.CancelFunc
+	childRekeyCancel      context.CancelFunc
+	ikeRekeyCancel        context.CancelFunc
+	reauthCancel          context.CancelFunc
+	reauthTrigger         chan struct{}
+	rekeyMu               sync.Mutex
+	reauthMu              sync.Mutex
+	lastRekeyTime         time.Time
+	lastIKERekeyTime      time.Time
+	authLifetime          int
 	// IKE control plane (binary connectOnce 0x1322660 / ikeDispatchLoop
 	// 0x130d400). The dispatcher is the single resident reader of the IKE
 	// transport; all outgoing encrypted IKE goes through taskMgr, which gives
@@ -189,6 +193,7 @@ type Config struct {
 	ESPProposals                []string
 	IPStack                     string
 	AlgorithmPolicy             string
+	AKAChallengeMode            string
 	AllowEncryption             bool
 	FastReauthID                string
 	FastReauthMK                []byte
@@ -433,10 +438,41 @@ func (s *Session) Connect(ctx context.Context, transport IKETransport) error {
 // through sendEncryptedWithRetry/awaitReply, so retransmission (G1) and response
 // routing by the dispatcher (G2/G3) apply to the handshake too.
 func (s *Session) handshake(ctx context.Context) error {
+	initStartedAt := time.Now()
 	if err := s.runIKESAInitExchange(ctx); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("IKE SA_INIT 阶段失败",
+				s.swuLogFields(
+					zap.Int64("elapsed_ms", time.Since(initStartedAt).Milliseconds()),
+					zap.Error(err),
+				)...,
+			)
+		}
 		return err
 	}
-	return s.runIKEAuthLoop(ctx)
+	if s.logger != nil {
+		s.logger.Info("IKE SA_INIT 阶段完成",
+			s.swuLogFields(zap.Int64("elapsed_ms", time.Since(initStartedAt).Milliseconds()))...,
+		)
+	}
+	authStartedAt := time.Now()
+	if err := s.runIKEAuthLoop(ctx); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("IKE_AUTH/EAP 阶段失败",
+				s.swuLogFields(
+					zap.Int64("elapsed_ms", time.Since(authStartedAt).Milliseconds()),
+					zap.Error(err),
+				)...,
+			)
+		}
+		return err
+	}
+	if s.logger != nil {
+		s.logger.Info("IKE_AUTH/EAP 阶段完成",
+			s.swuLogFields(zap.Int64("elapsed_ms", time.Since(authStartedAt).Milliseconds()))...,
+		)
+	}
+	return nil
 }
 
 // connectOnce is the single lifecycle entry shared by the initial ConnectUDP and
@@ -3220,6 +3256,11 @@ func (s *Session) buildIKEAuthEAPPayloads(packet *ikev2.IKEPacket) ([]ikev2.Payl
 		return s.buildIKEAuthFinalPayloads()
 	}
 	if eapPacket.Code == eap.CodeFailure {
+		if s.logger != nil {
+			s.logger.Warn("收到 EAP Failure",
+				s.swuLogFields(zap.Uint8("eap_identifier", eapPacket.Identifier))...,
+			)
+		}
 		return nil, errors.New("IKE_AUTH EAP authentication failed")
 	}
 	if eapPacket.Code != eap.CodeRequest {
@@ -3295,6 +3336,8 @@ func (s *Session) handleEAPPacket(packet *eap.EAPPacket) ([]byte, error) {
 		return s.handleEAPAKAIdentity(packet)
 	case eap.SubtypeAKAChallenge:
 		return s.handleEAPAKAChallenge(packet)
+	case eap.SubtypeAKANotification:
+		return s.handleEAPAKANotification(packet)
 	default:
 		return nil, fmt.Errorf("unsupported EAP-AKA subtype %d", packet.Subtype)
 	}
@@ -3306,13 +3349,15 @@ func (s *Session) handleEAPAKAIdentity(packet *eap.EAPPacket) ([]byte, error) {
 		return nil, errors.New("EAP identity unavailable")
 	}
 	attrs := eap.AppendAttributes(eap.ATIdentity(identity))
-	return (&eap.EAPPacket{
+	response := (&eap.EAPPacket{
 		Code:       eap.CodeResponse,
 		Identifier: packet.Identifier,
 		Type:       eap.TypeAKA,
 		Subtype:    eap.SubtypeAKAIdentity,
 		Data:       attrs,
-	}).Encode(), nil
+	}).Encode()
+	s.rememberAKAIdentityExchange(packet.Encode(), response)
+	return response, nil
 }
 
 func (s *Session) handleEAPAKAChallenge(packet *eap.EAPPacket) ([]byte, error) {
@@ -3320,7 +3365,7 @@ func (s *Session) handleEAPAKAChallenge(packet *eap.EAPPacket) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.logEAPAKAChallenge(attrs)
+	s.logEAPAKAChallenge(packet.Identifier, attrs)
 	randBytes, err := akaAttribute16(attrs, eap.AttrRAND)
 	if err != nil {
 		return nil, err
@@ -3333,8 +3378,23 @@ func (s *Session) handleEAPAKAChallenge(packet *eap.EAPPacket) ([]byte, error) {
 	if provider == nil {
 		return nil, errors.New("AKA provider unavailable")
 	}
+	akaStartedAt := time.Now()
 	akaResult, akaErr := provider.CalculateAKA(randBytes, autnBytes)
-	if errors.Is(akaErr, sim.ErrSyncFailure) && len(akaResult.AUTS) > 0 {
+	akaElapsed := time.Since(akaStartedAt)
+	// Some legacy providers returned AUTS with a nil error.  Accept that shape as
+	// a synchronization failure too, while the host adapters now consistently
+	// return sim.ErrSyncFailure.
+	if len(akaResult.AUTS) > 0 && (errors.Is(akaErr, sim.ErrSyncFailure) ||
+		(len(akaResult.RES) == 0 && len(akaResult.CK) == 0 && len(akaResult.IK) == 0)) {
+		if s.logger != nil {
+			s.logger.Warn("EAP-AKA SIM 序列号不同步，发送 AT_AUTS",
+				s.swuLogFields(
+					zap.Uint8("eap_identifier", packet.Identifier),
+					zap.Int("auts_len", len(akaResult.AUTS)),
+					zap.Int64("sim_aka_elapsed_ms", akaElapsed.Milliseconds()),
+				)...,
+			)
+		}
 		return eap.BuildSyncFailureResponse(eap.TypeAKA, packet.Identifier, akaResult.AUTS), nil
 	}
 	if akaErr != nil {
@@ -3348,10 +3408,11 @@ func (s *Session) handleEAPAKAChallenge(packet *eap.EAPPacket) ([]byte, error) {
 		return nil, errors.New("EAP key identity unavailable")
 	}
 	keys := eap.DeriveAKAKeys(identity, akaResult.IK, akaResult.CK)
-	if _, ok := attrs[eap.AttrMAC]; ok {
-		if err := eap.VerifyATMAC(packet.Encode(), eap.TypeAKA, keys.KAut); err != nil {
-			return nil, err
-		}
+	if _, ok := attrs[eap.AttrMAC]; !ok {
+		return nil, eap.ErrATMACMissing
+	}
+	if err := eap.VerifyATMAC(packet.Encode(), eap.TypeAKA, keys.KAut); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	s.eapKeys = cloneEAPKeys(keys)
@@ -3360,7 +3421,172 @@ func (s *Session) handleEAPAKAChallenge(packet *eap.EAPPacket) ([]byte, error) {
 	s.mu.Unlock()
 
 	responseAttrs := eap.AppendAttributes(eap.ATRES(akaResult.RES), eap.ATMACPlaceholder())
-	return eap.BuildSignedEAPResponse(eap.TypeAKA, packet.Identifier, eap.SubtypeAKAChallenge, responseAttrs, keys.KAut)
+	responseAttrs, responseHasCheckcode, responseHasResultInd := s.appendAKAChallengeMetaAttrs(responseAttrs, attrs)
+	response, err := eap.BuildSignedEAPResponse(eap.TypeAKA, packet.Identifier, eap.SubtypeAKAChallenge, responseAttrs, keys.KAut)
+	if err != nil {
+		return nil, err
+	}
+	// Catch an internal response-layout regression before putting an invalid RES
+	// response on the wire.  This mirrors the binary's MAC self-check path.
+	if err := eap.VerifyATMAC(response, eap.TypeAKA, keys.KAut); err != nil {
+		return nil, fmt.Errorf("self-check EAP-AKA response: %w", err)
+	}
+	if s.logger != nil {
+		s.logger.Info("EAP-AKA Challenge 响应已生成",
+			s.swuLogFields(
+				zap.Uint8("eap_identifier", packet.Identifier),
+				zap.Int("res_len", len(akaResult.RES)),
+				zap.Int64("sim_aka_elapsed_ms", akaElapsed.Milliseconds()),
+				zap.String("aka_challenge_mode", s.configuredAKAChallengeMode()),
+				zap.Bool("response_has_at_checkcode", responseHasCheckcode),
+				zap.Bool("response_has_at_result_ind", responseHasResultInd),
+			)...,
+		)
+	}
+	return response, nil
+}
+
+const (
+	akaChallengeModeMinimal   = "minimal"
+	akaChallengeModeCheckcode = "checkcode"
+	akaChallengeModeRecompute = "recompute"
+	akaChallengeModeOmit      = "omit"
+)
+
+// normalizeAKAChallengeMode preserves the aliases accepted by the reference
+// implementation.  Empty configuration intentionally means "minimal": only
+// answer AT_CHECKCODE when the peer supplied a non-empty value.
+func normalizeAKAChallengeMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "minimal":
+		return akaChallengeModeMinimal
+	case "echo", "checkcode":
+		return akaChallengeModeCheckcode
+	case "recalc", "recompute":
+		return akaChallengeModeRecompute
+	case "off", "none", "omit", "no_check", "no_checkcode":
+		return akaChallengeModeOmit
+	default:
+		return strings.ToLower(strings.TrimSpace(mode))
+	}
+}
+
+func (s *Session) appendAKAChallengeMetaAttrs(response []byte, challenge map[byte]*eap.Attribute) ([]byte, bool, bool) {
+	mode := s.configuredAKAChallengeMode()
+	checkcodeAttr, hasCheckcode := challenge[eap.AttrCheckcode]
+	hasCheckcodeValue := hasCheckcode && checkcodeAttr != nil && len(checkcodeAttr.Value) > 2
+	metaEnabled := mode == akaChallengeModeCheckcode || mode == akaChallengeModeRecompute ||
+		(mode == akaChallengeModeMinimal && hasCheckcodeValue)
+	if !metaEnabled {
+		return response, false, false
+	}
+	resultInd := false
+	if _, ok := challenge[eap.AttrResultInd]; ok {
+		response = append(response, eap.ATResultInd().Encode()...)
+		resultInd = true
+	}
+
+	var checkcode []byte
+	switch mode {
+	case akaChallengeModeMinimal:
+		// The binary's minimal path only engages when the peer supplied an actual
+		// checkcode after the two reserved bytes.
+		if hasCheckcodeValue {
+			checkcode = s.calculateAKACheckcode()
+		}
+	case akaChallengeModeCheckcode:
+		// "checkcode" (and its "echo" alias) preserves the peer value byte for
+		// byte, including the two reserved bytes.
+		if hasCheckcodeValue {
+			response = append(response, eap.NewAttribute(eap.AttrCheckcode, checkcodeAttr.Value).Encode()...)
+			return response, true, resultInd
+		}
+	case akaChallengeModeRecompute:
+		if hasCheckcode {
+			checkcode = s.calculateAKACheckcode()
+		}
+	default:
+		// Unknown values are deliberately conservative and add no checkcode.
+	}
+	if len(checkcode) > 0 {
+		response = append(response, eap.ATCheckcode(checkcode).Encode()...)
+		return response, true, resultInd
+	}
+	return response, false, resultInd
+}
+
+func (s *Session) configuredAKAChallengeMode() string {
+	if s == nil || s.cfg == nil {
+		return akaChallengeModeMinimal
+	}
+	return normalizeAKAChallengeMode(s.cfg.AKAChallengeMode)
+}
+
+func (s *Session) rememberAKAIdentityExchange(request, response []byte) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.akaIdentityTranscript = append(s.akaIdentityTranscript, clone(request), clone(response))
+	s.mu.Unlock()
+}
+
+func (s *Session) calculateAKACheckcode() []byte {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	transcript := make([][]byte, len(s.akaIdentityTranscript))
+	for i := range s.akaIdentityTranscript {
+		transcript[i] = clone(s.akaIdentityTranscript[i])
+	}
+	s.mu.RUnlock()
+	h := sha1.New()
+	for _, packet := range transcript {
+		_, _ = h.Write(packet)
+	}
+	return h.Sum(nil)
+}
+
+func (s *Session) handleEAPAKANotification(packet *eap.EAPPacket) ([]byte, error) {
+	attrs, err := eap.ParseAttributes(packet.Data)
+	if err != nil {
+		return nil, err
+	}
+	notification := attrs[eap.AttrNotification]
+	if notification == nil || len(notification.Value) < 2 {
+		return nil, errors.New("EAP-AKA AT_NOTIFICATION missing or short")
+	}
+	code := binary.BigEndian.Uint16(notification.Value[:2])
+	if macAttr := attrs[eap.AttrMAC]; macAttr != nil {
+		s.mu.RLock()
+		keys := cloneEAPKeys(s.eapKeys)
+		keySet := s.eapKeySet
+		s.mu.RUnlock()
+		if !keySet {
+			return nil, errors.New("EAP-AKA notification received before key establishment")
+		}
+		if err := eap.VerifyATMAC(packet.Encode(), eap.TypeAKA, keys.KAut); err != nil {
+			return nil, err
+		}
+	}
+	if s.logger != nil {
+		s.logger.Info("收到 EAP-AKA Notification",
+			s.swuLogFields(
+				zap.Uint8("eap_identifier", packet.Identifier),
+				zap.Uint16("notification_code", code),
+				zap.String("meaning", eap.NotificationCodeToString(code)),
+			)...,
+		)
+	}
+	// The reference client acknowledges AKA/Notification with an empty subtype
+	// payload; the following EAP-Success/EAP-Failure carries the final result.
+	return (&eap.EAPPacket{
+		Code:       eap.CodeResponse,
+		Identifier: packet.Identifier,
+		Type:       eap.TypeAKA,
+		Subtype:    eap.SubtypeAKANotification,
+	}).Encode(), nil
 }
 
 func (s *Session) currentAKAProvider() sim.AKAProvider {
@@ -4248,6 +4474,7 @@ func (s *Session) resetForReauthentication() {
 	s.eapKeys = eap.Keys{}
 	s.eapKeySet = false
 	s.eapIdentity = ""
+	s.akaIdentityTranscript = nil
 	s.established = false
 	s.nextMessageID = 0
 	s.lastRekeyTime = time.Time{}
@@ -4723,8 +4950,6 @@ func (s *Session) applySelectedIKEProposal(sa *ikev2.EncryptedPayloadSA) error {
 	return nil
 }
 
-const eapAttrBidding byte = 136
-
 func (s *Session) swuLogFields(fields ...zap.Field) []zap.Field {
 	out := make([]zap.Field, 0, len(fields)+2)
 	if s != nil && s.cfg != nil {
@@ -4777,13 +5002,19 @@ func (s *Session) logSelectedIKEProposal(proposal ikev2.Proposal) {
 	)
 }
 
-func (s *Session) logEAPAKAChallenge(attrs map[byte]*eap.Attribute) {
+func (s *Session) logEAPAKAChallenge(identifier byte, attrs map[byte]*eap.Attribute) {
 	if s == nil || s.logger == nil {
 		return
 	}
-	fields := s.swuLogFields()
+	_, hasCheckcode := attrs[eap.AttrCheckcode]
+	_, hasResultInd := attrs[eap.AttrResultInd]
+	_, hasBidding := attrs[eap.AttrBidding]
+	fields := s.swuLogFields(
+		zap.Uint8("eap_identifier", identifier),
+		zap.Bool("has_at_checkcode", hasCheckcode),
+		zap.Bool("has_at_result_ind", hasResultInd),
+	)
 	s.logger.Info("收到 EAP-AKA Challenge (4G 模式)", fields...)
-	_, hasBidding := attrs[eapAttrBidding]
 	s.logger.Info("EAP 方法协商结果",
 		s.swuLogFields(
 			zap.String("server_selected_eap_method", "aka"),
