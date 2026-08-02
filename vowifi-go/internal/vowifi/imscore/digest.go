@@ -150,6 +150,29 @@ func buildAuthorizationAKAv1MD5(username, realm, nonce, uri, response, algorithm
 		username, realm, nonce, uri, response, algorithm, qop, strings.TrimSpace(nc), strings.TrimSpace(cnonce))
 }
 
+// buildBootstrapAuthorizationAKAv1MD5 builds the Authorization header carried on
+// the initial (unauthenticated) REGISTER. IMS AKA (RFC 3310 / 3GPP TS 24.229)
+// requires the first REGISTER to advertise the private identity (IMPI) via a
+// digest with empty response and empty nonce so the S-CSCF can locate the
+// subscriber and issue the 401 challenge. Omitting it makes the network reject
+// the request with 403 Forbidden instead of challenging.
+//
+// The field order and the presence of the algorithm token mirror the reference
+// client exactly (binary rodata 0x25b7bd2 / 0x25b62a3):
+//   - withAlgorithm=true:  Digest uri="…",username="…",algorithm=AKAv1-MD5,response="",realm="…",nonce=""
+//   - withAlgorithm=false: Digest uri="…",username="…",response="",realm="…",nonce=""
+func buildBootstrapAuthorizationAKAv1MD5(uri, username, realm string, withAlgorithm bool) string {
+	uri = strings.TrimSpace(uri)
+	username = strings.TrimSpace(username)
+	realm = strings.TrimSpace(realm)
+	if withAlgorithm {
+		return fmt.Sprintf(`Digest uri="%s",username="%s",algorithm=AKAv1-MD5,response="",realm="%s",nonce=""`,
+			uri, username, realm)
+	}
+	return fmt.Sprintf(`Digest uri="%s",username="%s",response="",realm="%s",nonce=""`,
+		uri, username, realm)
+}
+
 func buildAUTSAuthorizationAKAv1MD5(username, realm, nonce, uri string, auts []byte, algorithm string) string {
 	algorithm = strings.TrimSpace(algorithm)
 	if algorithm == "" {

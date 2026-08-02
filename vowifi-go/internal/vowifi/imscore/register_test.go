@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -34,6 +35,14 @@ type fakeSIPTransport struct {
 	securityInstalled func() bool
 	authBeforeInstall bool
 	requests          []*sip.Request
+}
+
+type errorSIPTransport struct {
+	err error
+}
+
+func (t errorSIPTransport) Do(context.Context, *sip.Request) (*sip.Response, error) {
+	return nil, t.err
 }
 
 func (f *fakeSIPTransport) Do(_ context.Context, req *sip.Request) (*sip.Response, error) {
@@ -156,7 +165,7 @@ func TestServiceRegisterCompletesAKAChallenge(t *testing.T) {
 	if fields["qop"] != "auth" || fields["nc"] != "00000001" || fields["cnonce"] == "" || len(fields["response"]) != 32 {
 		t.Fatalf("authorization qop fields=%v", fields)
 	}
-	if !strings.Contains(tx.requests[1].String(), "+sip.instance=<urn:gsma:imei:35693803-123456-1>") {
+	if !strings.Contains(tx.requests[1].String(), `+sip.instance="<urn:gsma:imei:35693803-123456-1>"`) {
 		t.Fatalf("REGISTER missing sip.instance:\n%s", tx.requests[1].String())
 	}
 	if len(dispatch.events) != 2 || dispatch.events[0].Type() != eventhost.EventTypeLocalNumberLearned || dispatch.events[1].Type() != eventhost.EventTypeIMSRegistered {
@@ -169,6 +178,120 @@ func TestServiceRegisterCompletesAKAChallenge(t *testing.T) {
 	registered := dispatch.events[1].(eventhost.IMSRegistered)
 	if registered.DevID != "dev-1" || registered.IMSI != "001010123456789" {
 		t.Fatalf("registered=%+v", registered)
+	}
+}
+
+func TestBuildREGISTERUsesDefaultBinaryTemplate(t *testing.T) {
+	svc := NewService(Config{
+		DeviceID: "dev-1",
+		IMSI:     "262022617582708",
+		SIP: SIPMessageConfig{
+			Domain:      "ims.mnc002.mcc262.3gppnetwork.org",
+			MCC:         "262",
+			MNC:         "02",
+			IMEI:        "867435051081768",
+			DeviceModel: "iphone15,4",
+			LocalHost:   "192.0.2.10",
+			LocalPort:   5060,
+			RemoteAddr:  "[2a01:8f0:400:524::5]:5060",
+			Transport:   "udp",
+		},
+	})
+
+	req, err := svc.buildREGISTER("", 1)
+	if err != nil {
+		t.Fatalf("buildREGISTER: %v", err)
+	}
+	wire := req.String()
+	for _, want := range []string{
+		`Contact: <sip:262022617582708@192.0.2.10:5060;transport=udp>`,
+		`+g.3gpp.accesstype="IEEE-802.11"`,
+		`+sip.instance="<urn:gsma:imei:86743505-108176-8>"`,
+		`;audio`,
+		`;+g.3gpp.smsip`,
+		`+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel,urn%3Aurn-7%3A3gpp-service.ims.icsi.oma.cpm.msg,urn%3Aurn-7%3A3gpp-service.ims.icsi.oma.cpm.sms"`,
+		"Require: sec-agree\r\n",
+		"Proxy-Require: sec-agree\r\n",
+		"Supported: protected,sec-agree\r\n",
+		"Allow: " + defaultRegisterAllowHeader + "\r\n",
+		"Security-Client: ipsec-3gpp; alg=hmac-md5-96; ealg=des-ede3-cbc; prot=esp; ",
+		"ipsec-3gpp; alg=hmac-sha-1-96; ealg=null; prot=esp; ",
+		"P-Access-Network-Info: IEEE-802.11;country=DE\r\n",
+		"User-Agent: iOS/18.2.1 iPhone (iPhone15,4)\r\n",
+		"Route: <sip:[2a01:8f0:400:524::5]:5060;lr;transport=udp>\r\n",
+	} {
+		if !strings.Contains(wire, want) {
+			t.Fatalf("REGISTER missing %q:\n%s", want, wire)
+		}
+	}
+	// IMS AKA requires the initial REGISTER to advertise the IMPI via a bootstrap
+	// digest with empty response and nonce, so the S-CSCF can issue the challenge.
+	// Field order mirrors the reference client (binary rodata 0x25b7bd2).
+	wantBootstrap := `Digest uri="sip:ims.mnc002.mcc262.3gppnetwork.org",username="262022617582708@ims.mnc002.mcc262.3gppnetwork.org",algorithm=AKAv1-MD5,response="",realm="ims.mnc002.mcc262.3gppnetwork.org",nonce=""`
+	if auth := req.GetHeader("Authorization"); auth == nil {
+		t.Fatal("initial REGISTER must carry bootstrap Authorization")
+	} else if auth.Value() != wantBootstrap {
+		t.Fatalf("bootstrap Authorization=%q want %q", auth.Value(), wantBootstrap)
+	}
+	if cni := req.GetHeader("Cellular-Network-Info"); cni != nil {
+		t.Fatalf("initial REGISTER must not carry Cellular-Network-Info: %s", cni.Value())
+	}
+	if route := req.GetHeader("Route"); route == nil || route.Value() != "<sip:[2a01:8f0:400:524::5]:5060;lr;transport=udp>" {
+		t.Fatalf("Route=%v", route)
+	}
+	contact := req.GetHeader("Contact")
+	if contact == nil {
+		t.Fatal("REGISTER missing Contact")
+	}
+	contactValue := contact.Value()
+	ordered := []string{
+		`+g.3gpp.accesstype="IEEE-802.11"`,
+		`+sip.instance="<urn:gsma:imei:86743505-108176-8>"`,
+		`;audio`,
+		`;+g.3gpp.smsip`,
+		`+g.3gpp.icsi-ref="`,
+	}
+	last := -1
+	for _, part := range ordered {
+		idx := strings.Index(contactValue, part)
+		if idx < 0 {
+			t.Fatalf("Contact missing %q: %s", part, contactValue)
+		}
+		if idx <= last {
+			t.Fatalf("Contact order mismatch: %s", contactValue)
+		}
+		last = idx
+	}
+}
+
+func TestBuildREGISTERHonorsSecAgreeOff(t *testing.T) {
+	svc := NewService(Config{
+		DeviceID: "dev-1",
+		IMSI:     "001010123456789",
+		SIP: SIPMessageConfig{
+			Domain:       "ims.example",
+			SecAgreeMode: "off",
+			LocalHost:    "192.0.2.10",
+		},
+	})
+
+	req, err := svc.buildREGISTER("", 1)
+	if err != nil {
+		t.Fatalf("buildREGISTER: %v", err)
+	}
+	wire := req.String()
+	for _, forbidden := range []string{
+		"Require: sec-agree\r\n",
+		"Proxy-Require: sec-agree\r\n",
+		"Security-Client:",
+		"Supported: protected,sec-agree\r\n",
+	} {
+		if strings.Contains(wire, forbidden) {
+			t.Fatalf("REGISTER unexpectedly contains %q:\n%s", forbidden, wire)
+		}
+	}
+	if !strings.Contains(wire, "Supported: path\r\n") {
+		t.Fatalf("REGISTER missing Supported path:\n%s", wire)
 	}
 }
 
@@ -304,5 +427,40 @@ func TestServiceStartRunsBackgroundRegister(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("timed out waiting for IMSRegistered, requests=%d", len(tx.requests))
 		}
+	}
+}
+
+func TestServiceStartReportsBackgroundRegisterError(t *testing.T) {
+	wantErr := errors.New("register failed")
+	errs := make(chan error, 1)
+	svc := NewService(Config{
+		DeviceID:              "dev-1",
+		IMSI:                  "001010123456789",
+		SIPTransport:          errorSIPTransport{err: wantErr},
+		RegisterRetryInterval: time.Hour,
+		RegisterErrorHandler: func(err error) {
+			errs <- err
+		},
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+	})
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		if err := svc.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	select {
+	case got := <-errs:
+		if !errors.Is(got, wantErr) {
+			t.Fatalf("register error = %v, want %v", got, wantErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for register error handler")
 	}
 }

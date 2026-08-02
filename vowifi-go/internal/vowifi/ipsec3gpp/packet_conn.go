@@ -7,8 +7,14 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const defaultPacketConnMTU = 1280
+
+var ipv4IDCounter atomic.Uint32
+var ipv6IDCounter atomic.Uint32
 
 type PacketEndpoint interface {
 	WritePacket(context.Context, []byte) error
@@ -34,6 +40,10 @@ type PacketConn struct {
 
 	transformMu sync.RWMutex
 	transform   *Transport
+
+	reassemblyMu sync.Mutex
+	reassembly   map[ipv4FragmentKey]*ipv4FragmentSet
+	reassembly6  map[ipv6FragmentKey]*ipv6FragmentSet
 
 	deadlineMu    sync.RWMutex
 	readDeadline  time.Time
@@ -106,6 +116,10 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 			}
 			return 0, nil, err
 		}
+		packet, complete, err := c.reassembleInbound(packet)
+		if err != nil || !complete {
+			continue
+		}
 		if t := c.Transport(); t != nil {
 			transformed, _, err := t.TransformInbound(packet)
 			if err != nil {
@@ -141,13 +155,19 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		}
 		packet = transformed
 	}
+	packets, err := fragmentIPPacket(packet, defaultPacketConnMTU)
+	if err != nil {
+		return 0, err
+	}
 	ctx, cancel := c.contextWithDeadline(false)
 	defer cancel()
-	if err := c.endpoint.WritePacket(ctx, packet); err != nil {
-		if c.ctx.Err() != nil {
-			return 0, net.ErrClosed
+	for _, packet := range packets {
+		if err := c.endpoint.WritePacket(ctx, packet); err != nil {
+			if c.ctx.Err() != nil {
+				return 0, net.ErrClosed
+			}
+			return 0, err
 		}
-		return 0, err
 	}
 	return len(b), nil
 }
@@ -237,6 +257,27 @@ func (c *PacketConn) resolveRemoteAddr(addr net.Addr) (*net.UDPAddr, error) {
 	}
 }
 
+func (c *PacketConn) reassembleInbound(packet []byte) ([]byte, bool, error) {
+	if c == nil {
+		return nil, false, net.ErrClosed
+	}
+	out, fragmented, err := c.reassembleIPv4(packet)
+	if err != nil {
+		return nil, false, err
+	}
+	if fragmented {
+		return out, out != nil, nil
+	}
+	out, fragmented, err = c.reassembleIPv6(packet)
+	if err != nil {
+		return nil, false, err
+	}
+	if fragmented {
+		return out, out != nil, nil
+	}
+	return packet, true, nil
+}
+
 func buildUDPPacket(local, remote *net.UDPAddr, payload []byte) ([]byte, error) {
 	if local == nil || remote == nil || local.IP == nil || remote.IP == nil {
 		return nil, errors.New("ipsec3gpp: UDP packet local/remote address unavailable")
@@ -257,6 +298,7 @@ func buildIPv4UDPPacket(srcIP net.IP, srcPort int, dstIP net.IP, dstPort int, pa
 	out := make([]byte, totalLen)
 	out[0] = 0x45
 	binary.BigEndian.PutUint16(out[2:4], uint16(totalLen))
+	binary.BigEndian.PutUint16(out[4:6], nextIPv4ID())
 	out[8] = 64
 	out[9] = ipProtoUDP
 	copy(out[12:16], srcIP.To4())
@@ -265,6 +307,14 @@ func buildIPv4UDPPacket(srcIP net.IP, srcPort int, dstIP net.IP, dstPort int, pa
 	writeUDPHeader(out[20:], srcPort, dstPort, payload)
 	binary.BigEndian.PutUint16(out[26:28], udpChecksumIPv4(srcIP.To4(), dstIP.To4(), out[20:]))
 	return out
+}
+
+func nextIPv4ID() uint16 {
+	id := uint16(ipv4IDCounter.Add(1))
+	if id == 0 {
+		id = uint16(ipv4IDCounter.Add(1))
+	}
+	return id
 }
 
 func buildIPv6UDPPacket(srcIP net.IP, srcPort int, dstIP net.IP, dstPort int, payload []byte) []byte {

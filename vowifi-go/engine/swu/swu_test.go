@@ -19,6 +19,47 @@ import (
 	"github.com/iniwex5/vowifi-go/engine/sim"
 )
 
+// mustIKE builds an IKE SA payload for test fixtures, failing the test on a
+// malformed label.
+func mustIKE(t *testing.T, algs ...string) *ikev2.EncryptedPayloadSA {
+	t.Helper()
+	sa, err := ikev2.CreateMultiProposalIKE(algs...)
+	if err != nil {
+		t.Fatalf("CreateMultiProposalIKE(%v): %v", algs, err)
+	}
+	return sa
+}
+
+func swuProposalTransform(p ikev2.Proposal, typ uint8) *ikev2.Transform {
+	for i := range p.Transforms {
+		if p.Transforms[i].Type == typ {
+			return &p.Transforms[i]
+		}
+	}
+	return nil
+}
+
+func swuTransformKeyLength(t ikev2.Transform) uint16 {
+	for _, a := range t.Attributes {
+		if a.Type == ikev2.AttrKeyLength {
+			return a.Value
+		}
+	}
+	return 0
+}
+
+func firstKEPayload(packet *ikev2.IKEPacket) *ikev2.EncryptedPayloadKE {
+	if packet == nil {
+		return nil
+	}
+	for _, payload := range packet.Payloads {
+		if ke, ok := payload.(*ikev2.EncryptedPayloadKE); ok {
+			return ke
+		}
+	}
+	return nil
+}
+
 func TestNewSessionSeedsFastReauth(t *testing.T) {
 	cfg := &Config{
 		FastReauthID:    "fast-id",
@@ -169,8 +210,8 @@ func TestBuildIKESAInitPacket(t *testing.T) {
 	if packet.Header.ExchangeType != ikev2.ExchangeIKE_SA_INIT || packet.Header.Flags != ikev2.FlagInitiator {
 		t.Fatalf("unexpected header: %+v", packet.Header)
 	}
-	if len(packet.Payloads) != 5 {
-		t.Fatalf("payload count = %d, want SA/KE/Nonce/NAT-D/NAT-D", len(packet.Payloads))
+	if len(packet.Payloads) != 6 {
+		t.Fatalf("payload count = %d, want SA/KE/Nonce/NAT-D-src/NAT-D-dest/Frag", len(packet.Payloads))
 	}
 	if _, ok := packet.Payloads[0].(*ikev2.EncryptedPayloadSA); !ok {
 		t.Fatalf("payload[0] = %T", packet.Payloads[0])
@@ -186,6 +227,84 @@ func TestBuildIKESAInitPacket(t *testing.T) {
 	}
 	if notify, ok := packet.Payloads[4].(*ikev2.EncryptedPayloadNotify); !ok || notify.NotifyType != ikev2.NotifyNATDetectionDestinationIP || len(notify.Data) != 20 {
 		t.Fatalf("payload[4] = %#v", packet.Payloads[4])
+	}
+	if notify, ok := packet.Payloads[5].(*ikev2.EncryptedPayloadNotify); !ok || notify.NotifyType != ikev2.NotifyFragmentationSupported {
+		t.Fatalf("payload[5] = %#v", packet.Payloads[5])
+	}
+}
+
+// TestDefaultIKEProposalsMatchBinary locks in the no-preset default proposal set
+// to the exact 4 proposals the official binary emits (docs/vowifi-official.pcap
+// frame 51): DH groups 14, 2, 2, 2 — i.e. group 2 (modp1024) is offered, which a
+// Telekom-class ePDG mandates. Regression guard for the connection failure.
+func TestDefaultIKEProposalsMatchBinary(t *testing.T) {
+	sa, err := ikev2.CreateMultiProposalIKE(DefaultIKEProposals...)
+	if err != nil {
+		t.Fatalf("CreateMultiProposalIKE: %v", err)
+	}
+	if len(sa.Proposals) != 4 {
+		t.Fatalf("default proposals = %d, want 4", len(sa.Proposals))
+	}
+	wantDH := []uint16{ikev2.DH_MODP2048, ikev2.DH_MODP1024, ikev2.DH_MODP1024, ikev2.DH_MODP1024}
+	for i, p := range sa.Proposals {
+		var dh uint16
+		for _, tr := range p.Transforms {
+			if tr.Type == ikev2.TransformDiffieHellman {
+				dh = tr.ID
+			}
+		}
+		if dh != wantDH[i] {
+			t.Fatalf("proposal #%d DH = %d, want %d", i+1, dh, wantDH[i])
+		}
+	}
+}
+
+// TestDefaultESPProposalsMatchBinary locks in the no-preset Child SA proposal
+// set from the binary's CreateMultiProposalESP default branch (0x12ee760). The
+// real Telekom/O2 ePDG rejected the old single ESP-CBC/SHA256 proposal with
+// NO_PROPOSAL_CHOSEN before EAP.
+func TestDefaultESPProposalsMatchBinary(t *testing.T) {
+	sa, err := buildESPProposalsWithSPI(0x01020304, DefaultESPProposals)
+	if err != nil {
+		t.Fatalf("buildESPProposalsWithSPI: %v", err)
+	}
+	if len(sa.Proposals) != 4 {
+		t.Fatalf("default ESP proposals = %d, want 4", len(sa.Proposals))
+	}
+	tests := []struct {
+		encrID  uint16
+		keyBits uint16
+		integID uint16
+	}{
+		{ikev2.ENCR_AES_GCM_16, 256, 0},
+		{ikev2.ENCR_AES_GCM_16, 128, 0},
+		{ikev2.ENCR_AES_CBC, 128, ikev2.AUTH_HMAC_SHA2_256_128},
+		{ikev2.ENCR_AES_CBC, 128, ikev2.AUTH_HMAC_SHA1_96},
+	}
+	for i, tt := range tests {
+		p := sa.Proposals[i]
+		if p.ProtocolID != ikev2.ProtocolESP {
+			t.Fatalf("proposal #%d ProtocolID = %d, want ESP", i+1, p.ProtocolID)
+		}
+		if !bytes.Equal(p.SPI, []byte{1, 2, 3, 4}) {
+			t.Fatalf("proposal #%d SPI = %x, want 01020304", i+1, p.SPI)
+		}
+		encr := swuProposalTransform(p, ikev2.TransformEncryption)
+		if encr == nil || encr.ID != tt.encrID || swuTransformKeyLength(*encr) != tt.keyBits {
+			t.Fatalf("proposal #%d ENCR = %#v, want id=%d key=%d", i+1, encr, tt.encrID, tt.keyBits)
+		}
+		integ := swuProposalTransform(p, ikev2.TransformIntegrity)
+		if tt.integID == 0 {
+			if integ != nil {
+				t.Fatalf("proposal #%d INTEG = %#v, want omitted", i+1, integ)
+			}
+		} else if integ == nil || integ.ID != tt.integID {
+			t.Fatalf("proposal #%d INTEG = %#v, want id=%d", i+1, integ, tt.integID)
+		}
+		esn := swuProposalTransform(p, ikev2.TransformExtendedSequence)
+		if esn == nil || esn.ID != ikev2.ESNNo {
+			t.Fatalf("proposal #%d ESN = %#v, want ESNNo", i+1, esn)
+		}
 	}
 }
 
@@ -233,7 +352,7 @@ func TestHandleIKESAInitRespGeneratesKeys(t *testing.T) {
 			Flags:        ikev2.FlagResponse,
 		},
 		Payloads: []ikev2.Payload{
-			ikev2.CreateMultiProposalIKE("aes256-sha256-prfsha256-modp2048"),
+			mustIKE(t, "aes256-sha256-prfsha256-modp2048"),
 			&ikev2.EncryptedPayloadKE{Group: ikev2.DH_MODP2048, Data: responderDH.PublicKeyBytes()},
 			&ikev2.EncryptedPayloadNonce{Data: bytes.Repeat([]byte{0x42}, 32)},
 		},
@@ -251,6 +370,80 @@ func TestHandleIKESAInitRespGeneratesKeys(t *testing.T) {
 	}
 	if s.spir != 0x1112131415161718 {
 		t.Fatalf("SPIr = %#x", s.spir)
+	}
+}
+
+func TestHandleIKESAInitRespNATDetectionSwitchesToUDP4500(t *testing.T) {
+	socket, err := ipsec.NewSocketManager("192.0.2.10:45000", "198.51.100.20:500")
+	if err != nil {
+		t.Fatalf("NewSocketManager: %v", err)
+	}
+	s := NewSession(&Config{
+		LocalAddr:    "192.0.2.10:45000",
+		RemoteAddr:   "198.51.100.20:500",
+		DHGroup:      ikev2.DH_MODP2048,
+		IKEProposals: []string{"aes256-sha256-prfsha256-modp2048"},
+	}, nil)
+	s.socket = socket
+	initBytes, err := s.buildIKESAInitPacket()
+	if err != nil {
+		t.Fatalf("buildIKESAInitPacket: %v", err)
+	}
+	initPacket, err := ikev2.DecodePacket(initBytes)
+	if err != nil {
+		t.Fatalf("DecodePacket(init): %v", err)
+	}
+	initKE := firstKEPayload(initPacket)
+	if initKE == nil {
+		t.Fatal("init KE missing")
+	}
+	responderDH, err := enginecrypto.NewDiffieHellman(ikev2.DH_MODP2048)
+	if err != nil {
+		t.Fatalf("NewDiffieHellman: %v", err)
+	}
+	if err := responderDH.GenerateKey(); err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	if _, err := responderDH.ComputeSharedSecret(initKE.Data); err != nil {
+		t.Fatalf("responder ComputeSharedSecret: %v", err)
+	}
+	spir := uint64(0x1112131415161718)
+	resp := &ikev2.IKEPacket{
+		Header: &ikev2.IKEHeader{
+			SPIi:         initPacket.Header.SPIi,
+			SPIr:         spir,
+			Version:      ikev2.VersionIKEv2,
+			ExchangeType: ikev2.ExchangeIKE_SA_INIT,
+			Flags:        ikev2.FlagResponse,
+		},
+		Payloads: []ikev2.Payload{
+			mustIKE(t, "aes256-sha256-prfsha256-modp2048"),
+			&ikev2.EncryptedPayloadKE{Group: ikev2.DH_MODP2048, Data: responderDH.PublicKeyBytes()},
+			&ikev2.EncryptedPayloadNonce{Data: bytes.Repeat([]byte{0x42}, 32)},
+			&ikev2.EncryptedPayloadNotify{
+				ProtocolID: ikev2.ProtocolIKE,
+				NotifyType: ikev2.NotifyNATDetectionSourceIP,
+				Data:       ikev2.CalculateNATDetectionHash(initPacket.Header.SPIi, spir, net.ParseIP("198.51.100.20").To4(), 500),
+			},
+			&ikev2.EncryptedPayloadNotify{
+				ProtocolID: ikev2.ProtocolIKE,
+				NotifyType: ikev2.NotifyNATDetectionDestinationIP,
+				Data:       bytes.Repeat([]byte{0x00}, 20),
+			},
+		},
+	}
+	respBytes, err := resp.Encode()
+	if err != nil {
+		t.Fatalf("resp Encode: %v", err)
+	}
+	if err := s.handleIKESAInitResp(respBytes); err != nil {
+		t.Fatalf("handleIKESAInitResp: %v", err)
+	}
+	if got := socket.RemotePort(); got != 4500 {
+		t.Fatalf("RemotePort = %d, want 4500 after NAT detection", got)
+	}
+	if !s.natDetected {
+		t.Fatal("session natDetected = false")
 	}
 }
 
@@ -465,16 +658,20 @@ func TestBuildIKEAuthInitPayloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildIKEAuthInitPayloads: %v", err)
 	}
-	if len(payloads) != 6 {
+	if len(payloads) != 10 {
 		t.Fatalf("payload count = %d", len(payloads))
 	}
 	id, ok := payloads[0].(*ikev2.EncryptedPayloadID)
 	if !ok || id.PayloadType != ikev2.PayloadIDi || id.IDType != ikev2.IDTypeRFC822Addr || string(id.Data) != identity {
 		t.Fatalf("IDi payload = %#v", payloads[0])
 	}
-	cp, ok := payloads[1].(*ikev2.EncryptedPayloadCP)
+	idr, ok := payloads[1].(*ikev2.EncryptedPayloadID)
+	if !ok || idr.PayloadType != ikev2.PayloadIDr || idr.IDType != ikev2.IDTypeFQDN || string(idr.Data) != "ims" {
+		t.Fatalf("IDr payload = %#v", payloads[1])
+	}
+	cp, ok := payloads[2].(*ikev2.EncryptedPayloadCP)
 	if !ok || cp.ConfigType != ikev2.CP_CFG_REQUEST {
-		t.Fatalf("CP payload = %#v", payloads[1])
+		t.Fatalf("CP payload = %#v", payloads[2])
 	}
 	if got, want := cpAttributeTypes(cp), []uint16{
 		ikev2.CPAttrInternalIPv4Address,
@@ -490,23 +687,32 @@ func TestBuildIKEAuthInitPayloads(t *testing.T) {
 	if len(cp.Attributes[3].Value) != 17 || cp.Attributes[3].Value[16] != 64 {
 		t.Fatalf("IPv6 CP prefix attr = %x", cp.Attributes[3].Value)
 	}
-	sa, ok := payloads[2].(*ikev2.EncryptedPayloadSA)
+	sa, ok := payloads[3].(*ikev2.EncryptedPayloadSA)
 	if !ok || len(sa.Proposals) != 1 || sa.Proposals[0].ProtocolID != ikev2.ProtocolESP ||
 		!bytes.Equal(sa.Proposals[0].SPI, []byte{1, 2, 3, 4}) {
-		t.Fatalf("SA payload = %#v", payloads[2])
+		t.Fatalf("SA payload = %#v", payloads[3])
 	}
-	tsi, ok := payloads[3].(*ikev2.EncryptedPayloadTS)
+	tsi, ok := payloads[4].(*ikev2.EncryptedPayloadTS)
 	if !ok || tsi.PayloadType != ikev2.PayloadTSi || len(tsi.Selectors) != 2 ||
 		tsi.Selectors[0].Type != ikev2.TSIPv4AddrRange || tsi.Selectors[1].Type != ikev2.TSIPv6AddrRange {
-		t.Fatalf("TSi payload = %#v", payloads[3])
+		t.Fatalf("TSi payload = %#v", payloads[4])
 	}
-	tsr, ok := payloads[4].(*ikev2.EncryptedPayloadTS)
+	tsr, ok := payloads[5].(*ikev2.EncryptedPayloadTS)
 	if !ok || tsr.PayloadType != ikev2.PayloadTSr || len(tsr.Selectors) != 2 {
-		t.Fatalf("TSr payload = %#v", payloads[4])
+		t.Fatalf("TSr payload = %#v", payloads[5])
 	}
-	notify, ok := payloads[5].(*ikev2.EncryptedPayloadNotify)
+	notify, ok := payloads[6].(*ikev2.EncryptedPayloadNotify)
 	if !ok || notify.ProtocolID != ikev2.ProtocolIKE || notify.NotifyType != ikev2.NotifyEAPOnlyAuthentication {
-		t.Fatalf("Notify payload = %#v", payloads[5])
+		t.Fatalf("EAP_ONLY notify = %#v", payloads[6])
+	}
+	if n, ok := payloads[7].(*ikev2.EncryptedPayloadNotify); !ok || n.NotifyType != ikev2.NotifyMOBIKESupported {
+		t.Fatalf("MOBIKE notify = %#v", payloads[7])
+	}
+	if n, ok := payloads[8].(*ikev2.EncryptedPayloadNotify); !ok || n.NotifyType != ikev2.NotifyVendorStatus16410 {
+		t.Fatalf("vendor 16410 notify = %#v", payloads[8])
+	}
+	if n, ok := payloads[9].(*ikev2.EncryptedPayloadNotify); !ok || n.NotifyType != ikev2.NotifyInitialContact {
+		t.Fatalf("INITIAL_CONTACT notify = %#v", payloads[9])
 	}
 }
 
@@ -547,11 +753,11 @@ func TestIKEAuthInitIPStackBranches(t *testing.T) {
 			if err != nil {
 				t.Fatalf("buildIKEAuthInitPayloads: %v", err)
 			}
-			cp := payloads[1].(*ikev2.EncryptedPayloadCP)
+			cp := payloads[2].(*ikev2.EncryptedPayloadCP)
 			if got := cpAttributeTypes(cp); !equalUint16s(got, tt.cpTypes) {
 				t.Fatalf("CP attrs = %v, want %v", got, tt.cpTypes)
 			}
-			tsi := payloads[3].(*ikev2.EncryptedPayloadTS)
+			tsi := payloads[4].(*ikev2.EncryptedPayloadTS)
 			if got := trafficSelectorTypes(tsi); !equalBytes(got, tt.tsTypes) {
 				t.Fatalf("TS types = %v, want %v", got, tt.tsTypes)
 			}
@@ -584,16 +790,21 @@ func TestBuildIKEAuthInitPacketEncryptsPayloads(t *testing.T) {
 		decoded.Packet.Header.Flags != ikev2.FlagInitiator {
 		t.Fatalf("unexpected header: %+v", decoded.Packet.Header)
 	}
-	if len(decoded.Packet.Payloads) != 6 {
+	if len(decoded.Packet.Payloads) != 10 {
 		t.Fatalf("payload count = %d", len(decoded.Packet.Payloads))
 	}
-	cp, ok := decoded.Packet.Payloads[1].(*ikev2.EncryptedPayloadCP)
+	cp, ok := decoded.Packet.Payloads[2].(*ikev2.EncryptedPayloadCP)
 	if !ok || !equalUint16s(cpAttributeTypes(cp), []uint16{ikev2.CPAttrInternalIPv4Address, ikev2.CPAttrInternalIPv4DNS, cpAttrInternalIPv4PCSCF}) {
-		t.Fatalf("decoded CP = %#v", decoded.Packet.Payloads[1])
+		t.Fatalf("decoded CP = %#v", decoded.Packet.Payloads[2])
 	}
-	sa, ok := decoded.Packet.Payloads[2].(*ikev2.EncryptedPayloadSA)
-	if !ok || len(sa.Proposals) != 1 || !bytes.Equal(sa.Proposals[0].SPI, []byte{0x0a, 0x0b, 0x0c, 0x0d}) {
-		t.Fatalf("decoded SA = %#v", decoded.Packet.Payloads[2])
+	sa, ok := decoded.Packet.Payloads[3].(*ikev2.EncryptedPayloadSA)
+	if !ok || len(sa.Proposals) != len(DefaultESPProposals) {
+		t.Fatalf("decoded SA = %#v", decoded.Packet.Payloads[3])
+	}
+	for i, p := range sa.Proposals {
+		if !bytes.Equal(p.SPI, []byte{0x0a, 0x0b, 0x0c, 0x0d}) {
+			t.Fatalf("decoded SA proposal #%d SPI = %x, want 0a0b0c0d", i+1, p.SPI)
+		}
 	}
 }
 
@@ -668,6 +879,26 @@ func TestHandleIKEAuthEAPSuccessBuildsFinalAuth(t *testing.T) {
 	}
 }
 
+func TestHandleIKEAuthEAPResponseCachesResponderIDr(t *testing.T) {
+	s := newIKEAuthFinalTestSession()
+	idr := &ikev2.EncryptedPayloadID{PayloadType: ikev2.PayloadIDr, IDType: ikev2.IDTypeFQDN, Data: []byte("ims")}
+	eapSuccess := (&eap.EAPPacket{Code: eap.CodeSuccess, Identifier: 13}).Encode()
+	inbound, err := s.buildEncryptedResponsePacket(ikev2.ExchangeIKE_AUTH, 8, []ikev2.Payload{
+		idr,
+		&ikev2.EncryptedPayloadEAP{Data: eapSuccess},
+	})
+	if err != nil {
+		t.Fatalf("buildEncryptedResponsePacket: %v", err)
+	}
+	if _, err := s.handleIKEAuthEAPResponse(inbound); err != nil {
+		t.Fatalf("handleIKEAuthEAPResponse: %v", err)
+	}
+	cached := s.cachedResponderIDr()
+	if cached == nil || cached.PayloadType != ikev2.PayloadIDr || cached.IDType != ikev2.IDTypeFQDN || string(cached.Data) != "ims" {
+		t.Fatalf("cached responder IDr = %#v", cached)
+	}
+}
+
 func TestHandleIKEAuthFinalRespVerifiesAndStoresChildState(t *testing.T) {
 	s := newIKEAuthFinalTestSession()
 	idr := &ikev2.EncryptedPayloadID{PayloadType: ikev2.PayloadIDr, IDType: ikev2.IDTypeRFC822Addr, Data: []byte("epdg.example.test")}
@@ -727,6 +958,43 @@ func TestHandleIKEAuthFinalRespVerifiesAndStoresChildState(t *testing.T) {
 		!bytes.Equal(s.childSAIn.IntegrityKey, keymat[96:128]) {
 		t.Fatalf("Child SA KEYMAT split mismatch\nout enc %x\nout int %x\nin enc  %x\nin int  %x",
 			s.childSAOut.EncryptionKey, s.childSAOut.IntegrityKey, s.childSAIn.EncryptionKey, s.childSAIn.IntegrityKey)
+	}
+}
+
+func TestHandleIKEAuthFinalRespUsesCachedResponderIDr(t *testing.T) {
+	s := newIKEAuthFinalTestSession()
+	idr := &ikev2.EncryptedPayloadID{PayloadType: ikev2.PayloadIDr, IDType: ikev2.IDTypeFQDN, Data: []byte("ims")}
+	s.rememberResponderIDr(idr)
+	idBody, err := idr.Encode()
+	if err != nil {
+		t.Fatalf("IDr Encode: %v", err)
+	}
+	auth := &ikev2.EncryptedPayloadAuth{
+		Method: ikev2.AuthMethodSharedKeyMIC,
+		Data:   expectedIKEAuthData(s.prf, s.eapKeys.MSK, s.keys.SKPr, s.respMsgBuffer, s.ni, idBody),
+	}
+	cp := &ikev2.EncryptedPayloadCP{ConfigType: ikev2.CP_CFG_REPLY, Attributes: []ikev2.CPAttribute{
+		{Type: ikev2.CPAttrInternalIPv4Address, Value: []byte{10, 20, 30, 40}},
+		{Type: ikev2.CPAttrInternalIPv4DNS, Value: []byte{8, 8, 8, 8}},
+	}}
+	sa := ikev2.CreateMultiProposalESP("aes256-sha256-prfsha256-modp2048")
+	sa.Proposals[0].SPI = []byte{0xaa, 0xbb, 0xcc, 0xdd}
+	selectors := buildTrafficSelectorsForIPStack("ipv4")
+	packetBytes, err := s.buildEncryptedResponsePacket(ikev2.ExchangeIKE_AUTH, 9, []ikev2.Payload{
+		auth,
+		cp,
+		sa,
+		&ikev2.EncryptedPayloadTS{PayloadType: ikev2.PayloadTSi, Selectors: selectors},
+		&ikev2.EncryptedPayloadTS{PayloadType: ikev2.PayloadTSr, Selectors: selectors},
+	})
+	if err != nil {
+		t.Fatalf("buildEncryptedResponsePacket: %v", err)
+	}
+	if err := s.handleIKEAuthFinalResp(packetBytes); err != nil {
+		t.Fatalf("handleIKEAuthFinalResp: %v", err)
+	}
+	if s.childSPIr != 0xaabbccdd || s.childSAOut == nil || s.childSAIn == nil {
+		t.Fatalf("Child SA not installed: childSPIr=%#x out=%#v in=%#v", s.childSPIr, s.childSAOut, s.childSAIn)
 	}
 }
 
@@ -951,7 +1219,7 @@ func TestESPDataPlaneEncapsulateDecapsulate(t *testing.T) {
 
 func TestESPDataPlaneAEADGCM(t *testing.T) {
 	s := newIKEAuthFinalTestSession()
-	sa := ikev2.CreateMultiProposalESP("aes128-gcm16-prfsha256-modp2048")
+	sa := ikev2.CreateMultiProposalESP("aes128gcm16")
 	sa.Proposals[0].SPI = []byte{0xaa, 0xbb, 0xcc, 0xdd}
 	if err := s.installChildSAs(sa, 0xaabbccdd, nil); err != nil {
 		t.Fatalf("installChildSAs: %v", err)
@@ -1215,6 +1483,126 @@ func TestUserspaceInnerPacketEndpointUsesSocketManager(t *testing.T) {
 	}
 	if _, err := endpoint.ReadPacket(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ReadPacket after Close = %v, want context.Canceled", err)
+	}
+}
+
+func TestUserspaceInnerPacketEndpointFragmentsLargeIPv4PacketBeforeESP(t *testing.T) {
+	s := newChildSADataPlaneTestSession(t)
+	socket, serverConn := attachSocketManagerToTestServer(t, s)
+	defer socket.Stop()
+	defer serverConn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.startUserspaceDataPlane(ctx); err != nil {
+		t.Fatalf("startUserspaceDataPlane: %v", err)
+	}
+	endpoint := s.InnerPacketEndpoint()
+	if endpoint == nil {
+		t.Fatal("InnerPacketEndpoint is nil")
+	}
+
+	ipv4Packet := newSWUTestIPv4Packet(t, 3000)
+	if err := endpoint.WritePacket(ctx, ipv4Packet); err != nil {
+		t.Fatalf("WritePacket: %v", err)
+	}
+
+	buf := make([]byte, 4096)
+	var fragments [][]byte
+	for i := 0; i < 8; i++ {
+		if err := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		n, _, err := serverConn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("server ReadFromUDP outbound ESP fragment %d: %v", i+1, err)
+		}
+		if n > 1472 {
+			t.Fatalf("outer UDP ESP payload length = %d, want <= 1472", n)
+		}
+		plain, next, err := ipsec.DecapsulateWithNextHeader(s.childSAOut, clone(buf[:n]))
+		if err != nil {
+			t.Fatalf("Decapsulate outbound endpoint ESP fragment %d: %v", i+1, err)
+		}
+		if next != ipsec.NextHeaderIPv4 {
+			t.Fatalf("fragment %d next header = %d, want IPv4", i+1, next)
+		}
+		if len(plain) > defaultSWuInnerPacketMTU {
+			t.Fatalf("fragment %d inner length = %d, want <= %d", i+1, len(plain), defaultSWuInnerPacketMTU)
+		}
+		fragments = append(fragments, plain)
+		flagsFrag := binary.BigEndian.Uint16(plain[6:8])
+		if flagsFrag&0x2000 == 0 {
+			break
+		}
+	}
+	if len(fragments) < 2 {
+		t.Fatalf("got %d inner fragment(s), want at least 2", len(fragments))
+	}
+	reassembled := reassembleSWUTestIPv4Fragments(t, fragments)
+	if !bytes.Equal(reassembled, ipv4Packet) {
+		t.Fatalf("reassembled packet mismatch\n got: % X\nwant: % X", reassembled[:40], ipv4Packet[:40])
+	}
+	snap := endpoint.Snapshot()
+	if snap.OutboundPackets != 1 || snap.LastOutboundLen != uint64(len(ipv4Packet)) {
+		t.Fatalf("snapshot outbound = packets %d len %d", snap.OutboundPackets, snap.LastOutboundLen)
+	}
+}
+
+func TestUserspaceInnerPacketEndpointFragmentsLargeIPv6PacketBeforeESP(t *testing.T) {
+	s := newChildSADataPlaneTestSession(t)
+	socket, serverConn := attachSocketManagerToTestServer(t, s)
+	defer socket.Stop()
+	defer serverConn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.startUserspaceDataPlane(ctx); err != nil {
+		t.Fatalf("startUserspaceDataPlane: %v", err)
+	}
+	endpoint := s.InnerPacketEndpoint()
+	if endpoint == nil {
+		t.Fatal("InnerPacketEndpoint is nil")
+	}
+
+	ipv6Packet := newSWUTestIPv6Packet(t, 3000)
+	if err := endpoint.WritePacket(ctx, ipv6Packet); err != nil {
+		t.Fatalf("WritePacket: %v", err)
+	}
+
+	buf := make([]byte, 4096)
+	var fragments [][]byte
+	for i := 0; i < 8; i++ {
+		if err := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		n, _, err := serverConn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("server ReadFromUDP outbound ESP fragment %d: %v", i+1, err)
+		}
+		if n > 1472 {
+			t.Fatalf("outer UDP ESP payload length = %d, want <= 1472", n)
+		}
+		plain, next, err := ipsec.DecapsulateWithNextHeader(s.childSAOut, clone(buf[:n]))
+		if err != nil {
+			t.Fatalf("Decapsulate outbound endpoint ESP fragment %d: %v", i+1, err)
+		}
+		if next != ipsec.NextHeaderIPv6 {
+			t.Fatalf("fragment %d next header = %d, want IPv6", i+1, next)
+		}
+		if len(plain) > defaultSWuInnerPacketMTU {
+			t.Fatalf("fragment %d inner length = %d, want <= %d", i+1, len(plain), defaultSWuInnerPacketMTU)
+		}
+		fragments = append(fragments, plain)
+		flags := binary.BigEndian.Uint16(plain[42:44])
+		if flags&1 == 0 {
+			break
+		}
+	}
+	if len(fragments) < 2 {
+		t.Fatalf("got %d inner fragment(s), want at least 2", len(fragments))
+	}
+	reassembled := reassembleSWUTestIPv6Fragments(t, fragments)
+	if !bytes.Equal(reassembled, ipv6Packet) {
+		t.Fatalf("reassembled packet mismatch\n got: % X\nwant: % X", reassembled[:60], ipv6Packet[:60])
 	}
 }
 
@@ -1636,7 +2024,7 @@ func TestHandleRekeyIKESARespInstallsNewIKESA(t *testing.T) {
 	responderDH, shared := responderDHForRekeyRequest(t, req)
 	respNonce := bytes.Repeat([]byte{0x88}, 32)
 	respSPIr := uint64(0x8877665544332211)
-	respSA := ikev2.CreateMultiProposalIKE("aes256-sha256-prfsha256-modp2048")
+	respSA := mustIKE(t, "aes256-sha256-prfsha256-modp2048")
 	respSA.Proposals[0].SPI = uint64Bytes(respSPIr)
 	expectedKeys, err := s.generateIKESARekeyKeys(req.OldSKD, shared, req.Nonce, respNonce, req.SPIi, respSPIr)
 	if err != nil {
@@ -1722,7 +2110,7 @@ func TestRekeyIKESAUsesSocketManager(t *testing.T) {
 			return
 		}
 		respSPIr := uint64(0x0102030405060708)
-		respSA := ikev2.CreateMultiProposalIKE("aes256-sha256-prfsha256-modp2048")
+		respSA := mustIKE(t, "aes256-sha256-prfsha256-modp2048")
 		respSA.Proposals[0].SPI = uint64Bytes(respSPIr)
 		respBytes, err := s.buildEncryptedResponsePacket(ikev2.ExchangeCREATE_CHILD, decoded.Packet.Header.MessageID, []ikev2.Payload{
 			respSA,
@@ -2004,6 +2392,148 @@ func TestHandleIKEAuthEAPResponseBuildsChallengeReply(t *testing.T) {
 	if !s.eapKeySet || !bytes.Equal(s.eapKeys.MSK, keys.MSK) {
 		t.Fatal("EAP keys not stored after encrypted challenge flow")
 	}
+}
+
+func newSWUTestIPv4Packet(t *testing.T, payloadLen int) []byte {
+	t.Helper()
+	totalLen := 20 + payloadLen
+	if totalLen > 0xffff {
+		t.Fatalf("test IPv4 packet too large: %d", totalLen)
+	}
+	packet := make([]byte, totalLen)
+	packet[0] = 0x45
+	binary.BigEndian.PutUint16(packet[2:4], uint16(totalLen))
+	binary.BigEndian.PutUint16(packet[4:6], 0x4567)
+	packet[8] = 64
+	packet[9] = 17
+	copy(packet[12:16], net.IPv4(10, 0, 0, 1).To4())
+	copy(packet[16:20], net.IPv4(10, 0, 0, 2).To4())
+	for i := range packet[20:] {
+		packet[20+i] = byte(i)
+	}
+	binary.BigEndian.PutUint16(packet[10:12], ipv4InnerHeaderChecksum(packet[:20]))
+	return packet
+}
+
+func reassembleSWUTestIPv4Fragments(t *testing.T, fragments [][]byte) []byte {
+	t.Helper()
+	var header []byte
+	pieces := make(map[int][]byte)
+	totalPayloadLen := -1
+	for _, fragment := range fragments {
+		if len(fragment) < 20 || fragment[0]>>4 != 4 {
+			t.Fatalf("invalid IPv4 fragment: % X", fragment)
+		}
+		ihl := int(fragment[0]&0x0f) * 4
+		if ihl < 20 || len(fragment) < ihl {
+			t.Fatalf("invalid IPv4 fragment header length: %d", ihl)
+		}
+		totalLen := int(binary.BigEndian.Uint16(fragment[2:4]))
+		if totalLen < ihl || totalLen > len(fragment) {
+			t.Fatalf("invalid IPv4 fragment total length: %d", totalLen)
+		}
+		flagsFrag := binary.BigEndian.Uint16(fragment[6:8])
+		offset := int(flagsFrag&0x1fff) * 8
+		if offset == 0 {
+			header = clone(fragment[:ihl])
+		}
+		pieces[offset] = clone(fragment[ihl:totalLen])
+		if flagsFrag&0x2000 == 0 {
+			totalPayloadLen = offset + totalLen - ihl
+		}
+	}
+	if header == nil {
+		t.Fatal("missing first IPv4 fragment")
+	}
+	if totalPayloadLen < 0 {
+		t.Fatal("missing final IPv4 fragment")
+	}
+	payload := make([]byte, totalPayloadLen)
+	for next := 0; next < totalPayloadLen; {
+		piece, ok := pieces[next]
+		if !ok || len(piece) == 0 || next+len(piece) > totalPayloadLen {
+			t.Fatalf("missing IPv4 fragment piece at offset %d", next)
+		}
+		copy(payload[next:], piece)
+		next += len(piece)
+	}
+	out := make([]byte, len(header)+len(payload))
+	copy(out, header)
+	copy(out[len(header):], payload)
+	binary.BigEndian.PutUint16(out[2:4], uint16(len(out)))
+	binary.BigEndian.PutUint16(out[6:8], 0)
+	out[10], out[11] = 0, 0
+	binary.BigEndian.PutUint16(out[10:12], ipv4InnerHeaderChecksum(out[:len(header)]))
+	return out
+}
+
+func newSWUTestIPv6Packet(t *testing.T, payloadLen int) []byte {
+	t.Helper()
+	if payloadLen > 0xffff {
+		t.Fatalf("test IPv6 payload too large: %d", payloadLen)
+	}
+	packet := make([]byte, 40+payloadLen)
+	packet[0] = 0x60
+	binary.BigEndian.PutUint16(packet[4:6], uint16(payloadLen))
+	packet[6] = 17
+	packet[7] = 64
+	copy(packet[8:24], net.ParseIP("2001:db8::1").To16())
+	copy(packet[24:40], net.ParseIP("2001:db8::2").To16())
+	for i := range packet[40:] {
+		packet[40+i] = byte(i)
+	}
+	return packet
+}
+
+func reassembleSWUTestIPv6Fragments(t *testing.T, fragments [][]byte) []byte {
+	t.Helper()
+	var header []byte
+	var nextHeader byte
+	pieces := make(map[int][]byte)
+	totalPayloadLen := -1
+	for _, fragment := range fragments {
+		if len(fragment) < 48 || fragment[0]>>4 != 6 {
+			t.Fatalf("invalid IPv6 fragment: % X", fragment)
+		}
+		totalLen := 40 + int(binary.BigEndian.Uint16(fragment[4:6]))
+		if totalLen < 48 || totalLen > len(fragment) {
+			t.Fatalf("invalid IPv6 fragment payload length: %d", totalLen)
+		}
+		if fragment[6] != ipv6FragmentNextHeader {
+			t.Fatalf("IPv6 next header = %d, want fragment", fragment[6])
+		}
+		nextHeader = fragment[40]
+		flags := binary.BigEndian.Uint16(fragment[42:44])
+		offset := int((flags>>3)&0x1fff) * 8
+		if offset == 0 {
+			header = clone(fragment[:40])
+		}
+		pieces[offset] = clone(fragment[48:totalLen])
+		if flags&1 == 0 {
+			totalPayloadLen = offset + totalLen - 48
+		}
+	}
+	if header == nil {
+		t.Fatal("missing first IPv6 fragment")
+	}
+	if totalPayloadLen < 0 {
+		t.Fatal("missing final IPv6 fragment")
+	}
+	payload := make([]byte, totalPayloadLen)
+	for next := 0; next < totalPayloadLen; {
+		piece, ok := pieces[next]
+		if !ok || len(piece) == 0 || next+len(piece) > totalPayloadLen {
+			t.Fatalf("missing IPv6 fragment piece at offset %d", next)
+		}
+		copy(payload[next:], piece)
+		next += len(piece)
+	}
+	out := make([]byte, len(header)+len(payload))
+	copy(out, header)
+	copy(out[len(header):], payload)
+	binary.BigEndian.PutUint16(out[4:6], uint16(len(payload)))
+	out[6] = nextHeader
+	return out
 }
 
 func newEncryptedPacketTestSession() *Session {
@@ -2528,7 +3058,7 @@ func (tr *scriptedIKETransport) enqueueIKESAInitResponse(initRequest []byte) {
 			Flags:        ikev2.FlagResponse,
 		},
 		Payloads: []ikev2.Payload{
-			ikev2.CreateMultiProposalIKE("aes256-sha256-prfsha256-modp2048"),
+			mustIKE(tr.t, "aes256-sha256-prfsha256-modp2048"),
 			&ikev2.EncryptedPayloadKE{Group: initKE.Group, Data: dh.PublicKeyBytes()},
 			&ikev2.EncryptedPayloadNonce{Data: bytes.Repeat([]byte{0x42}, 32)},
 		},

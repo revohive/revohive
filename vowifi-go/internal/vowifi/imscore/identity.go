@@ -6,6 +6,7 @@ import (
 )
 
 const fallbackIMEITAC = "35693803"
+const fallbackIMSUserAgent = "iOS/18.2.1 iPhone (iPhone15,4)"
 
 func CountryISO2FromMCC(mcc string) string {
 	switch strings.TrimSpace(mcc) {
@@ -33,6 +34,61 @@ func GenerateRandomIMEIForModel(model string) string {
 	}
 	base := tac + randomDigitsN(6)
 	return base + imeiLuhnCheckDigit(base)
+}
+
+func ResolveUserAgentForModel(model string) string {
+	switch normalizeModelName(model) {
+	case "pixel8":
+		return "google_Pixel8_14.0.0"
+	case "rmx3366", "realme rmx3366":
+		return "realme_RMX3366_0.0.2100"
+	case "vivo_x100", "vivo x100":
+		return "vivo_X100_14.0.0"
+	case "xiaomi_13", "xiaomi 13":
+		return "xiaomi_13_14.0.0"
+	case "xiaomi_14", "xiaomi 14":
+		return "xiaomi_14_14.0.0"
+	case "iphone14,2":
+		return "iOS/18.2.1 iPhone (iPhone14,2)"
+	case "iphone14,3":
+		return "iOS/18.2.1 iPhone (iPhone14,3)"
+	case "iphone15,2":
+		return "iOS/18.2.1 iPhone (iPhone15,2)"
+	case "iphone15,3":
+		return "iOS/18.2.1 iPhone (iPhone15,3)"
+	case "iphone15,4":
+		return fallbackIMSUserAgent
+	case "iphone16,1":
+		return "iOS/18.2.1 iPhone (iPhone16,1)"
+	case "iphone16,2":
+		return "iOS/18.2.1 iPhone (iPhone16,2)"
+	case "galaxy_s22", "galaxy s22":
+		return "samsung_SM-S901B_13.0.0"
+	case "galaxy_s23", "galaxy s23":
+		return "samsung_SM-S911B_14.0.0"
+	case "galaxy_s24", "galaxy s24":
+		return "samsung_SM-S921B_14.0.0"
+	case "oneplus_12", "oneplus 12":
+		return "oneplus_12_14.0.0"
+	case "pixel_7_pro", "pixel 7 pro":
+		return "google_Pixel7Pro_14.0.0"
+	case "pixel_8_pro", "pixel 8 pro":
+		return "google_Pixel8Pro_14.0.0"
+	case "oppo_findx7", "oppo findx7":
+		return "oppo_FindX7_14.0.0"
+	case "huawei_p60_pro", "huawei p60 pro":
+		return "huawei_P60Pro_13.0.0"
+	case "galaxy_s24_plus", "galaxy s24 plus":
+		return "samsung_SM-S926B_14.0.0"
+	case "galaxy_s23_ultra", "galaxy s23 ultra":
+		return "samsung_SM-S918B_14.0.0"
+	case "galaxy_s24_ultra", "galaxy s24 ultra":
+		return "samsung_SM-S928B_14.0.0"
+	case "redmi_note_13_pro", "redmi note 13 pro":
+		return "redmi_Note13Pro_14.0.0"
+	default:
+		return fallbackIMSUserAgent
+	}
 }
 
 func resolveKnownModelTAC(model string) (string, string, bool) {

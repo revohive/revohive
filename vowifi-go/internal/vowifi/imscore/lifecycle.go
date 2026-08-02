@@ -94,7 +94,9 @@ func (s *Service) runServiceLoops(ctx context.Context, registerInterval time.Dur
 func (s *Service) keepaliveLoop(ctx context.Context, interval time.Duration) {
 	for {
 		if !s.IsRegistered() {
-			_ = s.Register(ctx)
+			if err := s.Register(ctx); err != nil && ctx.Err() == nil {
+				s.notifyRegisterError(err)
+			}
 		}
 		timer := time.NewTimer(interval)
 		select {
@@ -109,4 +111,11 @@ func (s *Service) keepaliveLoop(ctx context.Context, interval time.Duration) {
 		case <-timer.C:
 		}
 	}
+}
+
+func (s *Service) notifyRegisterError(err error) {
+	if s == nil || err == nil || s.registerErrorHandler == nil {
+		return
+	}
+	s.registerErrorHandler(err)
 }

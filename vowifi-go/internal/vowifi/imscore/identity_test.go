@@ -35,3 +35,16 @@ func TestGenerateRandomIMEIForModelUsesValidLuhn(t *testing.T) {
 		t.Fatalf("invalid IMEI Luhn: %s", imei)
 	}
 }
+
+func TestResolveUserAgentForModel(t *testing.T) {
+	for model, want := range map[string]string{
+		"iphone15,4":     "iOS/18.2.1 iPhone (iPhone15,4)",
+		"rmx3366":        "realme_RMX3366_0.0.2100",
+		"galaxy_s24":     "samsung_SM-S921B_14.0.0",
+		"unknown-device": "iOS/18.2.1 iPhone (iPhone15,4)",
+	} {
+		if got := ResolveUserAgentForModel(model); got != want {
+			t.Fatalf("ResolveUserAgentForModel(%q)=%q want %q", model, got, want)
+		}
+	}
+}

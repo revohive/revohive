@@ -10,6 +10,7 @@ import (
 
 	"github.com/iniwex5/vowifi-go/engine/driver"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/ipsec3gpp"
+	"go.uber.org/zap"
 )
 
 var ErrIPSec3GPPInstallerUnavailable = errors.New("ipsec3gpp: installer not configured")
@@ -98,6 +99,7 @@ func (s *Service) installIPSec3GPP(ctx context.Context, auth AKAChallengeResult)
 	if err != nil {
 		return err
 	}
+	s.logIPSec3GPPPolicy("IMS IPSec3GPP 准备安装策略", policy)
 	cleanup, err := s.ipsec3gppInstaller.InstallIPSec3GPP(ctx, policy)
 	if err != nil {
 		return err
@@ -112,6 +114,8 @@ func (s *Service) installIPSec3GPP(ctx context.Context, auth AKAChallengeResult)
 	}
 	s.ipsec3gppCleanup = cleanup
 	s.ipsec3gppInstalled = true
+	s.logIPSec3GPPPolicy("IMS IPSec3GPP 策略已安装", policy)
+	s.logIPSec3GPPReceiverReady(policy)
 	return nil
 }
 
@@ -198,4 +202,37 @@ func defaultSIPPort(raw string) int {
 		return 5060
 	}
 	return v
+}
+
+func (s *Service) logIPSec3GPPPolicy(message string, policy ipsec3gpp.Policy) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info(message,
+		zap.String("trace_id", s.traceID),
+		zap.String("device_id", s.deviceID),
+		zap.String("local_ip", policy.LocalIP.String()),
+		zap.String("remote_ip", policy.RemoteIP.String()),
+		zap.Int("local_port", policy.LocalPort),
+		zap.Int("remote_port", policy.RemotePort),
+		zap.String("alg", policy.ServerOffer.Alg),
+		zap.String("ealg", policy.ServerOffer.EAlg),
+		zap.Uint32("spi_c", policy.InboundSPI),
+		zap.Uint32("spi_s", policy.OutboundSPI),
+		zap.Int("replay", policy.Replay),
+	)
+}
+
+func (s *Service) logIPSec3GPPReceiverReady(policy ipsec3gpp.Policy) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info("IMS Core IPSec3GPP 模式启用 UDP 接收器",
+		zap.String("trace_id", s.traceID),
+		zap.String("device_id", s.deviceID),
+		zap.String("transport", "udp"),
+		zap.Int("port", policy.LocalPort),
+		zap.String("local_ip", policy.LocalIP.String()),
+		zap.String("remote_ip", policy.RemoteIP.String()),
+	)
 }

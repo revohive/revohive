@@ -23,12 +23,17 @@ type SIPMessageConfig struct {
 	LocalPort                 int
 	RemoteAddr                string
 	Transport                 string
+	UserAgent                 string
+	RouteSet                  []string
 	PAccessNetworkInfo        string
 	ICSIRef                   string
 	SupportedHeader           string
 	AllowHeader               string
+	ContactAccessType         string
+	ContactParamOrder         []string
 	SecAgreeMode              string
 	StrictSecurityServerOffer bool
+	UsePlainDigestPlaceholder bool
 	SecurityClientMechanisms  []SecurityMechanism
 	SecurityClientSPI         uint32
 	SecurityClientPort        int

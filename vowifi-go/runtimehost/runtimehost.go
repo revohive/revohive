@@ -304,12 +304,15 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 		sipCfg.MNC = prepared.Profile.MNC
 		sipCfg.IMEI = prepared.Profile.IMEI
 		sipCfg.DeviceModel = prepared.EffectiveCarrier.DeviceModel
+		sipCfg.UserAgent = imscore.ResolveUserAgentForModel(prepared.EffectiveCarrier.DeviceModel)
 		tpl := prepared.EffectiveCarrier.IMSRegisterTemplate
 		sipCfg.ICSIRef = tpl.ICSIRef
 		sipCfg.SupportedHeader = tpl.SupportedHeader
 		sipCfg.AllowHeader = tpl.AllowHeader
+		sipCfg.ContactParamOrder = append([]string(nil), tpl.ContactParamOrder...)
 		sipCfg.SecAgreeMode = tpl.SecAgreeMode
 		sipCfg.StrictSecurityServerOffer = tpl.StrictSecurityServerOffer
+		sipCfg.UsePlainDigestPlaceholder = tpl.UsePlainDigestPlaceholder
 		sipCfg.SecurityClientMechanisms = securityMechanismsForStart(tpl.SecurityClientMechanisms)
 	}
 	if localHost := imsLocalHostForStart(session); localHost != "" {
@@ -319,6 +322,20 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 	if sipCfg.Transport == "" {
 		sipCfg.Transport = "udp"
 	}
+	logger := currentLogger()
+	logger.Info("IMS Core 正在启动",
+		zap.String("trace_id", req.TraceID),
+		zap.String("device_id", req.DeviceID),
+		zap.String("addr", imsCoreAddrForLog(sipCfg.LocalHost, sipCfg.LocalPort)),
+		zap.String("remote", sipCfg.RemoteAddr),
+		zap.String("transport", sipCfg.Transport),
+		zap.String("user_agent", firstNonEmpty(sipCfg.UserAgent, imscore.ResolveUserAgentForModel(sipCfg.DeviceModel))),
+		zap.String("route", imscore.DefaultRegisterRoute(sipCfg.RemoteAddr, sipCfg.Transport)),
+		zap.String("preset_id", imsPresetIDForLog(prepared)),
+		zap.String("register_template", imsRegisterTemplateForLog(prepared)),
+		zap.String("register_policy", "default"),
+		zap.String("register_policy_source", "default"),
+	)
 	var akaProvider swusim.AKAProvider
 	if req.SIM != nil {
 		akaProvider = req.SIM.runtimeSIMAdapter()
@@ -329,19 +346,32 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 	}
 	return imscore.NewService(imscore.Config{
 		DeviceID:           req.DeviceID,
+		TraceID:            req.TraceID,
 		IMSI:               imsi,
+		SMSC:               firstNonEmpty(preparedProfileSMSC(prepared), req.Profile.SMSC),
 		DeliveryStore:      req.DeliveryStore,
 		Dispatch:           req.Dispatch,
 		SIPTransport:       sipTx,
 		SIM:                akaProvider,
 		IPSec3GPPInstaller: imscore.SystemIPSec3GPPInstaller{},
-		SIP:                sipCfg,
+		Logger:             logger,
+		RegisterErrorHandler: func(err error) {
+			if err == nil {
+				return
+			}
+			logger.Warn("IMS REGISTER 失败，将按重试间隔继续",
+				zap.String("trace_id", req.TraceID),
+				zap.String("device_id", req.DeviceID),
+				zap.Error(err),
+			)
+		},
+		SIP: sipCfg,
 	})
 }
 
 func defaultSIPTransportForStart(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, session *swu.Session, sipCfg imscore.SIPMessageConfig) imscore.SIPTransport {
 	tx, err := imscore.NewSIPUDPTransport(imscore.SIPUDPTransportConfig{
-		UserAgent:           "vowifi-go",
+		UserAgent:           firstNonEmpty(sipCfg.UserAgent, imscore.ResolveUserAgentForModel(sipCfg.DeviceModel)),
 		LocalHost:           sipCfg.LocalHost,
 		LocalPort:           sipCfg.LocalPort,
 		RemoteAddr:          firstNonEmpty(sipCfg.RemoteAddr, imsPCSCFAddrForStart(session)),
@@ -368,6 +398,42 @@ func securityMechanismsForStart(in []carrier.IPSec3GPPSecurityMechanism) []imsco
 		})
 	}
 	return out
+}
+
+func imsCoreAddrForLog(host string, port int) string {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	if port <= 0 {
+		port = 5060
+	}
+	return net.JoinHostPort(host, fmt.Sprintf("%d", port))
+}
+
+func imsPresetIDForLog(prepared *identity.PreparedSession) string {
+	if prepared == nil {
+		return ""
+	}
+	return strings.TrimSpace(prepared.EffectiveCarrier.PresetID)
+}
+
+func imsRegisterTemplateForLog(prepared *identity.PreparedSession) string {
+	if prepared == nil {
+		return "defaultIMSRegisterTemplate"
+	}
+	id := strings.TrimSpace(prepared.EffectiveCarrier.IMSRegisterTemplate.ID)
+	if id == "" {
+		return "defaultIMSRegisterTemplate"
+	}
+	return id
+}
+
+func preparedProfileSMSC(prepared *identity.PreparedSession) string {
+	if prepared == nil {
+		return ""
+	}
+	return strings.TrimSpace(prepared.Profile.SMSC)
 }
 
 func firstNonEmpty(values ...string) string {
@@ -457,11 +523,14 @@ func buildSWUConfig(req StartRequest) (*swu.Config, error) {
 	carrierCfg := prepared.EffectiveCarrier
 	ikeProposals := append([]string(nil), carrierCfg.IKEProposals...)
 	if len(ikeProposals) == 0 {
-		ikeProposals = []string{"aes256-sha256-prfsha256-modp2048"}
+		// No carrier preset: use the engine's 4-proposal default (offers DH group 2
+		// so carriers like Telekom that mandate modp1024 can match). Mirrors the
+		// binary's engine_swu.buildIKEProposals empty-branch.
+		ikeProposals = append([]string(nil), swu.DefaultIKEProposals...)
 	}
 	espProposals := append([]string(nil), carrierCfg.ESPProposals...)
 	if len(espProposals) == 0 {
-		espProposals = []string{"aes256-sha256-prfsha256-modp2048"}
+		espProposals = append([]string(nil), swu.DefaultESPProposals...)
 	}
 	return &swu.Config{
 		SessionID:             req.TraceID,
@@ -471,6 +540,7 @@ func buildSWUConfig(req StartRequest) (*swu.Config, error) {
 		IMSI:                  profile.IMSI,
 		MCC:                   profile.MCC,
 		MNC:                   profile.MNC,
+		APN:                   firstNonEmpty(carrierCfg.APN, "ims"),
 		IKEProposals:          ikeProposals,
 		ESPProposals:          espProposals,
 		IPStack:               carrierCfg.IPStack,

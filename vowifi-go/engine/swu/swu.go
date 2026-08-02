@@ -78,6 +78,7 @@ type Session struct {
 	keys             *ikev2.IKESAKeys
 	oldIP            string
 	newIP            string
+	natDetected      bool
 	closed           bool
 	sendCookie       bool
 	cookie           []byte
@@ -107,6 +108,7 @@ type Session struct {
 	xfrmHardExpires  uint64
 	msgBuffer        []byte
 	respMsgBuffer    []byte
+	responderIDr     *ikev2.EncryptedPayloadID
 	akaProvider      sim.AKAProvider
 	eapKeys          eap.Keys
 	eapKeySet        bool
@@ -145,15 +147,41 @@ type Session struct {
 	onSessionDown func()
 }
 
+// DefaultIKEProposals is the IKE SA proposal set used when Config.IKEProposals is
+// empty (no carrier preset matched). It mirrors the binary's hardcoded default
+// (engine_swu.buildIKEProposals empty-branch → engine_ikev2.CreateMultiProposalIKE,
+// rodata 0x2547293 + 0x254208d) and offers DH group 2 (modp1024) so a Telekom-class
+// ePDG that mandates group 2 finds a match instead of silently dropping the INIT.
+var DefaultIKEProposals = []string{
+	"aes128-sha256-modp2048", // AES-128 / SHA2_256 / PRF_SHA2_256 / DH 14
+	"aes128-sha256-modp1024", // AES-128 / SHA2_256 / PRF_SHA2_256 / DH 2
+	"aes128-sha1-modp1024",   // AES-128 / SHA1     / PRF_SHA1     / DH 2
+	"aes256-sha1-modp1024",   // AES-256 / SHA1     / PRF_SHA1     / DH 2
+}
+
+// DefaultESPProposals is the Child SA proposal set used when Config.ESPProposals
+// is empty. It mirrors the binary's CreateMultiProposalESP default branch
+// (0x12ee760): GCM first, then CBC fallbacks used by Telekom-class ePDGs.
+var DefaultESPProposals = []string{
+	"aes256gcm16",
+	"aes128gcm16",
+	"aes128-sha256",
+	"aes128-sha1",
+}
+
 type Config struct {
-	SessionID                   string
-	DeviceID                    string
-	RemoteAddr                  string
-	LocalAddr                   string
-	Identity                    string
-	IMSI                        string
-	MCC                         string
-	MNC                         string
+	SessionID  string
+	DeviceID   string
+	RemoteAddr string
+	LocalAddr  string
+	Identity   string
+	IMSI       string
+	MCC        string
+	MNC        string
+	// APN is the IDr sent in IKE_AUTH (FQDN, e.g. "ims"): the ePDG uses it to
+	// select the PDN. Mirrors the binary's buildIKEAuthInitPayloads (0x133b360),
+	// which types the configured APN as IDType FQDN (2).
+	APN                         string
 	DHGroup                     uint16
 	SPIr                        uint64
 	ChildSPIi                   uint32
@@ -417,9 +445,11 @@ func (s *Session) handshake(ctx context.Context) error {
 // reauth timer loop drives re-authentication in the background, preserving
 // ConnectUDP's synchronous "return once the tunnel is up" contract.
 func (s *Session) connectOnce(ctx context.Context) error {
+	startedAt := time.Now()
 	if err := s.handshake(ctx); err != nil {
 		return err
 	}
+	s.logSessionEstablished(time.Since(startedAt))
 	return s.bringUpEstablished(ctx)
 }
 
@@ -555,6 +585,7 @@ func (s *Session) bringUpEstablished(ctx context.Context) error {
 	if err := s.StartIKEReauth(ctx); err != nil {
 		return err
 	}
+	s.logSARekeyTimerParams()
 	return nil
 }
 
@@ -704,6 +735,7 @@ func (s *Session) handleIKESAInitResp(resp []byte) error {
 	var sa *ikev2.EncryptedPayloadSA
 	var ke *ikev2.EncryptedPayloadKE
 	var nonce *ikev2.EncryptedPayloadNonce
+	var natSource, natDestination []byte
 	for _, payload := range packet.Payloads {
 		switch p := payload.(type) {
 		case *ikev2.EncryptedPayloadSA:
@@ -725,6 +757,7 @@ func (s *Session) handleIKESAInitResp(resp []byte) error {
 					return &NegotiationError{Reason: "IKE_SA_INIT INVALID_KE_PAYLOAD missing group"}
 				}
 				group := binary.BigEndian.Uint16(p.Data[:2])
+				s.logInvalidKEPayloadRetry(group)
 				s.mu.Lock()
 				s.forcedDHGroup = group
 				s.dh = nil // regenerate the KE for the responder's group on retry
@@ -733,6 +766,10 @@ func (s *Session) handleIKESAInitResp(resp []byte) error {
 					Reason:    fmt.Sprintf("IKE_SA_INIT INVALID_KE_PAYLOAD; retrying with group %d", group),
 					Retryable: true,
 				}
+			case ikev2.NotifyNATDetectionSourceIP:
+				natSource = clone(p.Data)
+			case ikev2.NotifyNATDetectionDestinationIP:
+				natDestination = clone(p.Data)
 			}
 		}
 	}
@@ -764,13 +801,51 @@ func (s *Session) handleIKESAInitResp(resp []byte) error {
 	if _, err := dh.ComputeSharedSecret(ke.Data); err != nil {
 		return fmt.Errorf("compute IKE DH: %w", err)
 	}
+	s.applyNATDetection(packet.Header.SPIr, natSource, natDestination)
 	return s.GenerateIKESAKeys(nonce.Data)
+}
+
+func (s *Session) applyNATDetection(spir uint64, peerSourceHash, peerDestinationHash []byte) {
+	if s == nil || (len(peerSourceHash) == 0 && len(peerDestinationHash) == 0) {
+		return
+	}
+	localIP, localPort, remoteIP, remotePort := s.natDetectionAddrs()
+	natDetected := false
+	if len(peerSourceHash) > 0 {
+		if remoteIP == nil || !hmac.Equal(peerSourceHash, ikev2.CalculateNATDetectionHash(s.spii, spir, remoteIP, remotePort)) {
+			natDetected = true
+		}
+	}
+	if len(peerDestinationHash) > 0 {
+		if localIP == nil || !hmac.Equal(peerDestinationHash, ikev2.CalculateNATDetectionHash(s.spii, spir, localIP, localPort)) {
+			natDetected = true
+		}
+	}
+	if !natDetected {
+		return
+	}
+	s.mu.Lock()
+	s.natDetected = true
+	socket := s.socket
+	s.mu.Unlock()
+	if socket != nil {
+		socket.SetRemotePort(4500)
+		_ = socket.SetUDPEncap()
+	}
+	if s.logger != nil {
+		s.logger.Debug("IKE NAT detected; switching IKE transport to UDP/4500")
+	}
 }
 
 func (s *Session) buildIKESAInitPacket() ([]byte, error) {
 	if s == nil {
 		return nil, ErrNotImplemented
 	}
+	// NAT-D hashes cover the resolved ePDG address and the bound/probed local
+	// address (binary buildIKESAInitPacket 0x134eac0). Computed before s.mu
+	// because the source-IP route probe may block briefly on first build.
+	localIP, localPort, remoteIP, remotePort := s.natDetectionAddrs()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.ni) == 0 {
@@ -799,24 +874,33 @@ func (s *Session) buildIKESAInitPacket() ([]byte, error) {
 	}
 	proposals := s.cfg.IKEProposals
 	if len(proposals) == 0 {
-		proposals = []string{"aes256-sha256-prfsha256-modp2048"}
+		proposals = DefaultIKEProposals
 	}
-	payloads := []ikev2.Payload{
-		ikev2.CreateMultiProposalIKE(proposals...),
-		&ikev2.EncryptedPayloadKE{Group: group, Data: s.dh.PublicKeyBytes()},
-		&ikev2.EncryptedPayloadNonce{Data: clone(s.ni)},
+	saPayload, err := ikev2.CreateMultiProposalIKE(proposals...)
+	if err != nil {
+		return nil, err
 	}
+	s.logIKESAInitProposalProfile(0, proposals, saPayload)
+	// Payload order mirrors the binary: [Cookie?] SA KE Nonce NAT-D-src NAT-D-dest
+	// Fragmentation. The two NAT-D notifies are always present in production
+	// (the socket supplies resolved addresses); dest is no longer gated on the
+	// FQDN parsing to an IP. Fragmentation (16430) is unconditional, ProtocolID=0.
+	payloads := make([]ikev2.Payload, 0, 7)
 	if s.sendCookie && len(s.cookie) > 0 {
 		payloads = append(payloads, &ikev2.EncryptedPayloadNotify{ProtocolID: ikev2.ProtocolIKE, NotifyType: ikev2.NotifyCookie, Data: clone(s.cookie)})
 	}
-	localIP, localPort := parseAddrIPPort(s.cfg.LocalAddr, 500)
-	remoteIP, remotePort := parseAddrIPPort(s.cfg.RemoteAddr, 500)
+	payloads = append(payloads,
+		saPayload,
+		&ikev2.EncryptedPayloadKE{Group: group, Data: s.dh.PublicKeyBytes()},
+		&ikev2.EncryptedPayloadNonce{Data: clone(s.ni)},
+	)
 	if localIP != nil {
-		payloads = append(payloads, ikev2.CreateNATDetectionNotify(s.spii, 0, localIP, uint16(localPort), true))
+		payloads = append(payloads, ikev2.CreateNATDetectionNotify(s.spii, 0, localIP, localPort, true))
 	}
 	if remoteIP != nil {
-		payloads = append(payloads, ikev2.CreateNATDetectionNotify(s.spii, 0, remoteIP, uint16(remotePort), false))
+		payloads = append(payloads, ikev2.CreateNATDetectionNotify(s.spii, 0, remoteIP, remotePort, false))
 	}
+	payloads = append(payloads, &ikev2.EncryptedPayloadNotify{NotifyType: ikev2.NotifyFragmentationSupported})
 	packet := &ikev2.IKEPacket{
 		Header: &ikev2.IKEHeader{
 			SPIi:         s.spii,
@@ -856,20 +940,33 @@ func (s *Session) buildIKEAuthInitPayloads() ([]ikev2.Payload, error) {
 	spi := s.ensureChildSPIi()
 	proposals := s.cfg.ESPProposals
 	if len(proposals) == 0 {
-		proposals = []string{"aes256-sha256-prfsha256-modp2048"}
+		proposals = DefaultESPProposals
 	}
 	sa, err := buildESPProposalsWithSPI(spi, proposals)
 	if err != nil {
 		return nil, err
 	}
 	selectors := buildTrafficSelectorsForIPStack(s.configuredIPStack())
+	// IDr = the configured APN as FQDN; the ePDG uses it to select the PDN. Many
+	// ePDGs reject an IKE_AUTH request that omits IDr (binary buildIKEAuthInit-
+	// Payloads 0x133b360 places it at index 1, IDType FQDN). VoWiFi IMS APN.
+	apn := strings.TrimSpace(s.cfg.APN)
+	if apn == "" {
+		apn = "ims"
+	}
 	return []ikev2.Payload{
 		&ikev2.EncryptedPayloadID{PayloadType: ikev2.PayloadIDi, IDType: ikev2.IDTypeRFC822Addr, Data: []byte(identity)},
+		&ikev2.EncryptedPayloadID{PayloadType: ikev2.PayloadIDr, IDType: ikev2.IDTypeFQDN, Data: []byte(apn)},
 		cp,
 		sa,
 		&ikev2.EncryptedPayloadTS{PayloadType: ikev2.PayloadTSi, Selectors: cloneTrafficSelectors(selectors)},
 		&ikev2.EncryptedPayloadTS{PayloadType: ikev2.PayloadTSr, Selectors: cloneTrafficSelectors(selectors)},
+		// Status notifies mirror the binary's IKE_AUTH set (all ProtocolID 0 except
+		// EAP_ONLY which is ProtocolID 1, all empty data).
 		&ikev2.EncryptedPayloadNotify{ProtocolID: ikev2.ProtocolIKE, NotifyType: ikev2.NotifyEAPOnlyAuthentication},
+		&ikev2.EncryptedPayloadNotify{NotifyType: ikev2.NotifyMOBIKESupported},
+		&ikev2.EncryptedPayloadNotify{NotifyType: ikev2.NotifyVendorStatus16410},
+		&ikev2.EncryptedPayloadNotify{NotifyType: ikev2.NotifyInitialContact},
 	}, nil
 }
 
@@ -916,7 +1013,10 @@ func buildIKEProposalsWithSPI(spi uint64, proposals []string) (*ikev2.EncryptedP
 	if spi == 0 {
 		return nil, errors.New("IKE initiator SPI unavailable")
 	}
-	sa := ikev2.CreateMultiProposalIKE(proposals...)
+	sa, err := ikev2.CreateMultiProposalIKE(proposals...)
+	if err != nil {
+		return nil, err
+	}
 	if sa == nil || len(sa.Proposals) == 0 {
 		return nil, errors.New("IKE proposals unavailable")
 	}
@@ -1018,10 +1118,14 @@ func (s *Session) verifyResponderAuth(auth *ikev2.EncryptedPayloadAuth, idr *ike
 		return ErrNotImplemented
 	}
 	if auth == nil {
+		s.logResponderAuthMissing()
 		return errors.New("ePDG AUTH payload missing")
 	}
 	if auth.Method != ikev2.AuthMethodSharedKeyMIC {
 		return fmt.Errorf("unexpected ePDG AUTH method %d", auth.Method)
+	}
+	if idr == nil {
+		idr = s.cachedResponderIDr()
 	}
 	if idr == nil {
 		return errors.New("ePDG IDr payload missing for AUTH verification")
@@ -1037,6 +1141,7 @@ func (s *Session) verifyResponderAuth(auth *ikev2.EncryptedPayloadAuth, idr *ike
 	if !hmac.Equal(auth.Data, want) {
 		return errors.New("ePDG AUTH verification failed")
 	}
+	s.logResponderAuthVerified()
 	return nil
 }
 
@@ -1086,6 +1191,9 @@ func (s *Session) handleParsedIKEAuthFinalResp(packet *ikev2.IKEPacket, data []b
 				return &NegotiationError{Reason: "unexpected cookie in IKE_AUTH final response"}
 			}
 		}
+	}
+	if idr != nil {
+		s.rememberResponderIDr(idr)
 	}
 	if err := s.verifyResponderAuth(auth, idr); err != nil {
 		return err
@@ -1220,6 +1328,7 @@ func (s *Session) installChildSAsWithSeed(sa *ikev2.EncryptedPayloadSA, childSPI
 		s.authLifetime = authLifetime
 	}
 	s.mu.Unlock()
+	s.logChildSANegotiated(proposal, childSPIi, childSPIr, spec)
 	return nil
 }
 
@@ -1423,6 +1532,7 @@ func (s *Session) startUserspaceDataPlane(ctx context.Context) error {
 		_ = old.Close()
 	}
 	endpoint.start(ctx)
+	s.logUserspaceDataPlaneStarted()
 	return nil
 }
 
@@ -2050,7 +2160,7 @@ func (e *userspaceInnerPacketEndpoint) WritePacket(ctx context.Context, packet [
 	}
 	atomicAddUint64(&e.stats.outboundPackets, 1)
 	atomicStoreUint64(&e.stats.lastOutboundLen, uint64(len(packet)))
-	err := e.session.SendESP(packet, innerPacketNextHeader(packet))
+	err := sendInnerPacketAsESP(ctx, e.session, packet)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			atomicAddUint64(&e.stats.saMisses, 1)
@@ -2282,7 +2392,7 @@ func (e *tunInnerPacketEndpoint) readTUN(ctx context.Context) {
 func (e *tunInnerPacketEndpoint) sendInnerPacket(packet []byte) error {
 	atomicAddUint64(&e.stats.outboundPackets, 1)
 	atomicStoreUint64(&e.stats.lastOutboundLen, uint64(len(packet)))
-	if err := e.session.SendESP(packet, innerPacketNextHeader(packet)); err != nil {
+	if err := sendInnerPacketAsESP(context.Background(), e.session, packet); err != nil {
 		if errors.Is(err, context.Canceled) {
 			atomicAddUint64(&e.stats.saMisses, 1)
 		} else {
@@ -2342,6 +2452,59 @@ func (e *tunInnerPacketEndpoint) handleOuterESP(packet []byte) {
 
 func (s *Session) encapsulateInnerPacket(packet []byte) ([]byte, error) {
 	return s.EncapsulateESP(packet, innerPacketNextHeader(packet))
+}
+
+func sendInnerPacketAsESP(ctx context.Context, s *Session, packet []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fragments, err := fragmentInnerPacketForESP(packet)
+	if err != nil {
+		return err
+	}
+	logInnerPacketFragmentsBeforeESP(s, packet, fragments)
+	for _, fragment := range fragments {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if err := s.SendESP(fragment, innerPacketNextHeader(fragment)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func logInnerPacketFragmentsBeforeESP(s *Session, packet []byte, fragments [][]byte) {
+	if s == nil || s.logger == nil || len(fragments) <= 1 {
+		return
+	}
+	deviceID, sessionID := "", ""
+	if s.cfg != nil {
+		deviceID = s.cfg.DeviceID
+		sessionID = s.cfg.SessionID
+	}
+	lengths := make([]int, 0, len(fragments))
+	for _, fragment := range fragments {
+		lengths = append(lengths, len(fragment))
+	}
+	s.logger.Info("SWu 内层 IP 包分片后封装 ESP",
+		zap.String("trace_id", sessionID),
+		zap.String("device_id", deviceID),
+		zap.Int("inner_version", innerPacketVersion(packet)),
+		zap.Int("original_len", len(packet)),
+		zap.Int("fragment_count", len(fragments)),
+		zap.Int("mtu", defaultSWuInnerPacketMTU),
+		zap.Ints("fragment_lengths", lengths),
+	)
+}
+
+func innerPacketVersion(packet []byte) int {
+	if len(packet) == 0 {
+		return 0
+	}
+	return int(packet[0] >> 4)
 }
 
 func innerPacketNextHeader(packet []byte) byte {
@@ -3021,6 +3184,47 @@ func extractEAPPayload(packet *ikev2.IKEPacket) (*eap.EAPPacket, error) {
 	return nil, nil
 }
 
+func cloneIDPayload(p *ikev2.EncryptedPayloadID) *ikev2.EncryptedPayloadID {
+	if p == nil {
+		return nil
+	}
+	return &ikev2.EncryptedPayloadID{
+		PayloadType: p.PayloadType,
+		IDType:      p.IDType,
+		Data:        clone(p.Data),
+	}
+}
+
+func (s *Session) rememberResponderIDr(idr *ikev2.EncryptedPayloadID) {
+	if s == nil || idr == nil || idr.PayloadType != ikev2.PayloadIDr {
+		return
+	}
+	s.mu.Lock()
+	s.responderIDr = cloneIDPayload(idr)
+	s.mu.Unlock()
+}
+
+func (s *Session) rememberResponderIDrFromPacket(packet *ikev2.IKEPacket) {
+	if s == nil || packet == nil {
+		return
+	}
+	for _, payload := range packet.Payloads {
+		if idr, ok := payload.(*ikev2.EncryptedPayloadID); ok && idr.PayloadType == ikev2.PayloadIDr {
+			s.rememberResponderIDr(idr)
+			return
+		}
+	}
+}
+
+func (s *Session) cachedResponderIDr() *ikev2.EncryptedPayloadID {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneIDPayload(s.responderIDr)
+}
+
 func (s *Session) handleIKEAuthEAPResponse(data []byte) ([]byte, error) {
 	packet, err := s.decryptAndParse(data)
 	if err != nil {
@@ -3049,14 +3253,23 @@ func (s *Session) buildIKEAuthEAPPayloads(packet *ikev2.IKEPacket) ([]ikev2.Payl
 	if packet == nil || packet.Header == nil || packet.Header.ExchangeType != ikev2.ExchangeIKE_AUTH {
 		return nil, errors.New("unexpected IKE_AUTH EAP packet")
 	}
+	s.rememberResponderIDrFromPacket(packet)
 	eapPacket, err := extractEAPPayload(packet)
 	if err != nil {
 		return nil, err
 	}
 	if eapPacket == nil {
+		// The responder sent an IKE_AUTH reply with neither AUTH nor EAP — i.e. it
+		// rejected the request (typically a Notify error). Log the decrypted
+		// payload/notify types so the reject cause is visible in smoke logs.
+		if s.logger != nil {
+			s.logger.Warn("IKE_AUTH response had no EAP payload; responder rejected the request before EAP",
+				zap.Strings("payloads", summarizeIKEAuthResponsePayloads(packet)))
+		}
 		return nil, errors.New("IKE_AUTH response missing EAP payload")
 	}
 	if eapPacket.Code == eap.CodeSuccess {
+		s.logEAPSuccess()
 		return s.buildIKEAuthFinalPayloads()
 	}
 	if eapPacket.Code == eap.CodeFailure {
@@ -3082,6 +3295,28 @@ func hasPayloadType(packet *ikev2.IKEPacket, payloadType byte) bool {
 		}
 	}
 	return false
+}
+
+// summarizeIKEAuthResponsePayloads returns a human-readable summary of the
+// payload types (and, for notifies, the notify message type) in an IKE_AUTH
+// response. Used to log the responder's reject reason when the response carries
+// neither AUTH nor EAP.
+func summarizeIKEAuthResponsePayloads(packet *ikev2.IKEPacket) []string {
+	if packet == nil {
+		return nil
+	}
+	var out []string
+	for _, p := range packet.Payloads {
+		if p == nil {
+			continue
+		}
+		if n, ok := p.(*ikev2.EncryptedPayloadNotify); ok {
+			out = append(out, fmt.Sprintf("notify/%d", n.NotifyType))
+			continue
+		}
+		out = append(out, fmt.Sprintf("payload/%d", p.Type()))
+	}
+	return out
 }
 
 func (s *Session) handleEAP(data []byte) ([]byte, error) {
@@ -3138,6 +3373,7 @@ func (s *Session) handleEAPAKAChallenge(packet *eap.EAPPacket) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.logEAPAKAChallenge(attrs)
 	randBytes, err := akaAttribute16(attrs, eap.AttrRAND)
 	if err != nil {
 		return nil, err
@@ -3363,7 +3599,7 @@ func (s *Session) buildCreateChildSARekeyPacket() (*createChildSARekeyRequest, e
 	}
 	proposals := s.cfg.ESPProposals
 	if len(proposals) == 0 {
-		proposals = []string{"aes256-sha256-prfsha256-modp2048"}
+		proposals = DefaultESPProposals
 	}
 	sa, err := buildESPProposalsWithSPI(childSPIi, proposals)
 	if err != nil {
@@ -3664,7 +3900,7 @@ func (s *Session) buildIKESARekeyPacket() (*ikeSARekeyRequest, error) {
 	}
 	proposals := s.cfg.IKEProposals
 	if len(proposals) == 0 {
-		proposals = []string{"aes256-sha256-prfsha256-modp2048"}
+		proposals = DefaultIKEProposals
 	}
 	sa, err := buildIKEProposalsWithSPI(newSPIi, proposals)
 	if err != nil {
@@ -4061,6 +4297,7 @@ func (s *Session) resetForReauthentication() {
 	s.tsr = nil
 	s.msgBuffer = nil
 	s.respMsgBuffer = nil
+	s.responderIDr = nil
 	s.eapKeys = eap.Keys{}
 	s.eapKeySet = false
 	s.eapIdentity = ""
@@ -4535,7 +4772,295 @@ func (s *Session) applySelectedIKEProposal(sa *ikev2.EncryptedPayloadSA) error {
 	s.encKeyLen = encKeyLen
 	s.integKeyLen = integKeyLen
 	s.mu.Unlock()
+	s.logSelectedIKEProposal(proposal)
 	return nil
+}
+
+const eapAttrBidding byte = 136
+
+func (s *Session) swuLogFields(fields ...zap.Field) []zap.Field {
+	out := make([]zap.Field, 0, len(fields)+2)
+	if s != nil && s.cfg != nil {
+		out = append(out,
+			zap.String("trace_id", s.cfg.SessionID),
+			zap.String("device_id", s.cfg.DeviceID),
+		)
+	}
+	return append(out, fields...)
+}
+
+func (s *Session) logIKESAInitProposalProfile(retryProfile int, proposals []string, sa *ikev2.EncryptedPayloadSA) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info("IKE SA_INIT 提议画像",
+		s.swuLogFields(
+			zap.Int("retry_profile", retryProfile),
+			zap.Strings("offered_alg_set", ikeProposalLogLabels(sa)),
+			zap.Strings("effective_alg_set", []string{"aes_cbc", "aes_gcm", "dh_modp/ecp", "prf_sha1/sha2", "sha1/sha2"}),
+			zap.String("effective_cipher_policy", "balanced"),
+			zap.Strings("configured_ike_proposals", append([]string(nil), proposals...)),
+		)...,
+	)
+}
+
+func (s *Session) logInvalidKEPayloadRetry(group uint16) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Warn("服务器要求切换 DH Group, 重新发起 SA_INIT",
+		s.swuLogFields(zap.Uint16("preferred_group", group))...,
+	)
+}
+
+func (s *Session) logSelectedIKEProposal(proposal ikev2.Proposal) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	profile := selectedIKEProfileForLog(proposal)
+	if proposal.Number == 1 && profile == "preferred" {
+		return
+	}
+	s.logger.Warn("服务端未采用本地首选 IKE 画像，回落到 legacy 算法组合",
+		s.swuLogFields(
+			zap.Strings("configured_ike_proposals", configuredIKEProposalsForLog(s)),
+			zap.String("selected_profile", profile),
+			zap.String("selected_dh", selectedDHForLog(proposal)),
+		)...,
+	)
+}
+
+func (s *Session) logEAPAKAChallenge(attrs map[byte]*eap.Attribute) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	fields := s.swuLogFields()
+	s.logger.Info("收到 EAP-AKA Challenge (4G 模式)", fields...)
+	_, hasBidding := attrs[eapAttrBidding]
+	s.logger.Info("EAP 方法协商结果",
+		s.swuLogFields(
+			zap.String("server_selected_eap_method", "aka"),
+			zap.Bool("has_at_bidding", hasBidding),
+		)...,
+	)
+}
+
+func (s *Session) logEAPSuccess() {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info("收到 EAP Success", s.swuLogFields()...)
+}
+
+func (s *Session) logResponderAuthMissing() {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Warn("ePDG 未返回 AUTH payload",
+		s.swuLogFields(zap.Bool("allow_missing", false))...,
+	)
+}
+
+func (s *Session) logResponderAuthVerified() {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info("ePDG Responder AUTH 校验通过", s.swuLogFields()...)
+}
+
+func (s *Session) logChildSANegotiated(proposal ikev2.Proposal, childSPIi, childSPIr uint32, spec childSAKeySpec) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info("ePDG_SA_AUTH: IPsec ESP (Child SA) 算法协商成功",
+		s.swuLogFields(
+			zap.String("selected_esp", espProposalForLog(proposal)),
+			zap.String("encryption", spec.encAlg),
+			zap.String("integrity", spec.integAlg),
+			zap.Uint32("spi_i", childSPIi),
+			zap.Uint32("spi_r", childSPIr),
+		)...,
+	)
+}
+
+func (s *Session) logSessionEstablished(handshake time.Duration) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info("会话已建立",
+		s.swuLogFields(zap.String("handshake", handshake.String()))...,
+	)
+}
+
+func (s *Session) logUserspaceDataPlaneStarted() {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info("userspace ESP 数据平面启动", s.swuLogFields()...)
+}
+
+func (s *Session) logSARekeyTimerParams() {
+	if s == nil || s.logger == nil {
+		return
+	}
+	childRekeyInterval := secondsDuration(s.childSARekeyIntervalSeconds())
+	ikeRekeyInterval := secondsDuration(s.ikeSARekeyIntervalSeconds())
+	s.logger.Info("SA Rekey 定时器启动参数",
+		s.swuLogFields(
+			zap.String("childRekeyInterval", childRekeyInterval.String()),
+			zap.String("ikeRekeyInterval", ikeRekeyInterval.String()),
+			zap.Int("authLifetime", s.authLifetimeIntervalSeconds()),
+		)...,
+	)
+}
+
+func configuredIKEProposalsForLog(s *Session) []string {
+	if s == nil || s.cfg == nil || len(s.cfg.IKEProposals) == 0 {
+		return append([]string(nil), DefaultIKEProposals...)
+	}
+	return append([]string(nil), s.cfg.IKEProposals...)
+}
+
+func ikeProposalLogLabels(sa *ikev2.EncryptedPayloadSA) []string {
+	if sa == nil {
+		return nil
+	}
+	out := make([]string, 0, len(sa.Proposals))
+	for i, proposal := range sa.Proposals {
+		number := int(proposal.Number)
+		if number == 0 {
+			number = i + 1
+		}
+		out = append(out, fmt.Sprintf("p%d:%s", number, ikeProposalForLog(proposal)))
+	}
+	return out
+}
+
+func ikeProposalForLog(proposal ikev2.Proposal) string {
+	return strings.Join([]string{
+		encryptionTransformForLog(findProposalTransform(proposal, ikev2.TransformEncryption)),
+		integrityTransformForLog(findProposalTransform(proposal, ikev2.TransformIntegrity)),
+		prfTransformForLog(findProposalTransform(proposal, ikev2.TransformPRF)),
+		dhTransformForLog(findProposalTransform(proposal, ikev2.TransformDiffieHellman), false),
+	}, "-")
+}
+
+func espProposalForLog(proposal ikev2.Proposal) string {
+	parts := []string{encryptionTransformForLog(findProposalTransform(proposal, ikev2.TransformEncryption))}
+	if integ := integrityTransformForLog(findProposalTransform(proposal, ikev2.TransformIntegrity)); integ != "none" {
+		parts = append(parts, integ)
+	}
+	return strings.Join(parts, "-")
+}
+
+func selectedIKEProfileForLog(proposal ikev2.Proposal) string {
+	integ := findProposalTransform(proposal, ikev2.TransformIntegrity)
+	prf := findProposalTransform(proposal, ikev2.TransformPRF)
+	dh := findProposalTransform(proposal, ikev2.TransformDiffieHellman)
+	if integ != nil && integ.ID == ikev2.AUTH_HMAC_SHA1_96 {
+		return "sha1_legacy"
+	}
+	if prf != nil && prf.ID == ikev2.PRF_HMAC_SHA1 {
+		return "sha1_legacy"
+	}
+	if dh != nil && dh.ID == ikev2.DH_MODP1024 {
+		return "dh_modp1024"
+	}
+	return "preferred"
+}
+
+func selectedDHForLog(proposal ikev2.Proposal) string {
+	return dhTransformForLog(findProposalTransform(proposal, ikev2.TransformDiffieHellman), true)
+}
+
+func findProposalTransform(proposal ikev2.Proposal, transformType uint8) *ikev2.Transform {
+	for i := range proposal.Transforms {
+		if proposal.Transforms[i].Type == transformType {
+			return &proposal.Transforms[i]
+		}
+	}
+	return nil
+}
+
+func encryptionTransformForLog(t *ikev2.Transform) string {
+	if t == nil {
+		return "none"
+	}
+	switch t.ID {
+	case ikev2.ENCR_AES_CBC:
+		return "aes_cbc"
+	case ikev2.ENCR_AES_GCM_16:
+		return "aes_gcm"
+	case ikev2.ENCR_AES_CTR:
+		return "aes_ctr"
+	default:
+		return fmt.Sprintf("encr_%d", t.ID)
+	}
+}
+
+func integrityTransformForLog(t *ikev2.Transform) string {
+	if t == nil {
+		return "none"
+	}
+	switch t.ID {
+	case ikev2.AUTH_HMAC_SHA1_96:
+		return "hmac_sha1_96"
+	case ikev2.AUTH_HMAC_SHA2_256_128:
+		return "hmac_sha2_256_128"
+	case ikev2.AUTH_HMAC_SHA2_384_192:
+		return "hmac_sha2_384_192"
+	case ikev2.AUTH_HMAC_SHA2_512_256:
+		return "hmac_sha2_512_256"
+	default:
+		return fmt.Sprintf("integ_%d", t.ID)
+	}
+}
+
+func prfTransformForLog(t *ikev2.Transform) string {
+	if t == nil {
+		return "none"
+	}
+	switch t.ID {
+	case ikev2.PRF_HMAC_SHA1:
+		return "hmac_sha1"
+	case ikev2.PRF_HMAC_SHA2_256:
+		return "hmac_sha2_256"
+	case ikev2.PRF_HMAC_SHA2_384:
+		return "hmac_sha2_384"
+	case ikev2.PRF_HMAC_SHA2_512:
+		return "hmac_sha2_512"
+	default:
+		return fmt.Sprintf("prf_%d", t.ID)
+	}
+}
+
+func dhTransformForLog(t *ikev2.Transform, upper bool) string {
+	if t == nil {
+		return "none"
+	}
+	label := ""
+	switch t.ID {
+	case ikev2.DH_MODP1024:
+		label = "modp_1024"
+	case ikev2.DH_MODP1536:
+		label = "modp_1536"
+	case ikev2.DH_MODP2048:
+		label = "modp_2048"
+	case ikev2.DH_MODP3072:
+		label = "modp_3072"
+	case ikev2.DH_MODP4096:
+		label = "modp_4096"
+	case ikev2.DH_ECP256:
+		label = "ecp_256"
+	case ikev2.DH_ECP384:
+		label = "ecp_384"
+	default:
+		label = fmt.Sprintf("dh_%d", t.ID)
+	}
+	if upper {
+		return strings.ToUpper(label)
+	}
+	return label
 }
 
 func encryptionKeyLenBytes(t ikev2.Transform) int {
@@ -4793,6 +5318,66 @@ func ikeIntegrityHash(key []byte) func() hash.Hash {
 
 func parsePRF(name string) (uint16, error) {
 	return enginecrypto.ParsePRF(name)
+}
+
+// natDetectionAddrs returns the (local, remote) IP:port pairs the IKE SA's NAT-D
+// hashes should cover, mirroring the binary's buildIKESAInitPacket (0x134eac0):
+//
+//   - remote = the DNS-resolved ePDG address the socket dials (socket.RemoteIP,
+//     already resolved by ipsec.NewSocketManager) — not the raw FQDN, which
+//     net.ParseIP cannot parse and previously caused the dest NAT-D to be dropped.
+//   - local  = the socket's bound address; when bound to the wildcard (0.0.0.0),
+//     a route probe (detectOutboundIPv4) discovers the egress IP toward the ePDG.
+//
+// When no socket is attached (unit tests), it falls back to cfg.LocalAddr /
+// cfg.RemoteAddr. Safe to call without s.mu (socket getters are concurrency-safe).
+func (s *Session) natDetectionAddrs() (localIP net.IP, localPort uint16, remoteIP net.IP, remotePort uint16) {
+	rip, rp := parseAddrIPPort(s.cfg.RemoteAddr, 500)
+	lip, lp := parseAddrIPPort(s.cfg.LocalAddr, 500)
+	remoteIP, remotePort = rip, uint16(rp)
+	localIP, localPort = lip, uint16(lp)
+	if s.socket == nil {
+		return
+	}
+	if r := s.socket.RemoteIP(); r != nil {
+		remoteIP = r
+	}
+	if rp := s.socket.RemotePort(); rp > 0 {
+		remotePort = uint16(rp)
+	}
+	if l := s.socket.LocalIP(); l != nil && !l.IsUnspecified() {
+		localIP = l
+	}
+	if lp := s.socket.LocalPort(); lp > 0 {
+		localPort = uint16(lp)
+	}
+	// Socket bound to wildcard: probe the kernel's chosen source IP toward the
+	// ePDG (binary detectOutboundIPv4 0x134e6a0) so the source NAT-D is correct.
+	if remoteIP != nil && (localIP == nil || localIP.IsUnspecified()) {
+		if probed := detectOutboundIPv4(remoteIP, int(remotePort)); probed != nil {
+			localIP = probed
+		}
+	}
+	return
+}
+
+// detectOutboundIPv4 discovers the local source IP the kernel would use to reach
+// remoteIP:port by opening a throwaway UDP "connection" and reading its
+// LocalAddr. No packets are sent. Mirrors the binary's detectOutboundIPv4
+// (0x134e6a0, 2-second timeout).
+func detectOutboundIPv4(remoteIP net.IP, port int) net.IP {
+	conn, err := net.DialTimeout("udp", net.JoinHostPort(remoteIP.String(), strconv.Itoa(port)), 2*time.Second)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	if u, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+		if v4 := u.IP.To4(); v4 != nil {
+			return v4
+		}
+		return u.IP
+	}
+	return nil
 }
 
 func parseAddrIPPort(addr string, defaultPort int) (net.IP, int) {

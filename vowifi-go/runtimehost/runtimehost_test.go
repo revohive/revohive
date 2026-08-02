@@ -3,11 +3,13 @@ package runtimehost
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/engine/swu"
+	"github.com/iniwex5/vowifi-go/internal/vowifi/imscore"
 	"github.com/iniwex5/vowifi-go/runtimehost/carrier"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/identity"
@@ -88,6 +90,83 @@ func TestStartConnectsSWUAndMarksTunnelReady(t *testing.T) {
 	}
 	if st := inst.State(); st.TunnelReady || st.Phase != PhaseStopped {
 		t.Fatalf("stopped state = %+v", st)
+	}
+}
+
+func TestBuildSWUConfigUsesBinaryDefaultsWithoutCarrierPreset(t *testing.T) {
+	prepared := identity.PreparedSession{
+		Profile:  identity.Profile{IMSI: "262022617582708", MCC: "262", MNC: "02"},
+		EPDGAddr: "139.7.117.170:500",
+	}
+	cfg, err := buildSWUConfig(StartRequest{
+		DeviceID: "dev-1",
+		TraceID:  "trace-1",
+		Prepared: &prepared,
+		SIM:      NewReaderSIMAdapter(runtimeHostTestAKAProvider{}),
+	})
+	if err != nil {
+		t.Fatalf("buildSWUConfig: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.IKEProposals, swu.DefaultIKEProposals) {
+		t.Fatalf("IKEProposals = %#v, want %#v", cfg.IKEProposals, swu.DefaultIKEProposals)
+	}
+	if !reflect.DeepEqual(cfg.ESPProposals, swu.DefaultESPProposals) {
+		t.Fatalf("ESPProposals = %#v, want %#v", cfg.ESPProposals, swu.DefaultESPProposals)
+	}
+	if cfg.APN != "ims" {
+		t.Fatalf("APN = %q, want ims", cfg.APN)
+	}
+}
+
+func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
+	oldFactory := newSIPTransportForStart
+	t.Cleanup(func() { newSIPTransportForStart = oldFactory })
+
+	var got imscore.SIPMessageConfig
+	newSIPTransportForStart = func(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, _ *swu.Session, sipCfg imscore.SIPMessageConfig) imscore.SIPTransport {
+		got = sipCfg
+		return nil
+	}
+
+	prepared := identity.PreparedSession{
+		Profile: identity.Profile{IMSI: "001010123456789", MCC: "001", MNC: "01", IMEI: "356938031234561"},
+		IMSIdentity: identity.IMSIdentity{
+			Domain: "ims.example",
+			IMPI:   "001010123456789@ims.example",
+			IMPU:   "sip:001010123456789@ims.example",
+		},
+		EffectiveCarrier: carrier.EffectiveCarrierConfig{
+			DeviceModel: "iphone15,4",
+			IMSRegisterTemplate: carrier.IMSRegisterTemplate{
+				SupportedHeader:           "path",
+				AllowHeader:               "REGISTER, MESSAGE",
+				ICSIRef:                   "urn%3Acustom",
+				ContactParamOrder:         []string{"audio", "smsip"},
+				SecAgreeMode:              "off",
+				UsePlainDigestPlaceholder: true,
+			},
+		},
+	}
+	session := swu.NewSession(&swu.Config{}, zap.NewNop())
+	_ = defaultIMSServiceForStart(StartRequest{
+		DeviceID: "dev-1",
+		Prepared: &prepared,
+	}, &prepared, &swu.Config{}, session)
+
+	if got.Domain != "ims.example" || got.PrivateIdentity != "001010123456789@ims.example" || got.PublicIdentity != "sip:001010123456789@ims.example" {
+		t.Fatalf("IMS identity not propagated: %#v", got)
+	}
+	if !reflect.DeepEqual(got.ContactParamOrder, []string{"audio", "smsip"}) {
+		t.Fatalf("ContactParamOrder = %#v", got.ContactParamOrder)
+	}
+	if got.SupportedHeader != "path" || got.AllowHeader != "REGISTER, MESSAGE" || got.ICSIRef != "urn%3Acustom" || got.SecAgreeMode != "off" {
+		t.Fatalf("register template not propagated: %#v", got)
+	}
+	if !got.UsePlainDigestPlaceholder {
+		t.Fatalf("UsePlainDigestPlaceholder not propagated: %#v", got)
+	}
+	if got.UserAgent != "iOS/18.2.1 iPhone (iPhone15,4)" {
+		t.Fatalf("UserAgent = %q", got.UserAgent)
 	}
 }
 

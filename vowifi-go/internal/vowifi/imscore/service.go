@@ -16,6 +16,7 @@ import (
 	"github.com/iniwex5/vowifi-go/internal/smscodec"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
+	"go.uber.org/zap"
 )
 
 var (
@@ -64,13 +65,17 @@ type SMSPartResult struct {
 
 type Config struct {
 	DeviceID              string
+	TraceID               string
 	IMSI                  string
+	SMSC                  string
 	DeliveryStore         messaging.DeliveryStore
 	Dispatch              eventhost.Dispatcher
 	SMSTransport          SMSTransport
 	SIPTransport          SIPTransport
 	SIM                   swusim.AKAProvider
 	IPSec3GPPInstaller    IPSec3GPPInstaller
+	RegisterErrorHandler  func(error)
+	Logger                *zap.Logger
 	SIP                   SIPMessageConfig
 	RegisterRetryInterval time.Duration
 	SubmitReportTimeout   time.Duration
@@ -79,62 +84,71 @@ type Config struct {
 }
 
 type Service struct {
-	deviceID               string
-	imsi                   string
-	store                  messaging.DeliveryStore
-	dispatch               eventhost.Dispatcher
-	smsTx                  SMSTransport
-	sipTx                  SIPTransport
-	sim                    swusim.AKAProvider
-	domain                 string
-	privateID              string
-	publicID               string
-	mcc                    string
-	mnc                    string
-	imei                   string
-	deviceModel            string
-	localHost              string
-	localPort              int
-	transport              string
-	pani                   string
-	icsiRef                string
-	supportedHeader        string
-	allowHeader            string
-	secAgreeMode           string
-	securityClient         []SecurityMechanism
-	securityClientHeader   string
-	securityVerifyHeader   string
-	securityClientSPI      uint32
-	securityClientPort     int
-	strictSecurityServer   bool
-	remoteAddr             string
-	ipsec3gppInstaller     IPSec3GPPInstaller
-	ipsec3gppCleanup       func() error
-	ipsec3gppInstalled     bool
-	securityInstallMu      sync.Mutex
-	registerRetryInterval  time.Duration
-	submitReportTimeout    time.Duration
-	now                    func() time.Time
-	newID                  func() string
-	rpMR                   atomic.Uint32
-	registered             atomic.Bool
-	smsReady               atomic.Bool
-	startMu                sync.Mutex
-	cancel                 context.CancelFunc
-	done                   chan struct{}
-	pendingReportMu        sync.Mutex
-	pendingReportByCallID  map[string]*smsPendingReport
-	pendingReportByNormID  map[string]*smsPendingReport
-	pendingReportsByRPMR   map[int][]*smsPendingReport
-	fragmentMu             sync.Mutex
-	fragmentCache          map[string][]smsFragment
-	fragmentRecent         map[string]time.Time
-	fragmentAuditFailures  []fragmentAuditFailure
-	fragmentArrivedTotal   int64
-	fragmentAssembledOK    int64
-	fragmentTimeoutDegrade int64
-	fragmentOrphanLate     int64
-	fragmentDup            int64
+	deviceID                  string
+	traceID                   string
+	imsi                      string
+	smsc                      string
+	store                     messaging.DeliveryStore
+	dispatch                  eventhost.Dispatcher
+	smsTx                     SMSTransport
+	sipTx                     SIPTransport
+	sim                       swusim.AKAProvider
+	logger                    *zap.Logger
+	domain                    string
+	privateID                 string
+	publicID                  string
+	mcc                       string
+	mnc                       string
+	imei                      string
+	deviceModel               string
+	localHost                 string
+	localPort                 int
+	transport                 string
+	userAgent                 string
+	routeSet                  []string
+	pani                      string
+	icsiRef                   string
+	supportedHeader           string
+	allowHeader               string
+	contactAccessType         string
+	contactParamOrder         []string
+	secAgreeMode              string
+	usePlainDigestPlaceholder bool
+	securityClient            []SecurityMechanism
+	securityClientHeader      string
+	securityVerifyHeader      string
+	securityClientSPI         uint32
+	securityClientPort        int
+	strictSecurityServer      bool
+	remoteAddr                string
+	ipsec3gppInstaller        IPSec3GPPInstaller
+	ipsec3gppCleanup          func() error
+	ipsec3gppInstalled        bool
+	securityInstallMu         sync.Mutex
+	registerRetryInterval     time.Duration
+	submitReportTimeout       time.Duration
+	registerErrorHandler      func(error)
+	now                       func() time.Time
+	newID                     func() string
+	rpMR                      atomic.Uint32
+	registered                atomic.Bool
+	smsReady                  atomic.Bool
+	startMu                   sync.Mutex
+	cancel                    context.CancelFunc
+	done                      chan struct{}
+	pendingReportMu           sync.Mutex
+	pendingReportByCallID     map[string]*smsPendingReport
+	pendingReportByNormID     map[string]*smsPendingReport
+	pendingReportsByRPMR      map[int][]*smsPendingReport
+	fragmentMu                sync.Mutex
+	fragmentCache             map[string][]smsFragment
+	fragmentRecent            map[string]time.Time
+	fragmentAuditFailures     []fragmentAuditFailure
+	fragmentArrivedTotal      int64
+	fragmentAssembledOK       int64
+	fragmentTimeoutDegrade    int64
+	fragmentOrphanLate        int64
+	fragmentDup               int64
 }
 
 func NewService(cfg Config) *Service {
@@ -150,39 +164,61 @@ func NewService(cfg Config) *Service {
 	if submitReportTimeout == 0 {
 		submitReportTimeout = defaultMOSubmitReportTimeout
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	sipCfg := normalizeRegisterSIPConfig(cfg.SIP)
+	userAgent := strings.TrimSpace(sipCfg.UserAgent)
+	if userAgent == "" {
+		userAgent = ResolveUserAgentForModel(sipCfg.DeviceModel)
+	}
+	routeSet := normalizedRegisterRouteSet(sipCfg.RouteSet)
+	if len(routeSet) == 0 {
+		routeSet = DefaultRegisterRouteSet(sipCfg.RemoteAddr, sipCfg.Transport)
+	}
 	return &Service{
-		deviceID:              strings.TrimSpace(cfg.DeviceID),
-		imsi:                  strings.TrimSpace(cfg.IMSI),
-		store:                 cfg.DeliveryStore,
-		dispatch:              cfg.Dispatch,
-		smsTx:                 cfg.SMSTransport,
-		sipTx:                 cfg.SIPTransport,
-		sim:                   cfg.SIM,
-		ipsec3gppInstaller:    cfg.IPSec3GPPInstaller,
-		domain:                strings.TrimSpace(cfg.SIP.Domain),
-		privateID:             strings.TrimSpace(cfg.SIP.PrivateIdentity),
-		publicID:              strings.TrimSpace(cfg.SIP.PublicIdentity),
-		mcc:                   strings.TrimSpace(cfg.SIP.MCC),
-		mnc:                   strings.TrimSpace(cfg.SIP.MNC),
-		imei:                  strings.TrimSpace(cfg.SIP.IMEI),
-		deviceModel:           strings.TrimSpace(cfg.SIP.DeviceModel),
-		localHost:             strings.TrimSpace(cfg.SIP.LocalHost),
-		localPort:             cfg.SIP.LocalPort,
-		transport:             strings.TrimSpace(cfg.SIP.Transport),
-		pani:                  strings.TrimSpace(cfg.SIP.PAccessNetworkInfo),
-		icsiRef:               strings.TrimSpace(cfg.SIP.ICSIRef),
-		supportedHeader:       strings.TrimSpace(cfg.SIP.SupportedHeader),
-		allowHeader:           strings.TrimSpace(cfg.SIP.AllowHeader),
-		secAgreeMode:          strings.TrimSpace(cfg.SIP.SecAgreeMode),
-		securityClient:        append([]SecurityMechanism(nil), cfg.SIP.SecurityClientMechanisms...),
-		securityClientSPI:     cfg.SIP.SecurityClientSPI,
-		securityClientPort:    cfg.SIP.SecurityClientPort,
-		strictSecurityServer:  cfg.SIP.StrictSecurityServerOffer,
-		remoteAddr:            strings.TrimSpace(cfg.SIP.RemoteAddr),
-		registerRetryInterval: cfg.RegisterRetryInterval,
-		submitReportTimeout:   submitReportTimeout,
-		now:                   now,
-		newID:                 newID,
+		deviceID:                  strings.TrimSpace(cfg.DeviceID),
+		traceID:                   strings.TrimSpace(cfg.TraceID),
+		imsi:                      strings.TrimSpace(cfg.IMSI),
+		smsc:                      strings.TrimSpace(cfg.SMSC),
+		store:                     cfg.DeliveryStore,
+		dispatch:                  cfg.Dispatch,
+		smsTx:                     cfg.SMSTransport,
+		sipTx:                     cfg.SIPTransport,
+		sim:                       cfg.SIM,
+		logger:                    logger,
+		ipsec3gppInstaller:        cfg.IPSec3GPPInstaller,
+		domain:                    strings.TrimSpace(sipCfg.Domain),
+		privateID:                 strings.TrimSpace(sipCfg.PrivateIdentity),
+		publicID:                  strings.TrimSpace(sipCfg.PublicIdentity),
+		mcc:                       strings.TrimSpace(sipCfg.MCC),
+		mnc:                       strings.TrimSpace(sipCfg.MNC),
+		imei:                      strings.TrimSpace(sipCfg.IMEI),
+		deviceModel:               strings.TrimSpace(sipCfg.DeviceModel),
+		localHost:                 strings.TrimSpace(sipCfg.LocalHost),
+		localPort:                 sipCfg.LocalPort,
+		transport:                 strings.TrimSpace(sipCfg.Transport),
+		userAgent:                 userAgent,
+		routeSet:                  routeSet,
+		pani:                      strings.TrimSpace(sipCfg.PAccessNetworkInfo),
+		icsiRef:                   strings.TrimSpace(sipCfg.ICSIRef),
+		supportedHeader:           strings.TrimSpace(sipCfg.SupportedHeader),
+		allowHeader:               strings.TrimSpace(sipCfg.AllowHeader),
+		contactAccessType:         strings.TrimSpace(sipCfg.ContactAccessType),
+		contactParamOrder:         append([]string(nil), sipCfg.ContactParamOrder...),
+		secAgreeMode:              strings.TrimSpace(sipCfg.SecAgreeMode),
+		usePlainDigestPlaceholder: sipCfg.UsePlainDigestPlaceholder,
+		securityClient:            append([]SecurityMechanism(nil), sipCfg.SecurityClientMechanisms...),
+		securityClientSPI:         sipCfg.SecurityClientSPI,
+		securityClientPort:        sipCfg.SecurityClientPort,
+		strictSecurityServer:      sipCfg.StrictSecurityServerOffer,
+		remoteAddr:                strings.TrimSpace(sipCfg.RemoteAddr),
+		registerRetryInterval:     cfg.RegisterRetryInterval,
+		submitReportTimeout:       submitReportTimeout,
+		registerErrorHandler:      cfg.RegisterErrorHandler,
+		now:                       now,
+		newID:                     newID,
 	}
 }
 

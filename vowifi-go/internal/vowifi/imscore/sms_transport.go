@@ -8,6 +8,7 @@ import (
 
 	"github.com/emiago/sipgo/sip"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
+	"go.uber.org/zap"
 )
 
 type sipSMSTransport struct {
@@ -58,15 +59,61 @@ func responseCallID(res *sip.Response, fallback string) string {
 }
 
 func (s *Service) maybeNotifySMSReady(ctx context.Context) {
-	if s == nil || s.dispatch == nil {
+	s.notifySMSReady(ctx, "sms_activity")
+}
+
+func (s *Service) notifySMSReady(ctx context.Context, reason string) {
+	if s == nil {
 		return
 	}
 	if s.smsReady.Swap(true) {
 		return
 	}
-	s.dispatch.Dispatch(ctx, eventhost.SMSReady{
-		DevID: s.deviceID,
-		IMSI:  s.imsi,
-		Time:  s.now(),
-	})
+	s.logSMSCapabilityReady(reason)
+	if s.dispatch != nil {
+		s.dispatch.Dispatch(ctx, eventhost.SMSReady{
+			DevID: s.deviceID,
+			IMSI:  s.imsi,
+			Time:  s.now(),
+		})
+	}
+}
+
+func (s *Service) smsReceiverReady() bool {
+	if s == nil {
+		return false
+	}
+	if s.smsTx != nil {
+		return true
+	}
+	if tx, ok := s.sipTx.(interface{ InboundAddr() string }); ok {
+		return strings.TrimSpace(tx.InboundAddr()) != ""
+	}
+	return false
+}
+
+func (s *Service) logSMSCapabilityReady(reason string) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info("IMS SMS 能力已就绪",
+		zap.String("trace_id", s.traceID),
+		zap.String("device_id", s.deviceID),
+		zap.String("reason", strings.TrimSpace(reason)),
+		zap.Bool("receiver_ready", s.smsReceiverReady()),
+		zap.Bool("smsc_present", strings.TrimSpace(s.smsc) != ""),
+	)
+}
+
+func (s *Service) logSMSCapabilityPending(reason string) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Info("IMS SMS 能力暂未就绪",
+		zap.String("trace_id", s.traceID),
+		zap.String("device_id", s.deviceID),
+		zap.String("reason", strings.TrimSpace(reason)),
+		zap.Bool("receiver_ready", s.smsReceiverReady()),
+		zap.Bool("smsc_present", strings.TrimSpace(s.smsc) != ""),
+	)
 }

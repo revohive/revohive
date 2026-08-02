@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/emiago/sipgo/sip"
 	swusim "github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/imsheaders"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/sipkit"
 	"github.com/iniwex5/vowifi-go/runtimehost/eventhost"
+	"go.uber.org/zap"
 )
 
 type AKAChallengeInput struct {
@@ -54,17 +58,22 @@ func (s *Service) Register(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.logREGISTERRequest(1, false, req)
+	startedAt := time.Now()
 	res, err := s.sipTx.Do(ctx, req)
 	if err != nil {
+		s.logREGISTERError(1, false, err, time.Since(startedAt))
 		return err
 	}
 	if res == nil {
 		return errors.New("IMS REGISTER empty response")
 	}
+	s.logREGISTERResponse(1, false, res, time.Since(startedAt))
 	if res.IsSuccess() {
 		if verify := securityVerifyHeaderValue(res); verify != "" {
 			s.securityVerifyHeader = verify
 		}
+		s.logREGISTERSuccess(res)
 		s.acceptREGISTER200(ctx, res)
 		return nil
 	}
@@ -79,6 +88,7 @@ func (s *Service) Register(ctx context.Context) error {
 	if verify := securityVerifyHeaderValue(res); verify != "" {
 		s.securityVerifyHeader = verify
 	}
+	s.logREGISTERChallenge(authHeaderName, res)
 	auth, err := ProcessAKAChallenge(challenge, AKAChallengeInput{
 		Username: s.privateIdentityUser(),
 		Realm:    s.registerRealm(),
@@ -100,19 +110,24 @@ func (s *Service) Register(ctx context.Context) error {
 		authReq.RemoveHeader("Authorization")
 		authReq.AppendHeader(sip.NewHeader("Proxy-Authorization", auth.Authorization))
 	}
+	s.logREGISTERRequest(2, true, authReq)
+	startedAt = time.Now()
 	authRes, err := s.sipTx.Do(ctx, authReq)
 	if err != nil {
+		s.logREGISTERError(2, true, err, time.Since(startedAt))
 		return err
 	}
 	if authRes == nil {
 		return errors.New("IMS REGISTER(auth) empty response")
 	}
+	s.logREGISTERResponse(2, true, authRes, time.Since(startedAt))
 	if !authRes.IsSuccess() {
 		return fmt.Errorf("IMS REGISTER(auth) failed: %d %s", authRes.StatusCode, authRes.Reason)
 	}
 	if verify := securityVerifyHeaderValue(authRes); verify != "" {
 		s.securityVerifyHeader = verify
 	}
+	s.logREGISTERSuccess(authRes)
 	s.acceptREGISTER200(ctx, authRes)
 	return nil
 }
@@ -209,28 +224,59 @@ func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request
 	if domain == "" {
 		return nil, errors.New("IMS domain is empty")
 	}
+	requestURI := sipkit.SIPURI("", domain)
 	user := s.publicIdentityUser()
 	localHost := s.localHost
 	if localHost == "" {
 		localHost = "0.0.0.0"
 	}
 	contact := sipkit.SIPURI(user, localHost)
-	contactParams := sip.NewParams()
-	contactParams.Add("+g.3gpp.smsip", "")
-	if imei := s.imeiForSIPInstance(); imei != "" {
-		contactParams.Add("+sip.instance", imsheaders.NormalizeSipInstance(imei))
+	contact.Port = registerContactPort(s.localPort)
+	contact.UriParams = registerContactURIParams(s.transport)
+	contactParams := s.registerContactParams()
+	// IMS AKA requires even the initial (unauthenticated) REGISTER to carry an
+	// Authorization header advertising the private identity (IMPI) with an empty
+	// response and nonce, so the S-CSCF can locate the subscriber and issue the
+	// 401 challenge. Without it the network rejects the request with 403 Forbidden.
+	// After the challenge, buildREGISTER is called with the fully computed digest.
+	if authorization == "" {
+		authorization = buildBootstrapAuthorizationAKAv1MD5(
+			requestURI.String(),
+			s.privateIdentityUser(),
+			domain,
+			!s.usePlainDigestPlaceholder,
+		)
 	}
+	pani := s.pAccessNetworkInfo()
 
-	headers := make([]sipkit.Header, 0, 8)
+	headers := make([]sipkit.Header, 0, 14)
+	headers = append(headers, sipkit.Header{Name: "Expires", Value: "3600"})
+	if s.secAgreeEnabled() {
+		headers = append(headers,
+			sipkit.Header{Name: "Require", Value: "sec-agree"},
+			sipkit.Header{Name: "Proxy-Require", Value: "sec-agree"},
+		)
+	}
 	if s.supportedHeader != "" {
 		headers = append(headers, sipkit.Header{Name: "Supported", Value: s.supportedHeader})
 	}
 	if s.allowHeader != "" {
 		headers = append(headers, sipkit.Header{Name: "Allow", Value: s.allowHeader})
 	}
-	headers = append(headers, sipkit.Header{Name: "Expires", Value: "3600"})
+	if pani != "" && !s.usePlainDigestPlaceholder {
+		headers = append(headers, sipkit.Header{Name: "P-Access-Network-Info", Value: pani})
+	}
 	if authorization != "" {
 		headers = append(headers, sipkit.Header{Name: "Authorization", Value: authorization})
+	}
+	if pani != "" && s.usePlainDigestPlaceholder {
+		headers = append(headers, sipkit.Header{Name: "P-Access-Network-Info", Value: pani})
+	}
+	if userAgent := strings.TrimSpace(s.userAgent); userAgent != "" {
+		headers = append(headers, sipkit.Header{Name: "User-Agent", Value: userAgent})
+	}
+	if route := s.registerRouteHeaderValue(); route != "" {
+		headers = append(headers, sipkit.Header{Name: "Route", Value: route})
 	}
 	if securityClient := s.securityClientHeaderValue(); securityClient != "" {
 		headers = append(headers, sipkit.Header{Name: "Security-Client", Value: securityClient})
@@ -240,12 +286,9 @@ func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request
 			headers = append(headers, sipkit.Header{Name: "Security-Verify", Value: securityVerify})
 		}
 	}
-	if pani := s.pAccessNetworkInfo(); pani != "" {
-		headers = append(headers, sipkit.Header{Name: "P-Access-Network-Info", Value: pani})
-	}
 	return sipkit.BuildIMSRequest(sipkit.IMSRequestConfig{
 		Method:        sip.REGISTER,
-		RequestURI:    sipkit.SIPURI("", domain),
+		RequestURI:    requestURI,
 		From:          sipkit.SIPURI(user, domain),
 		To:            sipkit.SIPURI(user, domain),
 		Contact:       contact,
@@ -256,6 +299,83 @@ func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request
 		Transport:     s.transport,
 		Headers:       headers,
 	})
+}
+
+func (s *Service) registerContactParams() sip.HeaderParams {
+	params := sip.NewParams()
+	if s == nil {
+		return params
+	}
+	order := s.contactParamOrder
+	if len(order) == 0 {
+		order = defaultRegisterContactParamOrder
+	}
+	for _, raw := range order {
+		switch normalizeContactParamOrderToken(raw) {
+		case "access_type":
+			if accessType := s.registerContactAccessType(); accessType != "" {
+				params.Add("+g.3gpp.accesstype", quoteContactParamValue(accessType))
+			}
+		case "sip_instance":
+			if imei := s.imeiForSIPInstance(); imei != "" {
+				params.Add("+sip.instance", quoteContactParamValue(imsheaders.NormalizeSipInstance(imei)))
+			}
+		case "audio":
+			params.Add("audio", "")
+		case "smsip":
+			params.Add("+g.3gpp.smsip", "")
+		case "icsi_ref":
+			if icsi := registerICSIRefValue(s.icsiRef); icsi != "" {
+				params.Add("+g.3gpp.icsi-ref", quoteContactParamValue(icsi))
+			}
+		case "mid_call":
+			params.Add("+g.3gpp.mid-call", "")
+		case "srvcc_alerting":
+			params.Add("+g.3gpp.srvcc-alerting", "")
+		case "ps2cs_srvcc_orig_pre_alerting":
+			params.Add("+g.3gpp.ps2cs-srvcc-orig-pre-alerting", "")
+		}
+	}
+	return params
+}
+
+func registerContactPort(port int) int {
+	if port > 0 {
+		return port
+	}
+	return 5060
+}
+
+func registerContactURIParams(transport string) sip.HeaderParams {
+	params := sip.NewParams()
+	tp := strings.ToLower(strings.TrimSpace(transport))
+	if tp == "" {
+		tp = "udp"
+	}
+	params.Add("transport", tp)
+	return params
+}
+
+func (s *Service) registerContactAccessType() string {
+	if s == nil {
+		return ""
+	}
+	if accessType := strings.TrimSpace(s.contactAccessType); accessType != "" {
+		return accessType
+	}
+	return defaultRegisterContactAccessType
+}
+
+func (s *Service) registerRouteHeaderValue() string {
+	if s == nil {
+		return ""
+	}
+	for _, route := range s.routeSet {
+		if route = strings.TrimSpace(route); route != "" {
+			return route
+		}
+	}
+	return ""
 }
 
 func (s *Service) acceptREGISTER200(ctx context.Context, res *sip.Response) {
@@ -278,6 +398,11 @@ func (s *Service) acceptREGISTER200(ctx context.Context, res *sip.Response) {
 			IMSI:  s.imsi,
 			Time:  s.now(),
 		})
+	}
+	if s.smsReceiverReady() {
+		s.notifySMSReady(ctx, "inbound_transport_ready")
+	} else {
+		s.logSMSCapabilityPending("inbound_transport_pending")
 	}
 }
 
@@ -377,4 +502,225 @@ func (s *Service) registerRealm() string {
 		return strings.TrimSpace(s.domain)
 	}
 	return defaultIMSDomain(s.mcc, s.mnc)
+}
+
+func (s *Service) logREGISTERRequest(cseq uint32, auth bool, req *sip.Request) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	fields := s.registerLogFields(cseq, auth,
+		zap.String("local", sipAddrForLog(s.localHost, s.localPort)),
+		zap.String("remote", s.remoteAddr),
+		zap.String("transport", s.transport),
+		zap.Bool("sec_agree", s.secAgreeEnabled()),
+		zap.Bool("security_client_present", strings.TrimSpace(s.securityClientHeader) != ""),
+		zap.Bool("security_verify_present", strings.TrimSpace(s.securityVerifyHeader) != ""),
+	)
+	if req != nil {
+		securityClient := registerHeaderValueForLog(req, "Security-Client")
+		fields = append(fields,
+			zap.String("request_uri", req.Recipient.String()),
+			zap.Int("wire_len", len(req.String())),
+			zap.Bool("authorization_present", req.GetHeader("Authorization") != nil || req.GetHeader("Proxy-Authorization") != nil),
+			zap.String("contact", registerHeaderValueForLog(req, "Contact")),
+			zap.String("supported", registerHeaderValueForLog(req, "Supported")),
+			zap.String("allow", registerHeaderValueForLog(req, "Allow")),
+			zap.String("p_access_network_info", registerHeaderValueForLog(req, "P-Access-Network-Info")),
+			zap.Bool("user_agent_present", req.GetHeader("User-Agent") != nil),
+			zap.Bool("route_present", req.GetHeader("Route") != nil),
+			zap.String("route", registerHeaderValueForLog(req, "Route")),
+			zap.String("security_client", securityClient),
+			zap.Int("security_client_len", len(securityClient)),
+			zap.Strings("header_order", registerHeaderOrder(req)),
+		)
+	}
+	s.logger.Info("IMS REGISTER 发送", fields...)
+}
+
+func registerHeaderValueForLog(req *sip.Request, name string) string {
+	if req == nil {
+		return ""
+	}
+	header := req.GetHeader(name)
+	if header == nil {
+		return ""
+	}
+	return header.Value()
+}
+
+func registerHeaderOrder(req *sip.Request) []string {
+	if req == nil {
+		return nil
+	}
+	headers := req.Headers()
+	out := make([]string, 0, len(headers))
+	for _, h := range headers {
+		if h == nil {
+			continue
+		}
+		out = append(out, h.Name())
+	}
+	return out
+}
+
+func (s *Service) logREGISTERResponse(cseq uint32, auth bool, res *sip.Response, elapsed time.Duration) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	fields := s.registerLogFields(cseq, auth,
+		zap.Duration("elapsed", elapsed),
+		zap.Int64("elapsed_ms", elapsed.Milliseconds()),
+	)
+	if res != nil {
+		fields = append(fields,
+			zap.Int("code", res.StatusCode),
+			zap.String("reason", strings.TrimSpace(res.Reason)),
+			zap.Bool("www_authenticate_present", res.GetHeader("WWW-Authenticate") != nil),
+			zap.Bool("proxy_authenticate_present", res.GetHeader("Proxy-Authenticate") != nil),
+			zap.Bool("security_server_present", len(res.GetHeaders("Security-Server")) > 0),
+			zap.Int("expires_seconds", registerExpiresSeconds(res)),
+		)
+		// On non-success, dump the full response (status line + headers + body) so the
+		// P-CSCF's actual rejection reason (e.g. Warning header, Security-Server offer, or
+		// body text) is visible. The inbound ESP is already decrypted in userspace, so this
+		// plaintext is already in-process — we just hadn't been logging it.
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			raw := res.String()
+			if len(raw) > 2048 {
+				raw = raw[:2048] + "...(truncated)"
+			}
+			fields = append(fields, zap.String("res_raw", raw))
+		}
+	}
+	s.logger.Info("IMS REGISTER 响应", fields...)
+}
+
+func (s *Service) logREGISTERError(cseq uint32, auth bool, err error, elapsed time.Duration) {
+	if s == nil || s.logger == nil || err == nil {
+		return
+	}
+	s.logger.Warn("IMS REGISTER 传输失败",
+		append(s.registerLogFields(cseq, auth,
+			zap.Duration("elapsed", elapsed),
+			zap.Int64("elapsed_ms", elapsed.Milliseconds()),
+		), zap.Error(err))...,
+	)
+}
+
+func (s *Service) logREGISTERChallenge(headerName string, res *sip.Response) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	fields := s.registerLogFields(1, false,
+		zap.String("challenge_header", strings.TrimSpace(headerName)),
+		zap.Bool("security_server_present", res != nil && len(res.GetHeaders("Security-Server")) > 0),
+		zap.Bool("security_verify_saved", strings.TrimSpace(s.securityVerifyHeader) != ""),
+	)
+	s.logger.Info("IMS REGISTER 收到鉴权挑战", fields...)
+}
+
+func (s *Service) logREGISTERSuccess(res *sip.Response) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	expires := registerExpiresSeconds(res)
+	fields := []zap.Field{
+		zap.String("trace_id", s.traceID),
+		zap.String("device_id", s.deviceID),
+		zap.Int("code", 0),
+		zap.Int("expires_seconds", expires),
+		zap.String("next_refresh_in", registerRefreshDuration(expires).String()),
+		zap.String("sip_security_mode", s.registerSecurityMode()),
+		zap.String("verify", strings.TrimSpace(s.securityVerifyHeader)),
+	}
+	if res != nil {
+		fields[2] = zap.Int("code", res.StatusCode)
+	}
+	s.logger.Info("IMS REGISTER 成功", fields...)
+}
+
+func (s *Service) registerLogFields(cseq uint32, auth bool, fields ...zap.Field) []zap.Field {
+	out := []zap.Field{
+		zap.String("trace_id", s.traceID),
+		zap.String("device_id", s.deviceID),
+		zap.Uint32("cseq", cseq),
+		zap.Bool("auth", auth),
+	}
+	return append(out, fields...)
+}
+
+func (s *Service) registerSecurityMode() string {
+	if s == nil {
+		return "none"
+	}
+	if s.IPSec3GPPInstalled() || strings.TrimSpace(s.securityVerifyHeader) != "" {
+		return "ipsec3gpp"
+	}
+	return "none"
+}
+
+func registerExpiresSeconds(res *sip.Response) int {
+	if res == nil {
+		return 0
+	}
+	if h := res.GetHeader("Expires"); h != nil {
+		if seconds, ok := parseHeaderSeconds(h.Value()); ok {
+			return seconds
+		}
+	}
+	for _, h := range res.GetHeaders("Contact") {
+		if seconds, ok := parseHeaderParamSeconds(h.Value(), "expires"); ok {
+			return seconds
+		}
+	}
+	return 0
+}
+
+func parseHeaderSeconds(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if before, _, ok := strings.Cut(raw, ";"); ok {
+		raw = strings.TrimSpace(before)
+	}
+	if before, _, ok := strings.Cut(raw, ","); ok {
+		raw = strings.TrimSpace(before)
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseHeaderParamSeconds(raw, name string) (int, bool) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for _, part := range strings.Split(raw, ";") {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok || strings.ToLower(strings.TrimSpace(key)) != name {
+			continue
+		}
+		return parseHeaderSeconds(strings.Trim(strings.TrimSpace(value), `"`))
+	}
+	return 0, false
+}
+
+func registerRefreshDuration(expiresSeconds int) time.Duration {
+	if expiresSeconds <= 0 {
+		return 0
+	}
+	refreshSeconds := expiresSeconds * 4 / 5
+	if refreshSeconds <= 0 {
+		refreshSeconds = expiresSeconds
+	}
+	return time.Duration(refreshSeconds) * time.Second
+}
+
+func sipAddrForLog(host string, port int) string {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	if port <= 0 {
+		port = 5060
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
