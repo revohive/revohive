@@ -135,6 +135,42 @@ func TestServerFlowCloseKeepsInboundTransportReady(t *testing.T) {
 	}
 }
 
+func TestSingleConnListenerSignalsReadyAfterConnectionRegistration(t *testing.T) {
+	local, remote := net.Pipe()
+	t.Cleanup(func() { _ = remote.Close() })
+	listener := newSingleConnListener(local)
+	accepted, err := listener.Accept()
+	if err != nil || accepted != local {
+		t.Fatalf("first Accept() = %v, %v", accepted, err)
+	}
+	select {
+	case <-listener.Ready():
+		t.Fatal("listener became ready before the serving loop registered the connection")
+	default:
+	}
+	secondAccept := make(chan error, 1)
+	go func() {
+		_, err := listener.Accept()
+		secondAccept <- err
+	}()
+	select {
+	case <-listener.Ready():
+	case <-time.After(time.Second):
+		t.Fatal("listener did not publish registration readiness")
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	select {
+	case err := <-secondAccept:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("second Accept() error = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second Accept() did not stop after Close")
+	}
+}
+
 func TestInboundListenerFailurePublishesHealthFailure(t *testing.T) {
 	tx := &SIPNetworkTransport{
 		logger:                zap.NewNop(),
@@ -344,22 +380,23 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 				via.Params.Add("keep", "1")
 			}
 		}
-		if err := tx.Respond(res); err != nil {
-			responseErrors <- err
+		if err := tx.Respond(res); !isCompletedReliableServerResponse(req, err) {
+			responseErrors <- fmt.Errorf("REGISTER over %s: %w", req.Transport(), err)
 		}
 	})
 	server.OnMessage(func(req *sip.Request, tx sip.ServerTransaction) {
-		rpAcks <- req.String()
-		if err := tx.Respond(sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)); err != nil {
-			responseErrors <- err
+		if err := tx.Respond(sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)); !isCompletedReliableServerResponse(req, err) {
+			responseErrors <- fmt.Errorf("MESSAGE over %s: %w", req.Transport(), err)
+			return
 		}
+		rpAcks <- req.String()
 	})
 	server.OnSubscribe(func(req *sip.Request, tx sip.ServerTransaction) {
 		subscriptions <- sipRegisterObservation{transport: req.Transport(), source: req.Source(), wire: req.String()}
 		res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
 		res.AppendHeader(sip.NewHeader("Expires", "2695"))
-		if err := tx.Respond(res); err != nil {
-			responseErrors <- err
+		if err := tx.Respond(res); !isCompletedReliableServerResponse(req, err) {
+			responseErrors <- fmt.Errorf("SUBSCRIBE over %s: %w", req.Transport(), err)
 		}
 	})
 
@@ -369,8 +406,9 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	}
 	defer serverUDP.Close()
 	serverUDPErr := make(chan error, 1)
-	go func() { serverUDPErr <- server.ServeUDP(serverUDP) }()
-	if err := waitForSIPConnection(ctx, serverUA, "udp", serverUDP.LocalAddr().String(), serverUDPErr); err != nil {
+	readyServerUDP := newServeReadyPacketConn(serverUDP)
+	go func() { serverUDPErr <- server.ServeUDP(readyServerUDP) }()
+	if err := waitForSIPServeReady(ctx, "test P-CSCF udp", readyServerUDP.Ready(), serverUDPErr); err != nil {
 		t.Fatalf("server UDP ready: %v", err)
 	}
 	serverTCP, err := serverNetwork.ListenTCP(ctx, &net.TCPAddr{IP: serverIP, Port: 6000})
@@ -611,6 +649,7 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 	case <-ctx.Done():
 		t.Fatalf("RP-ACK timeout: %v", ctx.Err())
 	}
+	waitForRPAckJobsForTest(t, svc)
 
 	stats := tx.NetworkStats()
 	if stats.OutboundPackets == 0 || stats.InboundPackets == 0 || stats.OutboundErrors != 0 || stats.InboundErrors != 0 {
@@ -628,6 +667,16 @@ func TestServiceRegisterSwitchesUDPToProtectedTCPAndReceivesInboundMESSAGE(t *te
 		!strings.Contains(deregister.wire, "Expires: 0") || !strings.Contains(deregister.wire, ";expires=0") {
 		t.Fatalf("deregister after client flow replacement:\n%s", deregister.wire)
 	}
+}
+
+func isCompletedReliableServerResponse(req *sip.Request, err error) bool {
+	if err == nil {
+		return true
+	}
+	// sipgo uses a zero Timer J for reliable transports. It can terminate the
+	// server transaction after the final response is written but before Respond
+	// reads the FSM error, making successful TCP responses report termination.
+	return req != nil && strings.EqualFold(req.Transport(), "tcp") && errors.Is(err, sip.ErrTransactionTerminated)
 }
 
 func receiveRegisterObservation(t *testing.T, ctx context.Context, observations <-chan sipRegisterObservation) sipRegisterObservation {

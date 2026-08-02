@@ -191,6 +191,10 @@ type Service struct {
 	closeOnce                   sync.Once
 	closeDone                   chan struct{}
 	closeErr                    error
+	rpAckMu                     sync.Mutex
+	rpAckStopped                bool
+	rpAckJobs                   sync.WaitGroup
+	rpAckRetryDelays            []time.Duration
 	pendingReportMu             sync.Mutex
 	pendingReportByCallID       map[string]*smsPendingReport
 	pendingReportByNormID       map[string]*smsPendingReport
@@ -313,6 +317,7 @@ func NewService(cfg Config) *Service {
 		businessCtx:                 businessCtx,
 		businessCancel:              businessCancel,
 		closeDone:                   make(chan struct{}),
+		rpAckRetryDelays:            defaultRPAckRetryDelays(),
 	}
 }
 

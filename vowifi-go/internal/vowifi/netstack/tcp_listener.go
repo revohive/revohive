@@ -15,6 +15,8 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+var ErrLocalTCPEndpointBusy = errors.New("netstack: local TCP endpoint is still busy")
+
 const tcpListenBacklog = 4096
 
 // tcpListener mirrors gonet.TCPListener but configures the accepted tcpip
@@ -150,8 +152,12 @@ func dialTCPWithKeepalive(
 		tcpErr = ep.LastError()
 	}
 	if tcpErr != nil {
+		var connectErr error = errors.New(tcpErr.String())
+		if _, busy := tcpErr.(*tcpip.ErrBadLocalAddress); busy && localAddr != (tcpip.FullAddress{}) {
+			connectErr = fmt.Errorf("%w: %s", ErrLocalTCPEndpointBusy, tcpErr.String())
+		}
 		return fail(&net.OpError{
-			Op: "connect", Net: "tcp", Addr: tcpFullAddress(remoteAddr), Err: errors.New(tcpErr.String()),
+			Op: "connect", Net: "tcp", Addr: tcpFullAddress(remoteAddr), Err: connectErr,
 		})
 	}
 	if err := configureTCPKeepalive(ep, period); err != nil {

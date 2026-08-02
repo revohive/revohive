@@ -81,6 +81,7 @@ type SIPNetworkTransport struct {
 	serverFlowLastRead      time.Time
 	serverFlowLastMsg       time.Time
 	serverFlowRemote        string
+	serverFlows             map[uint64]*serverFlowConn
 	logger                  *zap.Logger
 
 	closeOnce sync.Once
@@ -200,6 +201,7 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		sipDump:             sipDump,
 		bootstrapServeDone:  make(chan struct{}),
 		inboundHandlers:     make(map[sip.RequestMethod]SIPInboundHandler),
+		serverFlows:         make(map[uint64]*serverFlowConn),
 		logger:              logger,
 	}
 	return t, nil
@@ -273,9 +275,10 @@ func (t *SIPNetworkTransport) StartInbound(ctx context.Context) error {
 	t.mu.Unlock()
 
 	errCh := make(chan error, 1)
+	serveConn := newServeReadyPacketConn(t.bootstrapConn)
 	go func() {
 		defer close(done)
-		if err := t.server.ServeUDP(t.bootstrapConn); err != nil && runCtx.Err() == nil {
+		if err := t.server.ServeUDP(serveConn); err != nil && runCtx.Err() == nil {
 			errCh <- err
 		}
 	}()
@@ -283,7 +286,7 @@ func (t *SIPNetworkTransport) StartInbound(ctx context.Context) error {
 		<-runCtx.Done()
 		_ = t.Close()
 	}()
-	if err := waitForSIPConnection(ctx, t.ua, "udp", t.bootstrapConn.LocalAddr().String(), errCh); err != nil {
+	if err := waitForSIPServeReady(ctx, "udp", serveConn.Ready(), errCh); err != nil {
 		cancel()
 		return err
 	}
@@ -385,15 +388,21 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 	if err != nil {
 		return nil, err
 	}
+	var inboundDone chan struct{}
 	fail := func(err error, flow *protectedClientFlow, listener net.Listener) (func() error, error) {
+		var cleanupErr error
 		if flow != nil {
-			_ = flow.Close()
+			cleanupErr = errors.Join(cleanupErr, flow.Close())
 		}
 		if listener != nil {
-			_ = listener.Close()
+			cleanupErr = errors.Join(cleanupErr, listener.Close())
+			if inboundDone != nil {
+				<-inboundDone
+			}
+			cleanupErr = errors.Join(cleanupErr, t.closeServerFlows())
 		}
-		_ = removeTransform()
-		return nil, err
+		cleanupErr = errors.Join(cleanupErr, removeTransform())
+		return nil, errors.Join(err, cleanupErr)
 	}
 
 	inboundListener, err := t.network.ListenTCPKeepalive(ctx, &net.TCPAddr{IP: t.localIP, Port: policy.FlowS.LocalPort}, sipTCPKeepalivePeriod)
@@ -405,8 +414,10 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 		inboundObserver = t.sipDump.observe
 	}
 	inboundListener = &observedListener{Listener: inboundListener, observer: inboundObserver, onAccept: t.observeServerFlow}
+	readyInboundListener := newServeReadyListener(inboundListener)
+	inboundListener = readyInboundListener
 	inboundErrCh := make(chan error, 1)
-	inboundDone := make(chan struct{})
+	inboundDone = make(chan struct{})
 	go func() {
 		defer close(inboundDone)
 		defer close(inboundErrCh)
@@ -414,6 +425,9 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 			inboundErrCh <- err
 		}
 	}()
+	if err := waitForSIPServeReady(ctx, "tcp listener", readyInboundListener.Ready(), inboundErrCh); err != nil {
+		return fail(err, nil, inboundListener)
+	}
 
 	protectedFlow, err := t.openProtectedClientFlow(ctx, policy.FlowC.LocalPort, policy.FlowC.RemotePort)
 	if err != nil {
@@ -480,6 +494,7 @@ func (t *SIPNetworkTransport) InstallIPSec3GPP(ctx context.Context, policy ipsec
 			t.clientFlowMu.Unlock()
 			cleanupErr = errors.Join(cleanupErr, inboundListener.Close())
 			<-inboundDone
+			cleanupErr = errors.Join(cleanupErr, t.closeServerFlows())
 			for _, remove := range transformCleanups {
 				if remove != nil {
 					cleanupErr = errors.Join(cleanupErr, remove())
@@ -773,11 +788,7 @@ func sipPortFromAddr(raw string) int {
 }
 
 func (t *SIPNetworkTransport) openProtectedClientFlow(ctx context.Context, localPort, remotePort int) (*protectedClientFlow, error) {
-	conn, err := t.network.DialContextKeepalive(ctx, tcpNetworkForIP(t.localIP),
-		&net.TCPAddr{IP: t.localIP, Port: localPort},
-		&net.TCPAddr{IP: t.remoteIP, Port: remotePort},
-		sipTCPKeepalivePeriod,
-	)
+	conn, err := t.dialProtectedClientFlow(ctx, localPort, remotePort)
 	if err != nil {
 		return nil, err
 	}
@@ -804,7 +815,7 @@ func (t *SIPNetworkTransport) openProtectedClientFlow(ctx context.Context, local
 			serveErr <- err
 		}
 	}()
-	if err := waitForSIPConnection(ctx, t.ua, "tcp", flow.conn.LocalAddr().String(), serveErr); err != nil {
+	if err := waitForSIPServeReady(ctx, "tcp client flow", flow.feed.Ready(), serveErr); err != nil {
 		_ = flow.Close()
 		return nil, err
 	}
@@ -819,6 +830,57 @@ func (t *SIPNetworkTransport) openProtectedClientFlow(ctx context.Context, local
 		zap.Duration("tcp_keepalive_period", sipTCPKeepalivePeriod),
 	)
 	return flow, nil
+}
+
+func (t *SIPNetworkTransport) dialProtectedClientFlow(ctx context.Context, localPort, remotePort int) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	retryCtx, cancel := context.WithTimeout(ctx, sipTransportReadyTimeout)
+	defer cancel()
+	localAddr := &net.TCPAddr{IP: t.localIP, Port: localPort}
+	remoteAddr := &net.TCPAddr{IP: t.remoteIP, Port: remotePort}
+	delay := time.Millisecond
+	attempts := 0
+	for {
+		conn, err := t.network.DialContextKeepalive(retryCtx, tcpNetworkForIP(t.localIP),
+			localAddr, remoteAddr, sipTCPKeepalivePeriod)
+		if err == nil {
+			if attempts > 0 {
+				t.logger.Debug("IMS protected client TCP endpoint released and rebound",
+					zap.Int("retries", attempts),
+					zap.String("local", localAddr.String()),
+					zap.String("remote", remoteAddr.String()),
+				)
+			}
+			return conn, nil
+		}
+		if !errors.Is(err, imsnet.ErrLocalTCPEndpointBusy) {
+			return nil, err
+		}
+		attempts++
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+			if delay < 50*time.Millisecond {
+				delay *= 2
+				if delay > 50*time.Millisecond {
+					delay = 50 * time.Millisecond
+				}
+			}
+		case <-retryCtx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("IMS protected client TCP endpoint did not become reusable: %w", err)
+		}
+	}
 }
 
 func (t *SIPNetworkTransport) ensureProtectedClientFlow(ctx context.Context) error {
@@ -856,9 +918,8 @@ func (t *SIPNetworkTransport) ensureProtectedClientFlow(ctx context.Context) err
 		return nil
 	}
 	if flow != nil {
-		_ = flow.Close()
-		if err := waitForSIPConnectionGone(ctx, t.ua, "tcp", flow.conn.LocalAddr().String()); err != nil {
-			return err
+		if err := flow.Close(); err != nil {
+			return fmt.Errorf("close previous IMS protected SIP client flow: %w", err)
 		}
 	}
 
@@ -1007,6 +1068,16 @@ func (t *SIPNetworkTransport) observeServerFlow(conn net.Conn) net.Conn {
 	t.serverFlowLastRead = time.Time{}
 	t.serverFlowLastMsg = time.Time{}
 	t.serverFlowRemote = remote
+	flow := newServerFlowConn(
+		conn,
+		func(n int) { t.recordServerFlowRead(flowID, n) },
+		func(err error) { t.recordServerFlowEnd(flowID, err) },
+		func() { t.releaseServerFlow(flowID) },
+	)
+	if t.serverFlows == nil {
+		t.serverFlows = make(map[uint64]*serverFlowConn)
+	}
+	t.serverFlows[flowID] = flow
 	t.mu.Unlock()
 	t.logger.Info("IMS server TCP flow 已建立",
 		zap.Uint64("flow_id", flowID),
@@ -1014,11 +1085,42 @@ func (t *SIPNetworkTransport) observeServerFlow(conn net.Conn) net.Conn {
 		zap.String("remote", remote),
 		zap.Duration("tcp_keepalive_period", sipTCPKeepalivePeriod),
 	)
-	return &serverFlowConn{
-		Conn:   conn,
-		onRead: func(n int) { t.recordServerFlowRead(flowID, n) },
-		onEnd:  func(err error) { t.recordServerFlowEnd(flowID, err) },
+	return flow
+}
+
+func (t *SIPNetworkTransport) releaseServerFlow(flowID uint64) {
+	if t == nil {
+		return
 	}
+	t.mu.Lock()
+	delete(t.serverFlows, flowID)
+	t.mu.Unlock()
+}
+
+func (t *SIPNetworkTransport) closeServerFlows() error {
+	if t == nil {
+		return nil
+	}
+	t.mu.RLock()
+	flows := make([]*serverFlowConn, 0, len(t.serverFlows))
+	for _, flow := range t.serverFlows {
+		flows = append(flows, flow)
+	}
+	t.mu.RUnlock()
+	var closeErr error
+	for _, flow := range flows {
+		closeErr = errors.Join(closeErr, flow.Shutdown())
+	}
+	deadline := time.NewTimer(sipTransportReadyTimeout)
+	defer deadline.Stop()
+	for _, flow := range flows {
+		select {
+		case <-flow.Closed():
+		case <-deadline.C:
+			return errors.Join(closeErr, errors.New("IMS SIP server connection owner did not release flow"))
+		}
+	}
+	return closeErr
 }
 
 func (t *SIPNetworkTransport) recordServerFlowRead(flowID uint64, bytes int) {
@@ -1195,45 +1297,30 @@ func (t *SIPNetworkTransport) handleInboundRequest(req *sip.Request, tx sip.Serv
 	_ = t.server.WriteResponse(res)
 }
 
-func waitForSIPConnection(ctx context.Context, ua *sipgo.UserAgent, network, addr string, serveErr <-chan error) error {
-	readyCtx, cancel := context.WithTimeout(ctx, sipTransportReadyTimeout)
-	defer cancel()
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if conn, err := ua.TransportLayer().GetConnection(network, addr); err == nil {
-			conn.TryClose()
-			return nil
-		}
-		select {
-		case err := <-serveErr:
-			if err == nil {
-				return fmt.Errorf("IMS SIP %s transport stopped before ready", network)
-			}
-			return err
-		case <-ticker.C:
-		case <-readyCtx.Done():
-			return fmt.Errorf("IMS SIP %s transport did not become ready: %w", network, readyCtx.Err())
-		}
+func waitForSIPServeReady(ctx context.Context, role string, ready <-chan struct{}, serveErr <-chan error) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-}
-
-func waitForSIPConnectionGone(ctx context.Context, ua *sipgo.UserAgent, network, addr string) error {
+	if ready == nil {
+		return fmt.Errorf("IMS SIP %s readiness signal unavailable", role)
+	}
 	readyCtx, cancel := context.WithTimeout(ctx, sipTransportReadyTimeout)
 	defer cancel()
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for {
-		conn, err := ua.TransportLayer().GetConnection(network, addr)
-		if err != nil {
-			return nil
+	select {
+	case <-ready:
+		return nil
+	default:
+	}
+	select {
+	case <-ready:
+		return nil
+	case err, ok := <-serveErr:
+		if !ok || err == nil {
+			return fmt.Errorf("IMS SIP %s stopped before ready", role)
 		}
-		conn.TryClose()
-		select {
-		case <-ticker.C:
-		case <-readyCtx.Done():
-			return fmt.Errorf("IMS SIP %s transport connection did not close: %w", network, readyCtx.Err())
-		}
+		return err
+	case <-readyCtx.Done():
+		return fmt.Errorf("IMS SIP %s did not become ready: %w", role, readyCtx.Err())
 	}
 }
 
@@ -1277,7 +1364,7 @@ func tcpNetworkForIP(ip net.IP) string {
 
 type protectedClientFlow struct {
 	id        uint64
-	conn      net.Conn
+	conn      *clientFlowConn
 	keepalive *sipFramingConn
 	feed      *singleConnListener
 	serveDone chan struct{}
@@ -1297,7 +1384,7 @@ func newProtectedClientFlow(id uint64, keepalive *sipFramingConn, onEnd func(*pr
 		ended:     make(chan struct{}),
 		onEnd:     onEnd,
 	}
-	flow.conn = &clientFlowConn{Conn: keepalive, onEnd: flow.finish}
+	flow.conn = newClientFlowConn(keepalive, flow.finish)
 	flow.feed = newSingleConnListener(flow.conn)
 	return flow
 }
@@ -1333,17 +1420,40 @@ func (f *protectedClientFlow) Close() error {
 	}
 	f.closeOnce.Do(func() {
 		_ = f.feed.Close()
-		f.closeErr = f.conn.Close()
+		f.closeErr = errors.Join(f.closeErr, f.keepalive.Close())
 		f.finish(f.closeErr)
 		<-f.serveDone
+		if f.feed.Registered() {
+			timer := time.NewTimer(sipTransportReadyTimeout)
+			select {
+			case <-f.conn.Closed():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			case <-timer.C:
+				f.closeErr = errors.Join(f.closeErr, errors.New("IMS SIP client connection owner did not release flow"))
+			}
+		} else {
+			f.closeErr = errors.Join(f.closeErr, f.conn.Close())
+		}
 	})
 	return f.closeErr
 }
 
 type clientFlowConn struct {
 	net.Conn
-	onEnd   func(error)
-	endOnce sync.Once
+	onEnd     func(error)
+	endOnce   sync.Once
+	closed    chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newClientFlowConn(conn net.Conn, onEnd func(error)) *clientFlowConn {
+	return &clientFlowConn{Conn: conn, onEnd: onEnd, closed: make(chan struct{})}
 }
 
 func (c *clientFlowConn) Read(buf []byte) (int, error) {
@@ -1369,9 +1479,24 @@ func (c *clientFlowConn) Write(buf []byte) (int, error) {
 }
 
 func (c *clientFlowConn) Close() error {
-	err := c.Conn.Close()
-	c.finish(err)
-	return err
+	if c == nil {
+		return nil
+	}
+	c.closeOnce.Do(func() {
+		c.closeErr = c.Conn.Close()
+		c.finish(c.closeErr)
+		close(c.closed)
+	})
+	return c.closeErr
+}
+
+func (c *clientFlowConn) Closed() <-chan struct{} {
+	if c == nil {
+		closed := make(chan struct{})
+		close(closed)
+		return closed
+	}
+	return c.closed
 }
 
 func (c *clientFlowConn) finish(err error) {
@@ -1386,23 +1511,38 @@ func (c *clientFlowConn) finish(err error) {
 }
 
 type singleConnListener struct {
+	mu        sync.Mutex
 	conn      net.Conn
-	acceptOne sync.Once
-	closed    chan struct{}
-	closeOnce sync.Once
+	accepted  bool
+	closed    bool
+	closedCh  chan struct{}
+	ready     chan struct{}
+	readyOnce sync.Once
 }
 
 func newSingleConnListener(conn net.Conn) *singleConnListener {
-	return &singleConnListener{conn: conn, closed: make(chan struct{})}
+	return &singleConnListener{conn: conn, closedCh: make(chan struct{}), ready: make(chan struct{})}
 }
 
 func (l *singleConnListener) Accept() (net.Conn, error) {
-	var conn net.Conn
-	l.acceptOne.Do(func() { conn = l.conn })
-	if conn != nil {
+	if l == nil {
+		return nil, net.ErrClosed
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if !l.accepted {
+		l.accepted = true
+		conn := l.conn
+		l.mu.Unlock()
 		return conn, nil
 	}
-	<-l.closed
+	l.readyOnce.Do(func() { close(l.ready) })
+	closed := l.closedCh
+	l.mu.Unlock()
+	<-closed
 	return nil, net.ErrClosed
 }
 
@@ -1410,8 +1550,32 @@ func (l *singleConnListener) Close() error {
 	if l == nil {
 		return nil
 	}
-	l.closeOnce.Do(func() { close(l.closed) })
+	l.mu.Lock()
+	if !l.closed {
+		l.closed = true
+		close(l.closedCh)
+	}
+	l.mu.Unlock()
 	return nil
+}
+
+func (l *singleConnListener) Ready() <-chan struct{} {
+	if l == nil {
+		return nil
+	}
+	return l.ready
+}
+
+func (l *singleConnListener) Registered() bool {
+	if l == nil {
+		return false
+	}
+	select {
+	case <-l.ready:
+		return true
+	default:
+		return false
+	}
 }
 
 func (l *singleConnListener) Addr() net.Addr {
@@ -1419,6 +1583,50 @@ func (l *singleConnListener) Addr() net.Addr {
 		return nil
 	}
 	return l.conn.LocalAddr()
+}
+
+type serveReadyPacketConn struct {
+	net.PacketConn
+	ready     chan struct{}
+	readyOnce sync.Once
+}
+
+func newServeReadyPacketConn(conn net.PacketConn) *serveReadyPacketConn {
+	return &serveReadyPacketConn{PacketConn: conn, ready: make(chan struct{})}
+}
+
+func (c *serveReadyPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
+	c.readyOnce.Do(func() { close(c.ready) })
+	return c.PacketConn.ReadFrom(buf)
+}
+
+func (c *serveReadyPacketConn) Ready() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	return c.ready
+}
+
+type serveReadyListener struct {
+	net.Listener
+	ready     chan struct{}
+	readyOnce sync.Once
+}
+
+func newServeReadyListener(listener net.Listener) *serveReadyListener {
+	return &serveReadyListener{Listener: listener, ready: make(chan struct{})}
+}
+
+func (l *serveReadyListener) Accept() (net.Conn, error) {
+	l.readyOnce.Do(func() { close(l.ready) })
+	return l.Listener.Accept()
+}
+
+func (l *serveReadyListener) Ready() <-chan struct{} {
+	if l == nil {
+		return nil
+	}
+	return l.ready
 }
 
 type observedPacketConn struct {
@@ -1478,20 +1686,36 @@ func (l *observedListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	wrapped, err := wrapStableSIPConn(&observedConn{Conn: conn, observer: l.observer})
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	conn = wrapped
 	if l.onAccept != nil {
 		conn = l.onAccept(conn)
 		if conn == nil {
 			return nil, errors.New("IMS SIP server flow observer rejected connection")
 		}
 	}
-	return wrapStableSIPConn(&observedConn{Conn: conn, observer: l.observer})
+	return conn, nil
 }
 
 type serverFlowConn struct {
 	net.Conn
-	onRead  func(int)
-	onEnd   func(error)
-	endOnce sync.Once
+	onRead    func(int)
+	onEnd     func(error)
+	onClosed  func()
+	endOnce   sync.Once
+	closeOnce sync.Once
+	closed    chan struct{}
+	closeErr  error
+}
+
+func newServerFlowConn(conn net.Conn, onRead func(int), onEnd func(error), onClosed func()) *serverFlowConn {
+	return &serverFlowConn{
+		Conn: conn, onRead: onRead, onEnd: onEnd, onClosed: onClosed, closed: make(chan struct{}),
+	}
 }
 
 func (c *serverFlowConn) Read(buf []byte) (int, error) {
@@ -1509,9 +1733,36 @@ func (c *serverFlowConn) Read(buf []byte) (int, error) {
 }
 
 func (c *serverFlowConn) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.closeOnce.Do(func() {
+		c.closeErr = c.Conn.Close()
+		c.finish(c.closeErr)
+		close(c.closed)
+		if c.onClosed != nil {
+			c.onClosed()
+		}
+	})
+	return c.closeErr
+}
+
+func (c *serverFlowConn) Shutdown() error {
+	if c == nil || c.Conn == nil {
+		return nil
+	}
 	err := c.Conn.Close()
 	c.finish(err)
 	return err
+}
+
+func (c *serverFlowConn) Closed() <-chan struct{} {
+	if c == nil {
+		closed := make(chan struct{})
+		close(closed)
+		return closed
+	}
+	return c.closed
 }
 
 func (c *serverFlowConn) finish(err error) {

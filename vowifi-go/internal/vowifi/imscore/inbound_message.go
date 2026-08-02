@@ -16,17 +16,26 @@ import (
 
 const rpAckTransactionTimeout = 5 * time.Second
 
+var rpAckRetrySchedule = [...]time.Duration{
+	50 * time.Millisecond,
+	time.Second,
+	2 * time.Second,
+	4 * time.Second,
+}
+
 type InboundSMSResult struct {
-	Kind          string
-	MessageRef    byte
-	Sender        string
-	Content       string
-	Report        smscodec.StatusReport
-	DeliveryState string
-	SIPResponse   *sip.Response
-	AckRequest    *sip.Request
-	AckSIPCode    int
-	AckError      string
+	Kind           string
+	MessageRef     byte
+	Sender         string
+	Content        string
+	Report         smscodec.StatusReport
+	DeliveryState  string
+	SIPResponse    *sip.Response
+	AckRequest     *sip.Request
+	AckSIPCode     int
+	AckError       string
+	fragmentAckKey string
+	fragmentAckSeq int
 }
 
 func (s *Service) HandleInboundMESSAGE(ctx context.Context, req *sip.Request) (InboundSMSResult, error) {
@@ -35,8 +44,11 @@ func (s *Service) HandleInboundMESSAGE(ctx context.Context, req *sip.Request) (I
 
 func (s *Service) handleInboundMESSAGEFromTransport(ctx context.Context, req *sip.Request) (*sip.Response, error) {
 	out, err := s.handleInboundMESSAGE(ctx, req, false)
-	if out.AckRequest != nil {
-		s.sendRPAckAsync(ctx, out.AckRequest)
+	if err == nil && out.AckRequest != nil {
+		if ackErr := s.sendRPAckAsync(rpAckJobFromResult(out)); ackErr != nil {
+			res := sip.NewResponseFromRequest(req, sip.StatusServiceUnavailable, "Service Unavailable", nil)
+			return res, ackErr
+		}
 	}
 	return out.SIPResponse, err
 }
@@ -50,6 +62,10 @@ func (s *Service) handleInboundMESSAGE(ctx context.Context, req *sip.Request, se
 	}
 	if req == nil {
 		return InboundSMSResult{}, errors.New("IMS inbound MESSAGE request is nil")
+	}
+	if s.closing.Load() {
+		res := sip.NewResponseFromRequest(req, sip.StatusServiceUnavailable, "Service Unavailable", nil)
+		return InboundSMSResult{Kind: "service-unavailable", SIPResponse: res}, ErrNotRegistered
 	}
 	if req.Method != sip.MESSAGE {
 		res := sip.NewResponseFromRequest(req, sip.StatusMethodNotAllowed, "Method Not Allowed", nil)
@@ -105,13 +121,16 @@ func (s *Service) handleInboundRPData(ctx context.Context, req *sip.Request, rpd
 		SIPResponse: sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil),
 	}
 	if report, err := smscodec.ParseStatusReportTPDU(parsed.UserData); err == nil {
+		if err := s.prepareRPAck(req, &out, rpMR); err != nil {
+			return out, err
+		}
 		state, cause, errText := statusReportDeliveryState(report.Status)
 		out.Kind = "status-report"
 		out.Report = report
 		out.DeliveryState = state
 		s.markInboundDeliveryReport(req, int(report.MessageRef), state, sip.StatusOK, cause, errText)
 		s.maybeNotifySMSReady(ctx)
-		s.attachRPAck(ctx, req, &out, rpMR, sendAckSync)
+		s.completeRPAck(ctx, &out, sendAckSync)
 		return out, nil
 	}
 
@@ -119,6 +138,9 @@ func (s *Service) handleInboundRPData(ctx context.Context, req *sip.Request, rpd
 	if err != nil {
 		res := sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Bad Request", nil)
 		return InboundSMSResult{Kind: "bad-tpdu", SIPResponse: res}, err
+	}
+	if err := s.prepareRPAck(req, &out, rpMR); err != nil {
+		return out, err
 	}
 	if strings.TrimSpace(sender) == "" {
 		sender = parsed.Originator
@@ -137,8 +159,9 @@ func (s *Service) handleInboundRPData(ctx context.Context, req *sip.Request, rpd
 			out.Kind = "fragment"
 			out.Sender = sender
 			out.Content = ""
-			s.attachRPAck(ctx, req, &out, rpMR, sendAckSync)
-			s.markFragmentAcked(fragmentAckKey, fragmentAckSeq)
+			out.fragmentAckKey = fragmentAckKey
+			out.fragmentAckSeq = fragmentAckSeq
+			s.completeRPAck(ctx, &out, sendAckSync)
 			return out, nil
 		}
 		text = assembled.Content
@@ -153,21 +176,28 @@ func (s *Service) handleInboundRPData(ctx context.Context, req *sip.Request, rpd
 			Time:    ts,
 		})
 	}
-	s.attachRPAck(ctx, req, &out, rpMR, sendAckSync)
-	s.markFragmentAcked(fragmentAckKey, fragmentAckSeq)
+	out.fragmentAckKey = fragmentAckKey
+	out.fragmentAckSeq = fragmentAckSeq
+	s.completeRPAck(ctx, &out, sendAckSync)
 	return out, nil
 }
 
-func (s *Service) attachRPAck(ctx context.Context, req *sip.Request, out *InboundSMSResult, rpMR byte, sendSync bool) {
+func (s *Service) prepareRPAck(req *sip.Request, out *InboundSMSResult, rpMR byte) error {
 	ackReq, err := s.buildRPAckMESSAGE(req, rpMR)
-	if err != nil {
+	if err == nil {
+		out.AckRequest = ackReq
+		return nil
+	}
+	out.Kind = "rp-ack-build-failed"
+	out.SIPResponse = sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "Internal Server Error", nil)
+	return fmt.Errorf("build IMS MT RP-ACK: %w", err)
+}
+
+func (s *Service) completeRPAck(ctx context.Context, out *InboundSMSResult, sendSync bool) {
+	if out == nil || out.AckRequest == nil || s.sipTx == nil || !sendSync {
 		return
 	}
-	out.AckRequest = ackReq
-	if s.sipTx == nil || !sendSync {
-		return
-	}
-	res, err := s.sendRPAckWithRetry(ctx, ackReq)
+	res, err := s.sendRPAckWithRetry(ctx, out.AckRequest)
 	if err != nil || res == nil {
 		if err != nil {
 			out.AckError = err.Error()
@@ -175,6 +205,7 @@ func (s *Service) attachRPAck(ctx context.Context, req *sip.Request, out *Inboun
 		return
 	}
 	out.AckSIPCode = res.StatusCode
+	s.markFragmentAcked(out.fragmentAckKey, out.fragmentAckSeq)
 }
 
 func (s *Service) sendRPAck(ctx context.Context, ackReq *sip.Request) (*sip.Response, error) {
@@ -208,23 +239,13 @@ func (s *Service) sendRPAck(ctx context.Context, ackReq *sip.Request) (*sip.Resp
 }
 
 func (s *Service) sendRPAckWithRetry(ctx context.Context, ackReq *sip.Request) (*sip.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var lastErr error
-	delay := 50 * time.Millisecond
-	for attempt := 0; attempt < 4; attempt++ {
-		if attempt > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				return nil, ctx.Err()
-			case <-timer.C:
-			}
-			delay *= 2
+	for _, delay := range s.currentRPAckRetryDelays() {
+		if err := waitForRPAckAttempt(ctx, delay); err != nil {
+			return nil, err
 		}
 		res, err := s.sendRPAck(ctx, ackReq)
 		if err == nil {
@@ -237,6 +258,36 @@ func (s *Service) sendRPAckWithRetry(ctx context.Context, ackReq *sip.Request) (
 	}
 	s.reportRPAckFailure(ackReq, lastErr)
 	return nil, lastErr
+}
+
+func defaultRPAckRetryDelays() []time.Duration {
+	return append([]time.Duration(nil), rpAckRetrySchedule[:]...)
+}
+
+func (s *Service) currentRPAckRetryDelays() []time.Duration {
+	if s == nil || len(s.rpAckRetryDelays) == 0 {
+		return defaultRPAckRetryDelays()
+	}
+	return append([]time.Duration(nil), s.rpAckRetryDelays...)
+}
+
+func waitForRPAckAttempt(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			return nil
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Service) reportRPAckFailure(ackReq *sip.Request, err error) {
@@ -262,16 +313,49 @@ func (s *Service) reportRPAckFailure(ackReq *sip.Request, err error) {
 	s.TriggerFastReconnect("mt_rp_ack_failed")
 }
 
-func (s *Service) sendRPAckAsync(ctx context.Context, ackReq *sip.Request) {
-	if s == nil || s.sipTx == nil || ackReq == nil {
+type rpAckJob struct {
+	request     *sip.Request
+	fragmentKey string
+	fragmentSeq int
+}
+
+func rpAckJobFromResult(out InboundSMSResult) rpAckJob {
+	return rpAckJob{
+		request:     out.AckRequest,
+		fragmentKey: out.fragmentAckKey,
+		fragmentSeq: out.fragmentAckSeq,
+	}
+}
+
+func (s *Service) sendRPAckAsync(job rpAckJob) error {
+	if s == nil || s.sipTx == nil || job.request == nil {
+		return ErrNoSIPTransport
+	}
+	s.rpAckMu.Lock()
+	if s.rpAckStopped || s.closing.Load() {
+		s.rpAckMu.Unlock()
+		return ErrNotRegistered
+	}
+	s.rpAckJobs.Add(1)
+	s.rpAckMu.Unlock()
+	go func() {
+		defer s.rpAckJobs.Done()
+		ctx, cancel := s.businessTransactionContext(context.Background())
+		defer cancel()
+		if _, err := s.sendRPAckWithRetry(ctx, job.request); err == nil {
+			s.markFragmentAcked(job.fragmentKey, job.fragmentSeq)
+		}
+	}()
+	return nil
+}
+
+func (s *Service) stopRPAckJobs() {
+	if s == nil {
 		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	go func() {
-		_, _ = s.sendRPAckWithRetry(context.WithoutCancel(ctx), ackReq)
-	}()
+	s.rpAckMu.Lock()
+	s.rpAckStopped = true
+	s.rpAckMu.Unlock()
 }
 
 func (s *Service) markInboundDeliveryReport(req *sip.Request, rpMR int, state string, sipCode int, rpCause int, errText string) {

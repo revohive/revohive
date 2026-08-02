@@ -88,9 +88,11 @@ func (s *Service) CloseContext(ctx context.Context) error {
 
 func (s *Service) shutdown(ctx context.Context) error {
 	s.closing.Store(true)
+	s.stopRPAckJobs()
 	if s.businessCancel != nil {
 		s.businessCancel()
 	}
+	s.rpAckJobs.Wait()
 	s.startMu.Lock()
 	cancel := s.cancel
 	inboundCancel := s.inboundCancel
