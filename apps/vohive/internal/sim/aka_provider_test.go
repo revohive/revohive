@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	swusim "github.com/iniwex5/vowifi-go/engine/sim"
+	swusim "github.com/iniwex5/vowifi-go/simauth"
 )
 
 var _ swusim.AKAProvider = (*ATAKAProvider)(nil)

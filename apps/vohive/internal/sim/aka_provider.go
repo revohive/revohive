@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/iniwex5/vohive/pkg/logger"
-	swusim "github.com/iniwex5/vowifi-go/engine/sim"
+	swusim "github.com/iniwex5/vowifi-go/simauth"
 )
 
 // ATModem 定义 simauth 所需的 Modem 能力接口。

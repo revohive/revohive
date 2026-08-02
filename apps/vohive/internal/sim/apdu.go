@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/iniwex5/vohive/pkg/logger"
-	swusim "github.com/iniwex5/vowifi-go/engine/sim"
+	swusim "github.com/iniwex5/vowifi-go/simauth"
 )
 
 // BuildUSIMAuthAPDU 构造 USIM AKA 鉴权 APDU（RAND/AUTN），用于逻辑通道下发。

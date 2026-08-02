@@ -19,9 +19,9 @@ func TestVoWiFiHostImportsApprovedPublicPackages(t *testing.T) {
 		"github.com/iniwex5/vowifi-go/runtimehost/eventhost":   true,
 		"github.com/iniwex5/vowifi-go/runtimehost/identity":    true,
 		"github.com/iniwex5/vowifi-go/runtimehost/messaging":   true,
-		"github.com/iniwex5/vowifi-go/runtimehost/simauth":     true,
 		"github.com/iniwex5/vowifi-go/runtimehost/voiceclient": true,
 		"github.com/iniwex5/vowifi-go/runtimehost/voicehost":   true,
+		"github.com/iniwex5/vowifi-go/simauth":                 true,
 		"github.com/iniwex5/vowifi-go/smscodec":                true,
 		"github.com/iniwex5/vowifi-go/transport/socks5":        true,
 	}
@@ -47,9 +47,6 @@ func TestVoWiFiHostImportsApprovedPublicPackages(t *testing.T) {
 			rel, _ := filepath.Rel(repoRoot, path)
 			for _, spec := range file.Imports {
 				importPath := strings.Trim(spec.Path.Value, `"`)
-				if strings.HasPrefix(importPath, "github.com/iniwex5/"+"vowifi-go/engine/") {
-					continue
-				}
 				if strings.HasPrefix(importPath, "github.com/iniwex5/"+"vowifi-go/") && !allowedVoWiFiImports[importPath] {
 					offenders = append(offenders, rel+": imports non-public VoWiFi package "+importPath)
 				}

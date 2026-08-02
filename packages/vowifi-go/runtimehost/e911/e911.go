@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/runtimehost/carrier"
+	"github.com/iniwex5/vowifi-go/simauth"
 )
 
 var (
@@ -32,7 +32,7 @@ type Identity struct {
 type Request struct {
 	Carrier     carrier.EffectiveCarrierConfig
 	Identity    Identity
-	AKAProvider sim.AKAProvider
+	AKAProvider simauth.AKAProvider
 	Client      HTTPClient
 	Trace       TraceSink
 }
