@@ -83,9 +83,6 @@ func TestStartConnectsSWUAndMarksTunnelReady(t *testing.T) {
 		TraceID:  "trace-1",
 		Prepared: &prepared,
 		SIM:      NewReaderSIMAdapter(runtimeHostTestAKAProvider{}),
-		Dataplane: DataplanePolicy{
-			Mode: "userspace",
-		},
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -108,10 +105,10 @@ func TestStartConnectsSWUAndMarksTunnelReady(t *testing.T) {
 	if gotCfg.DPDIntervalSeconds != 42 || gotCfg.NATKeepaliveSeconds != 20 || gotCfg.ReauthIntervalSeconds != 180 {
 		t.Fatalf("timer config not propagated: DPD=%d NAT=%d Reauth=%d", gotCfg.DPDIntervalSeconds, gotCfg.NATKeepaliveSeconds, gotCfg.ReauthIntervalSeconds)
 	}
-	if gotCfg.DataplaneMode != "userspace" {
-		t.Fatalf("DataplaneMode = %q", gotCfg.DataplaneMode)
-	}
 	st := inst.State()
+	if st.DataplaneMode != DataplaneModeUserspace {
+		t.Fatalf("DataplaneMode = %q", st.DataplaneMode)
+	}
 	if !st.TunnelReady || st.IMSReady || st.SMSReady || st.Phase != PhaseReady || st.LastReason != "tunnel_ready" {
 		t.Fatalf("state = %+v, want tunnel ready with IMS/SMS pending registration", st)
 	}

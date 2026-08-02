@@ -13,7 +13,6 @@ import (
 	"time"
 
 	enginecrypto "github.com/iniwex5/vowifi-go/engine/crypto"
-	"github.com/iniwex5/vowifi-go/engine/driver"
 	"github.com/iniwex5/vowifi-go/engine/eap"
 	"github.com/iniwex5/vowifi-go/engine/ikev2"
 	"github.com/iniwex5/vowifi-go/engine/ipsec"
@@ -1392,90 +1391,6 @@ func TestESPDataPlaneUsesSocketManager(t *testing.T) {
 	}
 }
 
-func TestXFRMDataPlaneInstallsStateAndPolicies(t *testing.T) {
-	ops := &swuRecordingXFRMOps{}
-	s := newChildSADataPlaneTestSession(t)
-	s.cfg.DataplaneMode = DataplaneModeXFRM
-	s.cfg.LocalAddr = "192.0.2.10:4500"
-	s.cfg.RemoteAddr = "198.51.100.20:4500"
-	s.cfg.XFRMOps = ops
-	s.cfg.NetTools = ops
-	s.cfg.XFRMIfID = 77
-	s.cfg.XFRMInterfaceName = "xfrm-test"
-	s.cfg.XFRMMark = 0x1234
-	s.cfg.TUNMTU = 1400
-	s.mu.Lock()
-	s.cpConfig = ikev2.CPConfig{IPv4Addrs: []net.IP{net.ParseIP("10.1.2.3")}}
-	s.tsi = []ikev2.TrafficSelector{ikev2.NewTrafficSelectorIPV4(net.IPv4(10, 1, 2, 3), net.IPv4(10, 1, 2, 3), 0, 0xffff, 0)}
-	s.tsr = []ikev2.TrafficSelector{ikev2.NewTrafficSelectorIPV4(net.IPv4(0, 0, 0, 0), net.IPv4(255, 255, 255, 255), 0, 0xffff, 0)}
-	s.mu.Unlock()
-
-	if err := s.startEstablishedDataPlane(context.Background()); err != nil {
-		t.Fatalf("startEstablishedDataPlane XFRM: %v", err)
-	}
-	if ops.ifName != "xfrm-test" || ops.ifID != 77 {
-		t.Fatalf("xfrm interface = %s/%d", ops.ifName, ops.ifID)
-	}
-	if len(ops.addedSA) != 2 {
-		t.Fatalf("added SA len = %d", len(ops.addedSA))
-	}
-	inSA, outSA := ops.addedSA[0], ops.addedSA[1]
-	if inSA.SPI != s.childSPIi || outSA.SPI != s.childSPIr {
-		t.Fatalf("SA SPI order = %#x/%#x, want in %#x out %#x", inSA.SPI, outSA.SPI, s.childSPIi, s.childSPIr)
-	}
-	if !inSA.Src.Equal(net.ParseIP("198.51.100.20")) || !outSA.Src.Equal(net.ParseIP("192.0.2.10")) {
-		t.Fatalf("SA outer src = %s/%s", inSA.Src, outSA.Src)
-	}
-	if outSA.Crypt == nil || outSA.Crypt.Name != "cbc(aes)" || outSA.Auth == nil || outSA.Auth.Name != "hmac(sha256)" {
-		t.Fatalf("outbound SA algorithms = %#v/%#v", outSA.Crypt, outSA.Auth)
-	}
-	if !bytes.Equal(outSA.EncKey, s.childSAOut.EncryptionKey) || !bytes.Equal(inSA.AuthKey, s.childSAIn.IntegrityKey) {
-		t.Fatal("XFRM SA keys do not match installed Child SAs")
-	}
-	if len(ops.addedSP) != 2 {
-		t.Fatalf("added SP len = %d", len(ops.addedSP))
-	}
-	if ops.addedSP[0].Dir != "out" || ops.addedSP[0].TmplSPI != s.childSPIr {
-		t.Fatalf("out policy = %#v", ops.addedSP[0])
-	}
-	if ops.addedSP[1].Dir != "in" || ops.addedSP[1].TmplSPI != s.childSPIi {
-		t.Fatalf("in policy = %#v", ops.addedSP[1])
-	}
-	if got := ops.addedSP[0].Src.String(); got != "10.1.2.3/32" {
-		t.Fatalf("out policy src = %s", got)
-	}
-	if len(ops.linkConfigs) != 1 {
-		t.Fatalf("link config len = %d", len(ops.linkConfigs))
-	}
-	if cfg := ops.linkConfigs[0]; cfg.Name != "xfrm-test" || cfg.MTU != 1400 || len(cfg.Addresses) != 1 || cfg.Addresses[0].String() != "10.1.2.3/32" {
-		t.Fatalf("link config = %#v", cfg)
-	}
-	ops.events <- driver.XFRMExpireEvent{SPI: s.childSPIi, Hard: true}
-	waitForCondition(t, 2*time.Second, func() bool { return atomicLoadUint64(&s.xfrmHardExpires) == 1 })
-
-	s.stopDataPlane()
-	if len(ops.deletedSP) != 2 || len(ops.deletedSA) != 2 || ops.deletedIf != "xfrm-test" {
-		t.Fatalf("cleanup deleted SP=%d SA=%d if=%q", len(ops.deletedSP), len(ops.deletedSA), ops.deletedIf)
-	}
-	if ops.linkCleanupCalls != 1 {
-		t.Fatalf("link cleanup calls = %d", ops.linkCleanupCalls)
-	}
-}
-
-func TestXFRMSAConfigFromAEADChildSA(t *testing.T) {
-	sa := ipsec.NewSecurityAssociation(0x11223344, "aes-gcm-16", bytes.Repeat([]byte{0x11}, 20), "none", nil)
-	cfg, err := xfrmSAConfigFromSA(sa, net.ParseIP("192.0.2.10"), net.ParseIP("198.51.100.20"), sa.SPI, 9, 9, 4500, 4500, 0, 0)
-	if err != nil {
-		t.Fatalf("xfrmSAConfigFromSA: %v", err)
-	}
-	if cfg.Aead == nil || cfg.Aead.Name != "rfc4106(gcm(aes))" || cfg.Aead.KeyBits != 160 || cfg.Aead.ICVBits != 128 {
-		t.Fatalf("AEAD config = %#v", cfg.Aead)
-	}
-	if cfg.Crypt != nil || cfg.Auth != nil {
-		t.Fatalf("AEAD config unexpectedly has crypt/auth: %#v/%#v", cfg.Crypt, cfg.Auth)
-	}
-}
-
 func TestUserspaceInnerPacketEndpointUsesSocketManager(t *testing.T) {
 	s := newChildSADataPlaneTestSession(t)
 	socket, serverConn := attachSocketManagerToTestServer(t, s)
@@ -1483,8 +1398,8 @@ func TestUserspaceInnerPacketEndpointUsesSocketManager(t *testing.T) {
 	defer serverConn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.startUserspaceDataPlane(ctx); err != nil {
-		t.Fatalf("startUserspaceDataPlane: %v", err)
+	if err := s.startDataPlane(ctx); err != nil {
+		t.Fatalf("startDataPlane: %v", err)
 	}
 	endpoint := s.InnerPacketEndpoint()
 	if endpoint == nil {
@@ -1551,8 +1466,8 @@ func TestUserspaceInnerPacketEndpointEncapsulates1400ByteIPv6PacketOnce(t *testi
 	defer serverConn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.startUserspaceDataPlane(ctx); err != nil {
-		t.Fatalf("startUserspaceDataPlane: %v", err)
+	if err := s.startDataPlane(ctx); err != nil {
+		t.Fatalf("startDataPlane: %v", err)
 	}
 	endpoint := s.InnerPacketEndpoint()
 	if endpoint == nil {
@@ -1596,93 +1511,6 @@ func TestUserspaceInnerPacketEndpointEncapsulates1400ByteIPv6PacketOnce(t *testi
 	snap := endpoint.Snapshot()
 	if snap.OutboundPackets != 1 || snap.LastOutboundLen != uint64(len(packet)) {
 		t.Fatalf("snapshot outbound = packets %d len %d", snap.OutboundPackets, snap.LastOutboundLen)
-	}
-}
-
-func TestTUNDataPlaneAppliesNetworkConfigAndLoopsPackets(t *testing.T) {
-	s := newChildSADataPlaneTestSession(t)
-	socket, serverConn := attachSocketManagerToTestServer(t, s)
-	defer socket.Stop()
-	defer serverConn.Close()
-
-	tun := newFakeTUN("tun-vowifi")
-	netTools := &swuRecordingXFRMOps{}
-	s.cfg.TUNName = "tun-vowifi"
-	s.cfg.TUNMTU = 1380
-	s.cfg.TUNFactory = func(name string) (TUN, error) {
-		if name != "tun-vowifi" {
-			t.Fatalf("TUNFactory name = %q", name)
-		}
-		return tun, nil
-	}
-	s.cfg.NetTools = netTools
-	s.mu.Lock()
-	s.cpConfig = ikev2.CPConfig{IPv4Addrs: []net.IP{net.ParseIP("10.9.8.7")}}
-	s.tsi = []ikev2.TrafficSelector{ikev2.NewTrafficSelectorIPV4(net.IPv4(10, 9, 8, 7), net.IPv4(10, 9, 8, 7), 0, 0xffff, 0)}
-	s.tsr = []ikev2.TrafficSelector{ikev2.NewTrafficSelectorIPV4(net.IPv4(0, 0, 0, 0), net.IPv4(255, 255, 255, 255), 0, 0xffff, 0)}
-	s.mu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := s.startUserspaceDataPlane(ctx); err != nil {
-		t.Fatalf("startUserspaceDataPlane TUN: %v", err)
-	}
-	if len(netTools.linkConfigs) != 1 {
-		t.Fatalf("link config len = %d", len(netTools.linkConfigs))
-	}
-	if cfg := netTools.linkConfigs[0]; cfg.Name != "tun-vowifi" || cfg.MTU != 1380 || len(cfg.Addresses) != 1 || cfg.Addresses[0].String() != "10.9.8.7/32" {
-		t.Fatalf("link config = %#v", cfg)
-	}
-
-	uplink := append([]byte{0x45, 0, 0, 20}, []byte("tun-uplink")...)
-	tun.readCh <- uplink
-	buf := make([]byte, 4096)
-	if err := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
-	}
-	n, clientAddr, err := serverConn.ReadFromUDP(buf)
-	if err != nil {
-		t.Fatalf("server ReadFromUDP TUN uplink: %v", err)
-	}
-	plain, next, err := ipsec.DecapsulateWithNextHeader(s.childSAOut, clone(buf[:n]))
-	if err != nil {
-		t.Fatalf("decap TUN uplink ESP: %v", err)
-	}
-	if !bytes.Equal(plain, uplink) || next != ipsec.NextHeaderIPv4 {
-		t.Fatalf("TUN uplink plain=% X next=%d", plain, next)
-	}
-
-	downlink := append([]byte{0x60, 0, 0, 0}, []byte("tun-downlink")...)
-	inbound, err := ipsec.EncapsulateWithNextHeader(s.childSAIn, downlink, ipsec.NextHeaderIPv6)
-	if err != nil {
-		t.Fatalf("build TUN inbound ESP: %v", err)
-	}
-	if _, err := serverConn.WriteToUDP(inbound, clientAddr); err != nil {
-		t.Fatalf("server WriteToUDP TUN inbound: %v", err)
-	}
-	select {
-	case got := <-tun.writeCh:
-		if !bytes.Equal(got, downlink) {
-			t.Fatalf("TUN write = % X, want % X", got, downlink)
-		}
-	case <-ctx.Done():
-		t.Fatal("timeout waiting for TUN write")
-	}
-	endpoint := s.InnerPacketEndpoint()
-	if endpoint == nil {
-		t.Fatal("TUN endpoint nil")
-	}
-	waitForCondition(t, 2*time.Second, func() bool {
-		snap := endpoint.Snapshot()
-		return snap.OutboundPackets == 1 && snap.InboundPackets == 1
-	})
-
-	s.stopDataPlane()
-	if !tun.closedState() {
-		t.Fatal("TUN was not closed")
-	}
-	if netTools.linkCleanupCalls != 1 {
-		t.Fatalf("link cleanup calls = %d", netTools.linkCleanupCalls)
 	}
 }
 
@@ -2734,132 +2562,6 @@ func (p fakeAKAProvider) CalculateAKA(rand, autn []byte) (sim.AKAResult, error) 
 		return sim.AKAResult{}, errors.New("unexpected AKA input length")
 	}
 	return p.result, p.err
-}
-
-type swuRecordingXFRMOps struct {
-	ifName           string
-	ifID             int
-	parent           string
-	deletedIf        string
-	addedSA          []driver.XFRMSAConfig
-	deletedSA        []driver.XFRMSAConfig
-	addedSP          []driver.XFRMSPConfig
-	deletedSP        []driver.XFRMSPConfig
-	linkConfigs      []driver.LinkConfig
-	linkCleanupCalls int
-	events           chan driver.XFRMExpireEvent
-	errs             chan error
-}
-
-func (o *swuRecordingXFRMOps) AddSA(cfg driver.XFRMSAConfig) error {
-	o.addedSA = append(o.addedSA, cfg)
-	return nil
-}
-
-func (o *swuRecordingXFRMOps) DelSA(cfg driver.XFRMSAConfig) error {
-	o.deletedSA = append(o.deletedSA, cfg)
-	return nil
-}
-
-func (o *swuRecordingXFRMOps) AddSP(cfg driver.XFRMSPConfig) error {
-	o.addedSP = append(o.addedSP, cfg)
-	return nil
-}
-
-func (o *swuRecordingXFRMOps) DelSP(cfg driver.XFRMSPConfig) error {
-	o.deletedSP = append(o.deletedSP, cfg)
-	return nil
-}
-
-func (o *swuRecordingXFRMOps) AddXFRMInterface(name string, ifID int, parent string) error {
-	o.ifName = name
-	o.ifID = ifID
-	o.parent = parent
-	return nil
-}
-
-func (o *swuRecordingXFRMOps) DelXFRMInterface(name string) error {
-	o.deletedIf = name
-	return nil
-}
-
-func (o *swuRecordingXFRMOps) FlushAll() error {
-	return nil
-}
-
-func (o *swuRecordingXFRMOps) ConfigureLink(cfg driver.LinkConfig) (func() error, error) {
-	o.linkConfigs = append(o.linkConfigs, cfg)
-	return func() error {
-		o.linkCleanupCalls++
-		return nil
-	}, nil
-}
-
-func (o *swuRecordingXFRMOps) MonitorXFRMExpires(ctx context.Context) (<-chan driver.XFRMExpireEvent, <-chan error, error) {
-	if o.events == nil {
-		o.events = make(chan driver.XFRMExpireEvent, 8)
-	}
-	if o.errs == nil {
-		o.errs = make(chan error, 1)
-	}
-	return o.events, o.errs, nil
-}
-
-type fakeTUN struct {
-	name    string
-	readCh  chan []byte
-	writeCh chan []byte
-	done    chan struct{}
-	mu      sync.Mutex
-	closed  bool
-}
-
-func newFakeTUN(name string) *fakeTUN {
-	return &fakeTUN{
-		name:    name,
-		readCh:  make(chan []byte, 8),
-		writeCh: make(chan []byte, 8),
-		done:    make(chan struct{}),
-	}
-}
-
-func (t *fakeTUN) Read(p []byte) (int, error) {
-	select {
-	case packet := <-t.readCh:
-		return copy(p, packet), nil
-	case <-t.done:
-		return 0, context.Canceled
-	}
-}
-
-func (t *fakeTUN) Write(p []byte) (int, error) {
-	packet := clone(p)
-	select {
-	case t.writeCh <- packet:
-		return len(p), nil
-	case <-t.done:
-		return 0, context.Canceled
-	}
-}
-
-func (t *fakeTUN) Close() error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if !t.closed {
-		t.closed = true
-		close(t.done)
-	}
-	return nil
-}
-
-func (t *fakeTUN) DeviceName() string {
-	return t.name
-}
-
-func (t *fakeTUN) closedState() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.closed
 }
 
 type scriptedIKETransport struct {

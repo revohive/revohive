@@ -249,7 +249,7 @@ func TestRecordVoWiFiStartupStateCachesAndBroadcastsWhileInactive(t *testing.T) 
 
 func TestNewVoWiFiSIMReadyStartupStateUsesSIMPhase(t *testing.T) {
 	now := time.Date(2026, 6, 1, 20, 30, 0, 0, time.UTC)
-	got := newVoWiFiSIMReadyStartupState("dev-sim", "userspace", "LTE", now)
+	got := newVoWiFiSIMReadyStartupState("dev-sim", "LTE", now)
 
 	if got.Phase != runtimehost.PhaseSIMReady {
 		t.Fatalf("Phase = %q, want %q", got.Phase, runtimehost.PhaseSIMReady)

@@ -43,7 +43,6 @@ type RuntimeStartRequest struct {
 	Epoch          uint64
 	Prepared       PreparedStart
 	Modem          runtimehost.Modem
-	Dataplane      runtimehost.DataplanePolicy
 	SIPDiagnostics runtimehost.SIPDiagnostics
 	VoiceGateway   *voicehost.Gateway
 	DeliveryStore  messaging.DeliveryStore
@@ -102,7 +101,6 @@ func (m *Manager) StartRuntime(ctx context.Context, req RuntimeStartRequest) (Ru
 		VoiceGateway:   req.VoiceGateway,
 		SIM:            buildVoWiFiSIMAdapter(req.Prepared.SIM, req.Modem, prepared.Profile.IMSI),
 		Access:         runtimehost.NewModemAccessAdapter(req.Modem),
-		Dataplane:      req.Dataplane,
 		SIPDiagnostics: req.SIPDiagnostics,
 		Proxy:          req.Prepared.Proxy,
 		DeliveryStore:  req.DeliveryStore,

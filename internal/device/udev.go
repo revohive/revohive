@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/iniwex5/netlink/nl"
 	"github.com/iniwex5/vohive/pkg/logger"
 	"golang.org/x/sys/unix"
 )
@@ -51,15 +50,23 @@ func (w *UdevWatcher) Stop() {
 }
 
 func (w *UdevWatcher) loop() {
-	// 创建 netlink 连接监听内核 uevent
-	conn, err := nl.Subscribe(unix.NETLINK_KOBJECT_UEVENT)
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_KOBJECT_UEVENT)
 	if err != nil {
 		logger.Warn("udev 监听器启动失败，热插拔功能不可用", "err", err)
 		return
 	}
-	defer conn.Close()
+	defer unix.Close(fd)
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: 1}); err != nil {
+		logger.Warn("udev 监听器绑定失败，热插拔功能不可用", "err", err)
+		return
+	}
+	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 1}); err != nil {
+		logger.Warn("udev 监听器设置超时失败，热插拔功能不可用", "err", err)
+		return
+	}
 
 	logger.Info("udev 设备热插拔监听器已启动")
+	buf := make([]byte, 64*1024)
 
 	for {
 		select {
@@ -69,25 +76,16 @@ func (w *UdevWatcher) loop() {
 		default:
 		}
 
-		// 设置读取超时，以便定期检查 stop 信号
-		tv := unix.NsecToTimeval((1 * time.Second).Nanoseconds())
-		_ = conn.SetReceiveTimeout(&tv)
-
-		msgs, _, err := conn.Receive()
+		n, _, err := unix.Recvfrom(fd, buf, 0)
 		if err != nil {
-			// 超时错误是正常的
-			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EINTR) {
 				continue
 			}
-			// 其他错误记录但继续
-			continue
+			logger.Warn("udev 监听器接收失败，热插拔功能已停止", "err", err)
+			return
 		}
-
-		for _, msg := range msgs {
-			if w.isModemEvent(msg.Data) {
-				w.scheduleRescan()
-				break // 一批事件只触发一次扫描
-			}
+		if n > 0 && w.isModemEvent(buf[:n]) {
+			w.scheduleRescan()
 		}
 	}
 }

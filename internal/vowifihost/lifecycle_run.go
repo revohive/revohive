@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/iniwex5/vohive/pkg/logger"
-	"github.com/iniwex5/vowifi-go/engine/swu"
 	"github.com/iniwex5/vowifi-go/runtimehost"
 )
 
@@ -112,7 +111,6 @@ func (m *Manager) enableRuntime(ctx context.Context, req runtimeEnableRequest) (
 		Prepared:       preparedStart,
 		Modem:          modemIface,
 		VoiceGateway:   m.voiceGateway,
-		Dataplane:      runtimehost.DataplanePolicy{Mode: swu.DataplaneModeUserspace},
 		SIPDiagnostics: m.sipDiagnostics,
 		DeliveryStore:  m.deliveryStore,
 		Dispatch:       m.dispatcher,

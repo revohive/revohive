@@ -22,17 +22,11 @@ import (
 	"time"
 
 	enginecrypto "github.com/iniwex5/vowifi-go/engine/crypto"
-	"github.com/iniwex5/vowifi-go/engine/driver"
 	"github.com/iniwex5/vowifi-go/engine/eap"
 	"github.com/iniwex5/vowifi-go/engine/ikev2"
 	"github.com/iniwex5/vowifi-go/engine/ipsec"
 	"github.com/iniwex5/vowifi-go/engine/sim"
 	"go.uber.org/zap"
-)
-
-const (
-	DataplaneModeUserspace = "userspace"
-	DataplaneModeXFRM      = "xfrm"
 )
 
 var ErrNotImplemented = errors.New("vowifi-go swu: not implemented")
@@ -71,48 +65,36 @@ type Session struct {
 	dh        *enginecrypto.DiffieHellman
 	// forcedDHGroup overrides the configured DH group for an IKE_SA_INIT retry
 	// after the responder answers INVALID_KE_PAYLOAD with its preferred group.
-	forcedDHGroup    uint16
-	prf              enginecrypto.PRF
-	encKeyLen        int
-	integKeyLen      int
-	keys             *ikev2.IKESAKeys
-	oldIP            string
-	newIP            string
-	natDetected      bool
-	closed           bool
-	sendCookie       bool
-	cookie           []byte
-	fastReauthCtx    *eap.FastReauthContext
-	childSPIr        uint32
-	childSAIn        *ipsec.SecurityAssociation
-	childSAOut       *ipsec.SecurityAssociation
-	cpConfig         ikev2.CPConfig
-	tsi              []ikev2.TrafficSelector
-	tsr              []ikev2.TrafficSelector
-	ikeFragmentMTU   int
-	fragments        *fragmentBuffer
-	socket           *ipsec.SocketManager
-	innerPacketMu    sync.RWMutex
-	innerPacket      InnerPacketEndpoint
-	dataPlaneCancel  context.CancelFunc
-	netUndos         []func() error
-	xfrmMgr          *driver.XFRMManager
-	xfrmIfID         int
-	xfrmLocalIP      net.IP
-	xfrmRemoteIP     net.IP
-	xfrmLocalPort    int
-	xfrmRemotePort   int
-	xfrmPolicies     []driver.XFRMSPConfig
-	xfrmExpireCancel context.CancelFunc
-	xfrmSoftExpires  uint64
-	xfrmHardExpires  uint64
-	msgBuffer        []byte
-	respMsgBuffer    []byte
-	responderIDr     *ikev2.EncryptedPayloadID
-	akaProvider      sim.AKAProvider
-	eapKeys          eap.Keys
-	eapKeySet        bool
-	eapIdentity      string
+	forcedDHGroup  uint16
+	prf            enginecrypto.PRF
+	encKeyLen      int
+	integKeyLen    int
+	keys           *ikev2.IKESAKeys
+	oldIP          string
+	newIP          string
+	natDetected    bool
+	closed         bool
+	sendCookie     bool
+	cookie         []byte
+	fastReauthCtx  *eap.FastReauthContext
+	childSPIr      uint32
+	childSAIn      *ipsec.SecurityAssociation
+	childSAOut     *ipsec.SecurityAssociation
+	cpConfig       ikev2.CPConfig
+	tsi            []ikev2.TrafficSelector
+	tsr            []ikev2.TrafficSelector
+	ikeFragmentMTU int
+	fragments      *fragmentBuffer
+	socket         *ipsec.SocketManager
+	innerPacketMu  sync.RWMutex
+	innerPacket    InnerPacketEndpoint
+	msgBuffer      []byte
+	respMsgBuffer  []byte
+	responderIDr   *ikev2.EncryptedPayloadID
+	akaProvider    sim.AKAProvider
+	eapKeys        eap.Keys
+	eapKeySet      bool
+	eapIdentity    string
 	// akaIdentityTranscript is the ordered EAP-AKA/Identity request+response
 	// transcript used to answer an optional AT_CHECKCODE challenge.  The closed
 	// implementation keeps this transcript separately from general EAP tracing.
@@ -200,16 +182,6 @@ type Config struct {
 	FastReauthKEncr             []byte
 	FastReauthKAut              []byte
 	AKAProvider                 sim.AKAProvider
-	NetTools                    any
-	XFRMOps                     driver.XFRMOps
-	DataplaneMode               string
-	TUNName                     string
-	TUNMTU                      int
-	TUNFactory                  TUNFactory
-	XFRMInterfaceName           string
-	XFRMParentInterface         string
-	XFRMIfID                    int
-	XFRMMark                    uint32
 	ReplayWindow                int
 	DPDIntervalSeconds          int
 	NATKeepaliveSeconds         int
@@ -229,15 +201,6 @@ type IKETransport interface {
 	SendIKE([]byte) error
 	ReceiveIKE(context.Context) (ipsec.Packet, error)
 }
-
-type TUN interface {
-	Read([]byte) (int, error)
-	Write([]byte) (int, error)
-	Close() error
-	DeviceName() string
-}
-
-type TUNFactory func(name string) (TUN, error)
 
 type InnerPacketEndpoint interface {
 	WritePacket(context.Context, []byte) error
@@ -272,17 +235,6 @@ type userspaceInnerPacketEndpoint struct {
 	session *Session
 	inbound chan []byte
 	done    chan struct{}
-	closeMu sync.RWMutex
-	closed  bool
-	stats   dataPlaneRuntimeStats
-}
-
-type tunInnerPacketEndpoint struct {
-	session *Session
-	tun     TUN
-	inbound chan []byte
-	done    chan struct{}
-	cancel  context.CancelFunc
 	closeMu sync.RWMutex
 	closed  bool
 	stats   dataPlaneRuntimeStats
@@ -590,14 +542,14 @@ func (s *Session) abortConnect(socket *ipsec.SocketManager) {
 	}
 }
 
-// bringUpEstablished starts the post-handshake userspace/XFRM data plane and
+// bringUpEstablished starts the post-handshake userspace data plane and
 // the five established-phase timers (NAT keepalive, DPD, Child-SA rekey, IKE-SA
 // rekey, reauth). It is shared by the initial ConnectUDP bring-up and the reauth
 // path so both converge on identical lifecycle wiring (binary connectOnce
 // 0x1322660 success-tail). It returns the first error without unwinding; callers
 // stop the data plane / socket as appropriate to their context.
 func (s *Session) bringUpEstablished(ctx context.Context) error {
-	if err := s.startEstablishedDataPlane(ctx); err != nil {
+	if err := s.startDataPlane(ctx); err != nil {
 		return err
 	}
 	// The IKE SA is now established: arm the dispatcher's unsolicited handler so
@@ -1352,8 +1304,7 @@ func (s *Session) installChildSAsWithSeed(sa *ikev2.EncryptedPayloadSA, childSPI
 		childSAOut = ipsec.NewSecurityAssociationCBC(childSPIr, spec.encAlg, outEnc, spec.integAlg, outInteg)
 		childSAIn = ipsec.NewSecurityAssociationCBC(childSPIi, spec.encAlg, inEnc, spec.integAlg, inInteg)
 	}
-	// Inbound SA gets an anti-replay window (RFC 4303 §3.4.3). Size follows the
-	// carrier/XFRM config; default 32 when unspecified.
+	// Inbound SA gets an anti-replay window (RFC 4303 §3.4.3).
 	childSAIn.ReplayWindow = ipsec.NewAntiReplayWindow(s.cfg.ReplayWindow)
 	s.mu.Lock()
 	s.childSPIi = childSPIi
@@ -1437,116 +1388,7 @@ func (s *Session) InnerPacketEndpoint() InnerPacketEndpoint {
 	return s.innerPacket
 }
 
-func (s *Session) startEstablishedDataPlane(ctx context.Context) error {
-	switch s.dataplaneMode() {
-	case DataplaneModeXFRM, "kernel", "tun":
-		return s.setupXFRMDataPlane(ctx)
-	default:
-		return s.startUserspaceDataPlane(ctx)
-	}
-}
-
-func (s *Session) dataplaneMode() string {
-	if s == nil || s.cfg == nil {
-		return DataplaneModeUserspace
-	}
-	mode := strings.ToLower(strings.TrimSpace(s.cfg.DataplaneMode))
-	if mode == "" {
-		mode = DataplaneModeUserspace
-	}
-	return mode
-}
-
-func (s *Session) setupXFRMDataPlane(ctx context.Context) error {
-	if s == nil {
-		return ErrNotImplemented
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	localIP, localPort, remoteIP, remotePort, err := s.resolveXFRMOuterTuple()
-	if err != nil {
-		return err
-	}
-	s.mu.RLock()
-	childSAOut := cloneSecurityAssociation(s.childSAOut)
-	childSAIn := cloneSecurityAssociation(s.childSAIn)
-	childSPIi := s.childSPIi
-	childSPIr := s.childSPIr
-	cpConfig := cloneCPConfig(s.cpConfig)
-	tsi := cloneTrafficSelectors(s.tsi)
-	tsr := cloneTrafficSelectors(s.tsr)
-	s.mu.RUnlock()
-	if childSAOut == nil || childSAIn == nil || childSPIi == 0 || childSPIr == 0 {
-		return errors.New("Child SA unavailable for XFRM data plane")
-	}
-	ifID := s.xfrmInterfaceID()
-	reqID := ifID
-	if reqID == 0 {
-		reqID = int(childSPIi)
-	}
-	mgr := s.newXFRMManager()
-	ifaceName := s.xfrmInterfaceName()
-	if ifaceName != "" {
-		if err := mgr.AddXFRMInterface(ifaceName, ifID, strings.TrimSpace(s.cfg.XFRMParentInterface)); err != nil {
-			_ = mgr.Cleanup()
-			return err
-		}
-	}
-	outSA, err := xfrmSAConfigFromSA(childSAOut, localIP, remoteIP, childSPIr, reqID, ifID, localPort, remotePort, s.cfg.XFRMMark, s.cfg.ReplayWindow)
-	if err != nil {
-		_ = mgr.Cleanup()
-		return err
-	}
-	inSA, err := xfrmSAConfigFromSA(childSAIn, remoteIP, localIP, childSPIi, reqID, ifID, remotePort, localPort, s.cfg.XFRMMark, s.cfg.ReplayWindow)
-	if err != nil {
-		_ = mgr.Cleanup()
-		return err
-	}
-	if err := mgr.AddSA(inSA); err != nil {
-		_ = mgr.Cleanup()
-		return err
-	}
-	if err := mgr.AddSA(outSA); err != nil {
-		_ = mgr.Cleanup()
-		return err
-	}
-	policies := buildXFRMPolicies(cpConfig, tsi, tsr, localIP, remoteIP, childSPIi, childSPIr, reqID, ifID, s.cfg.XFRMMark)
-	for _, policy := range policies {
-		if err := mgr.AddSP(policy); err != nil {
-			_ = mgr.Cleanup()
-			return err
-		}
-	}
-	if ifaceName != "" {
-		if err := s.applyNetworkConfigOnTUN(ifaceName); err != nil {
-			_ = mgr.Cleanup()
-			return err
-		}
-	}
-	s.mu.Lock()
-	old := s.xfrmMgr
-	s.xfrmMgr = mgr
-	s.xfrmIfID = ifID
-	s.xfrmLocalIP = cloneIP(localIP)
-	s.xfrmRemoteIP = cloneIP(remoteIP)
-	s.xfrmLocalPort = localPort
-	s.xfrmRemotePort = remotePort
-	s.xfrmPolicies = append([]driver.XFRMSPConfig(nil), policies...)
-	s.mu.Unlock()
-	if old != nil {
-		_ = old.Cleanup()
-	}
-	if err := s.startXFRMExpireMonitor(ctx); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (s *Session) startUserspaceDataPlane(ctx context.Context) error {
+func (s *Session) startDataPlane(ctx context.Context) error {
 	if s == nil {
 		return ErrNotImplemented
 	}
@@ -1555,9 +1397,6 @@ func (s *Session) startUserspaceDataPlane(ctx context.Context) error {
 	}
 	if _, err := s.requireSocket(); err != nil {
 		return err
-	}
-	if s.shouldUseTUNDataPlane() {
-		return s.startTUNDataPlane(ctx)
 	}
 	endpoint := newUserspaceInnerPacketEndpoint(s)
 	s.innerPacketMu.Lock()
@@ -1582,537 +1421,6 @@ func (s *Session) stopDataPlane() {
 	s.innerPacketMu.Unlock()
 	if endpoint != nil {
 		_ = endpoint.Close()
-	}
-	s.mu.Lock()
-	cancel := s.dataPlaneCancel
-	s.dataPlaneCancel = nil
-	xfrmExpireCancel := s.xfrmExpireCancel
-	s.xfrmExpireCancel = nil
-	netUndos := append([]func() error(nil), s.netUndos...)
-	s.netUndos = nil
-	xfrmMgr := s.xfrmMgr
-	s.xfrmMgr = nil
-	s.xfrmPolicies = nil
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if xfrmExpireCancel != nil {
-		xfrmExpireCancel()
-	}
-	runDataPlaneCleanups(netUndos)
-	if xfrmMgr != nil {
-		_ = xfrmMgr.Cleanup()
-	}
-}
-
-func (s *Session) newXFRMManager() *driver.XFRMManager {
-	if s == nil || s.cfg == nil {
-		return driver.NewXFRMManager()
-	}
-	if s.cfg.XFRMOps != nil {
-		return driver.NewXFRMManager(s.cfg.XFRMOps)
-	}
-	if mgr, ok := s.cfg.NetTools.(*driver.XFRMManager); ok && mgr != nil {
-		return mgr
-	}
-	if ops, ok := s.cfg.NetTools.(driver.XFRMOps); ok && ops != nil {
-		return driver.NewXFRMManager(ops)
-	}
-	return driver.NewXFRMManager()
-}
-
-func (s *Session) shouldUseTUNDataPlane() bool {
-	return s != nil && s.cfg != nil && (s.cfg.TUNFactory != nil || strings.TrimSpace(s.cfg.TUNName) != "")
-}
-
-func (s *Session) startTUNDataPlane(ctx context.Context) error {
-	if s == nil {
-		return ErrNotImplemented
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if _, err := s.requireSocket(); err != nil {
-		return err
-	}
-	tun, err := s.newTUNDevice()
-	if err != nil {
-		return err
-	}
-	if err := s.applyNetworkConfigOnTUN(tun.DeviceName()); err != nil {
-		_ = tun.Close()
-		return err
-	}
-	loopCtx, cancel := context.WithCancel(ctx)
-	endpoint := newTUNInnerPacketEndpoint(s, tun, cancel)
-	s.innerPacketMu.Lock()
-	old := s.innerPacket
-	s.innerPacket = endpoint
-	s.innerPacketMu.Unlock()
-	s.mu.Lock()
-	oldCancel := s.dataPlaneCancel
-	s.dataPlaneCancel = cancel
-	s.mu.Unlock()
-	if oldCancel != nil {
-		oldCancel()
-	}
-	if old != nil {
-		_ = old.Close()
-	}
-	endpoint.start(loopCtx)
-	return nil
-}
-
-func (s *Session) newTUNDevice() (TUN, error) {
-	if s == nil || s.cfg == nil {
-		return nil, ErrNotImplemented
-	}
-	name := strings.TrimSpace(s.cfg.TUNName)
-	if s.cfg.TUNFactory != nil {
-		return s.cfg.TUNFactory(name)
-	}
-	return driver.NewTUNDevice(name)
-}
-
-func (s *Session) applyNetworkConfigOnTUN(ifName string) error {
-	if s == nil {
-		return ErrNotImplemented
-	}
-	ifName = strings.TrimSpace(ifName)
-	if ifName == "" {
-		return errors.New("TUN interface name unavailable")
-	}
-	s.mu.RLock()
-	cpConfig := cloneCPConfig(s.cpConfig)
-	tsi := cloneTrafficSelectors(s.tsi)
-	tsr := cloneTrafficSelectors(s.tsr)
-	s.mu.RUnlock()
-	addresses := localInnerNetworks(cpConfig, tsi)
-	routes := trafficSelectorNetworks(tsr)
-	if len(routes) == 0 {
-		routes = defaultRemoteNetworksFor(addresses)
-	}
-	cfg := driver.LinkConfig{
-		Name:      ifName,
-		MTU:       s.cfg.TUNMTU,
-		Addresses: cloneIPNets(addresses),
-		Routes:    cloneIPNets(routes),
-	}
-	cleanup, err := s.linkConfigurator().ConfigureLink(cfg)
-	if err != nil {
-		return err
-	}
-	if cleanup != nil {
-		s.mu.Lock()
-		s.netUndos = append(s.netUndos, cleanup)
-		s.mu.Unlock()
-	}
-	return nil
-}
-
-func (s *Session) linkConfigurator() driver.LinkConfigurator {
-	if s != nil && s.cfg != nil {
-		if cfg, ok := s.cfg.NetTools.(driver.LinkConfigurator); ok && cfg != nil {
-			return cfg
-		}
-	}
-	return driver.NetTools{}
-}
-
-func (s *Session) xfrmExpireMonitor() driver.XFRMExpireMonitor {
-	if s != nil && s.cfg != nil {
-		if mon, ok := s.cfg.NetTools.(driver.XFRMExpireMonitor); ok && mon != nil {
-			return mon
-		}
-	}
-	return driver.NetTools{}
-}
-
-func (s *Session) startXFRMExpireMonitor(ctx context.Context) error {
-	if s == nil {
-		return ErrNotImplemented
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	monitorCtx, cancel := context.WithCancel(ctx)
-	events, errs, err := s.xfrmExpireMonitor().MonitorXFRMExpires(monitorCtx)
-	if err != nil {
-		cancel()
-		return err
-	}
-	s.mu.Lock()
-	oldCancel := s.xfrmExpireCancel
-	s.xfrmExpireCancel = cancel
-	s.mu.Unlock()
-	if oldCancel != nil {
-		oldCancel()
-	}
-	go s.runXFRMExpireMonitor(monitorCtx, events, errs)
-	return nil
-}
-
-func (s *Session) runXFRMExpireMonitor(ctx context.Context, events <-chan driver.XFRMExpireEvent, errs <-chan error) {
-	for {
-		select {
-		case event, ok := <-events:
-			if !ok {
-				return
-			}
-			s.handleXFRMExpireEvent(ctx, event)
-		case err, ok := <-errs:
-			if !ok {
-				errs = nil
-				continue
-			}
-			if err != nil {
-				// Transient netlink error: log and keep monitoring. The previous
-				// `return` killed the monitor permanently on the first error,
-				// silently disabling soft/hard-expire-driven rekey for the rest
-				// of the session.
-				s.logger.Warn("xfrm expire monitor error", zap.Error(err))
-				continue
-			}
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-func (s *Session) handleXFRMExpireEvent(ctx context.Context, event driver.XFRMExpireEvent) bool {
-	if s == nil {
-		return false
-	}
-	s.mu.RLock()
-	childSPIi := s.childSPIi
-	childSPIr := s.childSPIr
-	s.mu.RUnlock()
-	if event.SPI != childSPIi && event.SPI != childSPIr {
-		return false
-	}
-	// A soft expire is the kernel's "rekey soon" hint; waiting for the hard
-	// expire risks an SA going dead under traffic before rekey completes. Trigger
-	// rekey on both — RekeyChildSA's rekeyMu + 30s dedupe collapses a soft+hard
-	// pair into a single rekey.
-	if event.Hard {
-		atomicAddUint64(&s.xfrmHardExpires, 1)
-	} else {
-		atomicAddUint64(&s.xfrmSoftExpires, 1)
-	}
-	go func() { _ = s.RekeyChildSA(ctx) }()
-	return true
-}
-
-func (s *Session) xfrmInterfaceID() int {
-	if s == nil || s.cfg == nil {
-		return 1
-	}
-	if s.cfg.XFRMIfID != 0 {
-		return s.cfg.XFRMIfID
-	}
-	ifID := int(s.spii & 0x7fffffff)
-	if ifID == 0 {
-		ifID = 1
-	}
-	return ifID
-}
-
-func (s *Session) xfrmInterfaceName() string {
-	if s == nil || s.cfg == nil {
-		return "xfrm-vowifi"
-	}
-	if name := strings.TrimSpace(s.cfg.XFRMInterfaceName); name != "" {
-		return name
-	}
-	return fmt.Sprintf("xfrm%x", s.spii&0xfffffff)
-}
-
-func (s *Session) resolveXFRMOuterTuple() (net.IP, int, net.IP, int, error) {
-	if s == nil || s.cfg == nil {
-		return nil, 0, nil, 0, ErrNotImplemented
-	}
-	localIP, localPort := udpIPPort(s.cfg.LocalAddr)
-	remoteIP, remotePort := udpIPPort(s.cfg.RemoteAddr)
-	s.mu.RLock()
-	socket := s.socket
-	s.mu.RUnlock()
-	if socket != nil {
-		if len(localIP) == 0 || localIP.IsUnspecified() {
-			localIP = cloneIP(socket.LocalIP())
-		}
-		if localPort == 0 {
-			localPort = socket.LocalPort()
-		}
-		if len(remoteIP) == 0 {
-			remoteIP = cloneIP(socket.RemoteIP())
-		}
-		if remotePort == 0 {
-			remotePort = socket.RemotePort()
-		}
-	}
-	if len(localIP) == 0 {
-		return nil, 0, nil, 0, errors.New("XFRM local outer address unavailable")
-	}
-	if len(remoteIP) == 0 {
-		return nil, 0, nil, 0, errors.New("XFRM remote outer address unavailable")
-	}
-	return localIP, localPort, remoteIP, remotePort, nil
-}
-
-func udpIPPort(addr string) (net.IP, int) {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return nil, 0
-	}
-	udpAddr, err := net.ResolveUDPAddr("udp", addr)
-	if err != nil {
-		return nil, 0
-	}
-	return cloneIP(udpAddr.IP), udpAddr.Port
-}
-
-func runDataPlaneCleanups(undos []func() error) error {
-	var firstErr error
-	for i := len(undos) - 1; i >= 0; i-- {
-		if err := undos[i](); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
-}
-
-func xfrmSAConfigFromSA(sa *ipsec.SecurityAssociation, src, dst net.IP, spi uint32, reqID, ifID, localPort, remotePort int, mark uint32, replay int) (driver.XFRMSAConfig, error) {
-	if sa == nil {
-		return driver.XFRMSAConfig{}, errors.New("nil Child SA")
-	}
-	cfg := driver.XFRMSAConfig{
-		Src:        cloneIP(src),
-		Dst:        cloneIP(dst),
-		SPI:        spi,
-		ReqID:      reqID,
-		IfID:       ifID,
-		Mark:       mark,
-		OutputMark: mark,
-		Mode:       "transport",
-		Protocol:   "esp",
-		EncKey:     clone(sa.EncryptionKey),
-		AuthKey:    clone(sa.IntegrityKey),
-		Replay:     replay,
-		LocalPort:  localPort,
-		RemotePort: remotePort,
-	}
-	if cfg.Replay == 0 {
-		cfg.Replay = 32
-	}
-	if sa.IsAEAD {
-		aead, err := xfrmAEADAlgo(sa)
-		if err != nil {
-			return driver.XFRMSAConfig{}, err
-		}
-		cfg.Aead = aead
-		return cfg, nil
-	}
-	crypt, err := xfrmCryptAlgo(sa)
-	if err != nil {
-		return driver.XFRMSAConfig{}, err
-	}
-	auth, err := xfrmAuthAlgo(sa)
-	if err != nil {
-		return driver.XFRMSAConfig{}, err
-	}
-	cfg.Crypt = crypt
-	cfg.Auth = auth
-	return cfg, nil
-}
-
-func xfrmCryptAlgo(sa *ipsec.SecurityAssociation) (*driver.XFRMCryptAlgo, error) {
-	switch fmt.Sprint(sa.EncryptionAlg) {
-	case "aes-cbc":
-		return &driver.XFRMCryptAlgo{Name: "cbc(aes)", KeyBits: len(sa.EncryptionKey) * 8}, nil
-	default:
-		return nil, fmt.Errorf("unsupported XFRM Child SA encryption algorithm %v", sa.EncryptionAlg)
-	}
-}
-
-func xfrmAuthAlgo(sa *ipsec.SecurityAssociation) (*driver.XFRMAuthAlgo, error) {
-	keyBits := len(sa.IntegrityKey) * 8
-	label, _ := sa.IntegrityAlg.(string)
-	switch label {
-	case "hmac-sha1-96":
-		return &driver.XFRMAuthAlgo{Name: "hmac(sha1)", KeyBits: keyBits, TruncateBits: 96}, nil
-	case "hmac-sha256-128":
-		return &driver.XFRMAuthAlgo{Name: "hmac(sha256)", KeyBits: keyBits, TruncateBits: 128}, nil
-	case "hmac-sha384-192":
-		return &driver.XFRMAuthAlgo{Name: "hmac(sha384)", KeyBits: keyBits, TruncateBits: 192}, nil
-	case "hmac-sha512-256":
-		return &driver.XFRMAuthAlgo{Name: "hmac(sha512)", KeyBits: keyBits, TruncateBits: 256}, nil
-	default:
-		return nil, fmt.Errorf("unsupported XFRM Child SA integrity algorithm %q", label)
-	}
-}
-
-func xfrmAEADAlgo(sa *ipsec.SecurityAssociation) (*driver.XFRMAeadAlgo, error) {
-	switch fmt.Sprint(sa.EncryptionAlg) {
-	case "aes-gcm-16":
-		return &driver.XFRMAeadAlgo{Name: "rfc4106(gcm(aes))", KeyBits: len(sa.EncryptionKey) * 8, ICVBits: sa.ICVLength * 8}, nil
-	default:
-		return nil, fmt.Errorf("unsupported XFRM Child SA AEAD algorithm %v", sa.EncryptionAlg)
-	}
-}
-
-func buildXFRMPolicies(cp ikev2.CPConfig, tsi, tsr []ikev2.TrafficSelector, localOuter, remoteOuter net.IP, childSPIi, childSPIr uint32, reqID, ifID int, mark uint32) []driver.XFRMSPConfig {
-	localNets := localInnerNetworks(cp, tsi)
-	remoteNets := trafficSelectorNetworks(tsr)
-	if len(remoteNets) == 0 {
-		remoteNets = defaultRemoteNetworksFor(localNets)
-	}
-	var policies []driver.XFRMSPConfig
-	for _, localNet := range localNets {
-		for _, remoteNet := range remoteNets {
-			if ipNetFamily(localNet) != ipNetFamily(remoteNet) {
-				continue
-			}
-			policies = append(policies,
-				driver.XFRMSPConfig{
-					Src:      cloneIPNet(localNet),
-					Dst:      cloneIPNet(remoteNet),
-					Dir:      "out",
-					Protocol: "esp",
-					ReqID:    reqID,
-					IfID:     ifID,
-					Mark:     mark,
-					Mode:     "transport",
-					TmplSrc:  cloneIP(localOuter),
-					TmplDst:  cloneIP(remoteOuter),
-					TmplSPI:  childSPIr,
-				},
-				driver.XFRMSPConfig{
-					Src:      cloneIPNet(remoteNet),
-					Dst:      cloneIPNet(localNet),
-					Dir:      "in",
-					Protocol: "esp",
-					ReqID:    reqID,
-					IfID:     ifID,
-					Mark:     mark,
-					Mode:     "transport",
-					TmplSrc:  cloneIP(remoteOuter),
-					TmplDst:  cloneIP(localOuter),
-					TmplSPI:  childSPIi,
-				},
-			)
-		}
-	}
-	return policies
-}
-
-func localInnerNetworks(cp ikev2.CPConfig, tsi []ikev2.TrafficSelector) []*net.IPNet {
-	var nets []*net.IPNet
-	for _, ip := range cp.IPv4Addrs {
-		if v4 := ip.To4(); v4 != nil {
-			nets = append(nets, &net.IPNet{IP: cloneIP(v4), Mask: net.CIDRMask(32, 32)})
-		}
-	}
-	for _, ip := range cp.IPv6Addrs {
-		if v6 := ip.To16(); v6 != nil && ip.To4() == nil {
-			nets = append(nets, &net.IPNet{IP: cloneIP(v6), Mask: net.CIDRMask(128, 128)})
-		}
-	}
-	if len(nets) > 0 {
-		return nets
-	}
-	return trafficSelectorNetworks(tsi)
-}
-
-func trafficSelectorNetworks(selectors []ikev2.TrafficSelector) []*net.IPNet {
-	nets := make([]*net.IPNet, 0, len(selectors))
-	for _, ts := range selectors {
-		if n := trafficSelectorNetwork(ts); n != nil {
-			nets = append(nets, n)
-		}
-	}
-	return nets
-}
-
-func trafficSelectorNetwork(ts ikev2.TrafficSelector) *net.IPNet {
-	switch ts.Type {
-	case ikev2.TSIPv4AddrRange:
-		start := ts.StartAddr.To4()
-		end := ts.EndAddr.To4()
-		if start == nil || end == nil {
-			return nil
-		}
-		if start.Equal(end) {
-			return &net.IPNet{IP: cloneIP(start), Mask: net.CIDRMask(32, 32)}
-		}
-		if start.Equal(net.IPv4(0, 0, 0, 0)) && end.Equal(net.IPv4(255, 255, 255, 255)) {
-			return &net.IPNet{IP: net.IPv4(0, 0, 0, 0), Mask: net.CIDRMask(0, 32)}
-		}
-		return &net.IPNet{IP: net.IPv4(0, 0, 0, 0), Mask: net.CIDRMask(0, 32)}
-	case ikev2.TSIPv6AddrRange:
-		start := ts.StartAddr.To16()
-		end := ts.EndAddr.To16()
-		if start == nil || end == nil {
-			return nil
-		}
-		if start.Equal(end) {
-			return &net.IPNet{IP: cloneIP(start), Mask: net.CIDRMask(128, 128)}
-		}
-		if start.Equal(net.IPv6zero) && end.Equal(net.ParseIP("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")) {
-			return &net.IPNet{IP: cloneIP(net.IPv6zero), Mask: net.CIDRMask(0, 128)}
-		}
-		return &net.IPNet{IP: cloneIP(net.IPv6zero), Mask: net.CIDRMask(0, 128)}
-	default:
-		return nil
-	}
-}
-
-func defaultRemoteNetworksFor(localNets []*net.IPNet) []*net.IPNet {
-	seen4, seen6 := false, false
-	var out []*net.IPNet
-	for _, n := range localNets {
-		switch ipNetFamily(n) {
-		case 4:
-			if !seen4 {
-				out = append(out, &net.IPNet{IP: net.IPv4(0, 0, 0, 0), Mask: net.CIDRMask(0, 32)})
-				seen4 = true
-			}
-		case 6:
-			if !seen6 {
-				out = append(out, &net.IPNet{IP: cloneIP(net.IPv6zero), Mask: net.CIDRMask(0, 128)})
-				seen6 = true
-			}
-		}
-	}
-	return out
-}
-
-func ipNetFamily(n *net.IPNet) int {
-	if n == nil {
-		return 0
-	}
-	if n.IP.To4() != nil {
-		return 4
-	}
-	if n.IP.To16() != nil {
-		return 6
-	}
-	return 0
-}
-
-func cloneSecurityAssociation(sa *ipsec.SecurityAssociation) *ipsec.SecurityAssociation {
-	if sa == nil {
-		return nil
-	}
-	return &ipsec.SecurityAssociation{
-		SPI:            sa.SPI,
-		EncryptionAlg:  sa.EncryptionAlg,
-		EncryptionKey:  clone(sa.EncryptionKey),
-		IntegrityAlg:   sa.IntegrityAlg,
-		IntegrityKey:   clone(sa.IntegrityKey),
-		SequenceNumber: sa.SequenceNumber,
-		IsAEAD:         sa.IsAEAD,
-		ICVLength:      sa.ICVLength,
 	}
 }
 
@@ -2141,23 +1449,6 @@ func cloneIP(ip net.IP) net.IP {
 	}
 	out := make(net.IP, len(ip))
 	copy(out, ip)
-	return out
-}
-
-func cloneIPNet(n *net.IPNet) *net.IPNet {
-	if n == nil {
-		return nil
-	}
-	return &net.IPNet{IP: cloneIP(n.IP), Mask: append(net.IPMask(nil), n.Mask...)}
-}
-
-func cloneIPNets(in []*net.IPNet) []*net.IPNet {
-	out := make([]*net.IPNet, 0, len(in))
-	for _, n := range in {
-		if n != nil {
-			out = append(out, cloneIPNet(n))
-		}
-	}
 	return out
 }
 
@@ -2302,187 +1593,6 @@ func (e *userspaceInnerPacketEndpoint) handleOuterESP(packet []byte) {
 		atomicAddUint64(&e.stats.sendErrors, 1)
 	default:
 		atomicAddUint64(&e.stats.sendErrors, 1)
-	}
-}
-
-func newTUNInnerPacketEndpoint(s *Session, tun TUN, cancel context.CancelFunc) *tunInnerPacketEndpoint {
-	return &tunInnerPacketEndpoint{
-		session: s,
-		tun:     tun,
-		cancel:  cancel,
-		inbound: make(chan []byte, 128),
-		done:    make(chan struct{}),
-	}
-}
-
-func (e *tunInnerPacketEndpoint) start(ctx context.Context) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	go e.readTUN(ctx)
-	go e.readOuterESP(ctx)
-}
-
-func (e *tunInnerPacketEndpoint) WritePacket(ctx context.Context, packet []byte) error {
-	if e == nil {
-		return ErrNotImplemented
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if e.isClosed() {
-		return context.Canceled
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	return e.sendInnerPacket(packet)
-}
-
-func (e *tunInnerPacketEndpoint) ReadPacket(ctx context.Context) ([]byte, error) {
-	if e == nil {
-		return nil, ErrNotImplemented
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if e.isClosed() {
-		return nil, context.Canceled
-	}
-	select {
-	case packet := <-e.inbound:
-		if e.isClosed() {
-			return nil, context.Canceled
-		}
-		return clone(packet), nil
-	case <-e.done:
-		return nil, context.Canceled
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func (e *tunInnerPacketEndpoint) Close() error {
-	if e == nil {
-		return nil
-	}
-	e.closeMu.Lock()
-	defer e.closeMu.Unlock()
-	if e.closed {
-		return nil
-	}
-	e.closed = true
-	close(e.done)
-	if e.cancel != nil {
-		e.cancel()
-	}
-	if e.tun != nil {
-		return e.tun.Close()
-	}
-	return nil
-}
-
-func (e *tunInnerPacketEndpoint) isClosed() bool {
-	if e == nil {
-		return true
-	}
-	e.closeMu.RLock()
-	defer e.closeMu.RUnlock()
-	return e.closed
-}
-
-func (e *tunInnerPacketEndpoint) Snapshot() InnerPacketSnapshot {
-	if e == nil {
-		return InnerPacketSnapshot{}
-	}
-	return e.stats.innerPacketSnapshot()
-}
-
-func (e *tunInnerPacketEndpoint) readTUN(ctx context.Context) {
-	buf := make([]byte, 65535)
-	for {
-		if e.isClosed() {
-			return
-		}
-		n, err := e.tun.Read(buf)
-		if err != nil {
-			select {
-			case <-e.done:
-			case <-ctx.Done():
-			default:
-				atomicAddUint64(&e.stats.sendErrors, 1)
-			}
-			return
-		}
-		if n == 0 {
-			continue
-		}
-		if err := e.sendInnerPacket(clone(buf[:n])); err != nil {
-			continue
-		}
-	}
-}
-
-func (e *tunInnerPacketEndpoint) sendInnerPacket(packet []byte) error {
-	atomicAddUint64(&e.stats.outboundPackets, 1)
-	atomicStoreUint64(&e.stats.lastOutboundLen, uint64(len(packet)))
-	if err := e.session.SendESP(packet, innerPacketNextHeader(packet)); err != nil {
-		if errors.Is(err, context.Canceled) {
-			atomicAddUint64(&e.stats.saMisses, 1)
-		} else {
-			atomicAddUint64(&e.stats.encapsulationErrors, 1)
-			atomicAddUint64(&e.stats.sendErrors, 1)
-		}
-		return err
-	}
-	return nil
-}
-
-func (e *tunInnerPacketEndpoint) readOuterESP(ctx context.Context) {
-	for {
-		e.session.mu.RLock()
-		socket := e.session.socket
-		e.session.mu.RUnlock()
-		if socket == nil {
-			atomicAddUint64(&e.stats.decapsulationErrors, 1)
-			return
-		}
-		select {
-		case pkt, ok := <-socket.ESPPackets():
-			if !ok {
-				return
-			}
-			packet, _, err := e.session.DecapsulateESP(pkt.Data)
-			if err != nil {
-				atomicAddUint64(&e.stats.decapsulationErrors, 1)
-				continue
-			}
-			e.handleOuterESP(packet)
-		case <-e.done:
-			return
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-func (e *tunInnerPacketEndpoint) handleOuterESP(packet []byte) {
-	if e == nil {
-		return
-	}
-	atomicAddUint64(&e.stats.inboundPackets, 1)
-	atomicStoreUint64(&e.stats.lastInboundLen, uint64(len(packet)))
-	if _, err := e.tun.Write(packet); err != nil {
-		atomicAddUint64(&e.stats.sendErrors, 1)
-		return
-	}
-	out := clone(packet)
-	select {
-	case e.inbound <- out:
-	case <-e.done:
-	default:
 	}
 }
 

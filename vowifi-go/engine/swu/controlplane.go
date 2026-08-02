@@ -18,8 +18,8 @@ package swu
 
 import (
 	"context"
-	"errors"
 	"encoding/binary"
+	"errors"
 	"time"
 
 	"github.com/iniwex5/vowifi-go/engine/ikev2"
@@ -315,8 +315,8 @@ func (s *Session) handlePeerDeleteESP(del *ikev2.EncryptedPayloadDelete) [][]byt
 // response, so nothing is acknowledged here. Redirect returns true so the caller
 // acks first and then tears down; re-homing to the redirect target (the binary's
 // Session.Connect redirect loop) is not implemented — see docs Phase 3 known
-// deviations. MOBIKE address updates are logged only (XFRM re-addressing is a
-// Phase 4 concern that the binary handles here).
+// deviations. MOBIKE address updates are logged only; reconnecting the
+// userspace transport to the new address is not implemented yet.
 func (s *Session) handleIncomingNotify(notify *ikev2.EncryptedPayloadNotify) (sessionDown bool) {
 	switch notify.NotifyType {
 	case ikev2.NotifyAdditionalIP, ikev2.NotifyUpdateSAAddresses:

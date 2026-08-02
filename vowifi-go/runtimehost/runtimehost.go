@@ -84,9 +84,7 @@ type StartMode string
 
 const StartModeMain StartMode = "main"
 
-type DataplanePolicy struct {
-	Mode string
-}
+const DataplaneModeUserspace = "userspace"
 
 type SIPDiagnostics struct {
 	Mode         string
@@ -104,11 +102,10 @@ type ProxyConfig struct {
 }
 
 type SessionConfig struct {
-	DeviceID      string
-	TraceID       string
-	DataplaneMode string
-	NetworkMode   string
-	Proxy         *ProxyConfig
+	DeviceID    string
+	TraceID     string
+	NetworkMode string
+	Proxy       *ProxyConfig
 }
 
 type State struct {
@@ -258,7 +255,6 @@ type StartRequest struct {
 	VoiceGateway     *voicehost.Gateway
 	SIM              SIMAdapter
 	Access           ModemAccess
-	Dataplane        DataplanePolicy
 	SIPDiagnostics   SIPDiagnostics
 	Proxy            *ProxyConfig
 	DeliveryStore    messaging.DeliveryStore
@@ -744,7 +740,6 @@ func buildSWUConfig(req StartRequest) (*swu.Config, error) {
 		AKAChallengeMode:      carrierCfg.AKAChallengeMode,
 		AllowEncryption:       true,
 		AKAProvider:           akaProvider,
-		DataplaneMode:         req.Dataplane.Mode,
 		DPDIntervalSeconds:    carrierCfg.DPDIntervalSeconds,
 		NATKeepaliveSeconds:   carrierCfg.NATKeepaliveSeconds,
 		ReauthIntervalSeconds: carrierCfg.ReauthIntervalSeconds,
@@ -773,11 +768,10 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 		ctx = context.Background()
 	}
 	now := time.Now()
-	dataplaneMode := req.Dataplane.Mode
 	state := State{
 		DeviceID:      req.DeviceID,
 		Phase:         PhaseSIMReady,
-		DataplaneMode: dataplaneMode,
+		DataplaneMode: DataplaneModeUserspace,
 		SIMReady:      req.SIM != nil,
 		AccessReady:   req.Access != nil,
 		NetworkMode:   req.NetworkMode,
@@ -811,11 +805,10 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 	}
 	if req.BeforeStart != nil {
 		cfg := SessionConfig{
-			DeviceID:      req.DeviceID,
-			TraceID:       req.TraceID,
-			DataplaneMode: dataplaneMode,
-			NetworkMode:   req.NetworkMode,
-			Proxy:         req.Proxy,
+			DeviceID:    req.DeviceID,
+			TraceID:     req.TraceID,
+			NetworkMode: req.NetworkMode,
+			Proxy:       req.Proxy,
 		}
 		if err := req.BeforeStart(ctx, cfg); err != nil {
 			inst.setError("before_start", err.Error(), "before_start_failed")
@@ -907,7 +900,7 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 		req.Dispatch.Dispatch(ctx, eventhost.Generic{
 			DevID: req.DeviceID,
 			Kind:  "runtime_tunnel_ready",
-			Data:  map[string]any{"epdg": swuCfg.RemoteAddr, "dataplane_mode": dataplaneMode},
+			Data:  map[string]any{"epdg": swuCfg.RemoteAddr, "dataplane_mode": DataplaneModeUserspace},
 		})
 	}
 	return inst, nil
@@ -1031,11 +1024,8 @@ func (i *Instance) Stop(ctx context.Context) error {
 	i.mu.Unlock()
 	serviceErr := closeIMSService(ctx, service)
 	if session != nil {
-		// §2.8 note4: Stop must honour ctx (the host uses a ~10s timeout). SWu
-		// teardown runs netlink/XFRM cleanup that can exceed that on a loaded
-		// host, so bound it: run Close in a goroutine and give up once ctx
-		// expires, letting the teardown finish in the background rather than
-		// blocking Stop past its deadline.
+		// §2.8 note4: Stop must honour ctx (the host uses a ~10s timeout), so
+		// bound session teardown and let it finish in the background on timeout.
 		done := make(chan struct{})
 		go func() {
 			defer close(done)

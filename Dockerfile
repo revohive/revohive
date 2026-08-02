@@ -18,7 +18,6 @@ RUN apk add --no-cache git
 
 # 复制 go mod 文件；本地 replace 模块的 go.mod 必须在下载依赖前存在
 COPY go-4gproxy/go.mod go-4gproxy/go.sum ./
-COPY go-4gproxy/netlink/go.mod go-4gproxy/netlink/go.sum ./netlink/
 COPY go-4gproxy/qqbot/go.mod go-4gproxy/qqbot/go.sum ./qqbot/
 COPY go-4gproxy/quectel-qmi-go/go.mod go-4gproxy/quectel-qmi-go/go.sum ./quectel-qmi-go/
 COPY go-4gproxy/vowifi-go/go.mod go-4gproxy/vowifi-go/go.sum ./vowifi-go/

@@ -57,8 +57,7 @@ func TestManagerStartRuntimeBuildsRequestAndClaimsInstance(t *testing.T) {
 			},
 			NetworkMode: "LTE",
 		},
-		Modem:     runtimeStartTestModem{},
-		Dataplane: runtimehost.DataplanePolicy{Mode: "userspace"},
+		Modem: runtimeStartTestModem{},
 		SIPDiagnostics: runtimehost.SIPDiagnostics{
 			Mode: "redacted", Path: "/tmp/test-sip.log", MaxFileBytes: 4096, MaxBackups: 2,
 		},
@@ -78,8 +77,8 @@ func TestManagerStartRuntimeBuildsRequestAndClaimsInstance(t *testing.T) {
 	if captured.SIM == nil || captured.Access == nil {
 		t.Fatal("captured request should include SIM and Access adapters")
 	}
-	if captured.NetworkMode != "LTE" || captured.Dataplane.Mode != "userspace" {
-		t.Fatalf("captured request network/dataplane = %q/%q", captured.NetworkMode, captured.Dataplane.Mode)
+	if captured.NetworkMode != "LTE" {
+		t.Fatalf("captured request network mode = %q", captured.NetworkMode)
 	}
 	if captured.SIPDiagnostics.Mode != "redacted" || captured.SIPDiagnostics.Path != "/tmp/test-sip.log" ||
 		captured.SIPDiagnostics.MaxFileBytes != 4096 || captured.SIPDiagnostics.MaxBackups != 2 {

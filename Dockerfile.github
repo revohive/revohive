@@ -31,7 +31,6 @@ RUN apk add --no-cache git
 
 # 复制 go mod 文件；本地 replace 模块的 go.mod 必须在下载依赖前存在
 COPY go.mod go.sum ./
-COPY netlink/go.mod netlink/go.sum ./netlink/
 COPY qqbot/go.mod qqbot/go.sum ./qqbot/
 COPY quectel-qmi-go/go.mod quectel-qmi-go/go.sum ./quectel-qmi-go/
 COPY vowifi-go/go.mod vowifi-go/go.sum ./vowifi-go/

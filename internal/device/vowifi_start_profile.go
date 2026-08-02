@@ -127,11 +127,11 @@ func vowifiProfileMCCMNC(status modem.DeviceStatus) (mcc, mnc, source string) {
 	return "", "", ""
 }
 
-func newVoWiFiSIMReadyStartupState(deviceID, dataplaneMode, networkMode string, now time.Time) runtimehost.State {
+func newVoWiFiSIMReadyStartupState(deviceID, networkMode string, now time.Time) runtimehost.State {
 	return runtimehost.State{
 		Phase:         runtimehost.PhaseSIMReady,
 		DeviceID:      deviceID,
-		DataplaneMode: dataplaneMode,
+		DataplaneMode: runtimehost.DataplaneModeUserspace,
 		NetworkMode:   strings.TrimSpace(networkMode),
 		SIMReady:      true,
 		LastReason:    "sim_ready",
