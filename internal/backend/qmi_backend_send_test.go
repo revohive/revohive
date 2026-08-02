@@ -491,6 +491,86 @@ func TestQMIBackendExecuteUSSDFallsBackWhenNoWaitUnsupported(t *testing.T) {
 	}
 }
 
+func TestQMIBackendExecuteUSSDFallsBackWhenNoWaitAsyncResultUnsupported(t *testing.T) {
+	src := &qmiBackendUSSDNoWaitSourceStub{
+		qmiBackendUSSDSourceStub: &qmiBackendUSSDSourceStub{
+			deliverNoWait: true,
+			noWait: &qmi.VoiceUSSDNoWaitIndication{
+				HasErrorCode: true,
+				ErrorCode:    qmiUSSDProtocolErrorOpDeviceUnsupported,
+			},
+			response: &qmi.VoiceUSSDResponse{
+				USSData: &qmi.VoiceUSSDPayload{DCS: 0x01, Text: "sync result"},
+			},
+		},
+	}
+	be, err := NewQMIBackend("/dev/null", src)
+	if err != nil {
+		t.Fatalf("NewQMIBackend() error=%v", err)
+	}
+
+	got, err := be.ExecuteUSSD(context.Background(), "*100#", time.Second)
+	if err != nil {
+		t.Fatalf("ExecuteUSSD() error=%v", err)
+	}
+	if got.Text != "sync result" {
+		t.Fatalf("ExecuteUSSD()=%+v want sync fallback result", got)
+	}
+	if len(src.noWaitRequests) != 1 || len(src.originateRequests) != 1 {
+		t.Fatalf("noWait calls=%d sync calls=%d want 1 each", len(src.noWaitRequests), len(src.originateRequests))
+	}
+	if gotEvents, wantEvents := strings.Join(src.events, ","), "nas-get,voice-get-config,originate-no-wait,originate"; gotEvents != wantEvents {
+		t.Fatalf("events=%s want %s", gotEvents, wantEvents)
+	}
+}
+
+func TestQMIBackendExecuteUSSDNamesNoWaitDeviceNotReadyWithoutFallback(t *testing.T) {
+	src := &qmiBackendUSSDNoWaitSourceStub{
+		qmiBackendUSSDSourceStub: &qmiBackendUSSDSourceStub{
+			deliverNoWait: true,
+			noWait: &qmi.VoiceUSSDNoWaitIndication{
+				HasErrorCode: true,
+				ErrorCode:    qmiUSSDProtocolErrorDeviceNotReady,
+			},
+		},
+	}
+	be, err := NewQMIBackend("/dev/null", src)
+	if err != nil {
+		t.Fatalf("NewQMIBackend() error=%v", err)
+	}
+
+	_, err = be.ExecuteUSSD(context.Background(), "*100#", time.Second)
+	if err == nil {
+		t.Fatal("ExecuteUSSD() error=nil want device-not-ready failure")
+	}
+	for _, want := range []string{"error=0x0034", "DEVICE_NOT_READY"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("ExecuteUSSD() error=%q missing %q", err, want)
+		}
+	}
+	if len(src.noWaitRequests) != 1 || len(src.originateRequests) != 0 {
+		t.Fatalf("noWait calls=%d sync calls=%d want no fallback", len(src.noWaitRequests), len(src.originateRequests))
+	}
+}
+
+func TestQMIUSSDProtocolErrorNameUsesCanonicalWireValues(t *testing.T) {
+	tests := map[uint16]string{
+		0x0019: "OP_DEVICE_UNSUPPORTED",
+		0x0030: "INVALID_ARG",
+		0x0034: "DEVICE_NOT_READY",
+		0x0035: "NETWORK_NOT_READY",
+		0x0047: "INVALID_QMI_COMMAND",
+		0x005d: "NO_RADIO",
+		0x005e: "NOT_SUPPORTED",
+		0x005f: "NO_SUBSCRIPTION",
+	}
+	for code, want := range tests {
+		if got := qmiUSSDProtocolErrorName(code); got != want {
+			t.Errorf("qmiUSSDProtocolErrorName(0x%04X)=%q want %q", code, got, want)
+		}
+	}
+}
+
 func TestQMIBackendExecuteUSSDReturnsSynchronousVoiceResult(t *testing.T) {
 	src := &qmiBackendUSSDSourceStub{
 		response: &qmi.VoiceUSSDResponse{

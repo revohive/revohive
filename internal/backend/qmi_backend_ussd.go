@@ -12,7 +12,22 @@ import (
 )
 
 // QMI VOICE uses QmiVoiceUssDataCodingScheme, not the AT+CUSD GSM DCS value.
-const qmiUSSDDCSDefault = 0x01
+// Keep the protocol error values local to this boundary: the repository-local
+// quectel-qmi-go snapshot contains legacy/misassigned aliases for some of
+// these wire values (notably 0x0034, which is DEVICE_NOT_READY rather than
+// OP_DEVICE_UNSUPPORTED).
+const (
+	qmiUSSDDCSDefault                       = 0x01
+	qmiUSSDProtocolErrorOpDeviceUnsupported = 0x0019
+	qmiUSSDProtocolErrorInvalidArg          = 0x0030
+	qmiUSSDProtocolErrorDeviceNotReady      = 0x0034
+	qmiUSSDProtocolErrorNetworkNotReady     = 0x0035
+	qmiUSSDProtocolErrorInvalidQMICommand   = 0x0047
+	qmiUSSDProtocolErrorSUPSFailureCase     = 0x005c
+	qmiUSSDProtocolErrorNoRadio             = 0x005d
+	qmiUSSDProtocolErrorNotSupported        = 0x005e
+	qmiUSSDProtocolErrorNoSubscription      = 0x005f
+)
 
 type qmiUSSDSource interface {
 	VOICEOriginateUSSD(ctx context.Context, req qmi.VoiceUSSDRequest) (*qmi.VoiceUSSDResponse, error)
@@ -72,20 +87,32 @@ func (q *QMIBackend) ExecuteUSSD(ctx context.Context, command string, timeout ti
 		err := noWaitSrc.VOICEOriginateUSSDNoWait(opCtx, req)
 		if err == nil {
 			logger.Debug("QMI USSD NoWait 已发起", "control_path", q.controlPath)
-			return q.waitQMIUSSDResult(opCtx, src)
-		}
-		if !qmiUSSDNoWaitUnsupported(err) {
-			if qmiUSSDOperationDeadlineExceeded(opCtx, err) {
-				q.ussdAwaitRelease = true
-				_ = src.VOICECancelUSSD(context.Background())
-				return nil, errors.New("USSD 响应网络超时（QMI 异步请求超时）")
+			result, resultErr := q.waitQMIUSSDResult(opCtx, src)
+			if resultErr == nil {
+				return result, nil
 			}
-			return nil, fmt.Errorf("发送 QMI USSD 失败: %w", qmiUSSDDecorateQMIError(err))
+			if !qmiUSSDNoWaitUnsupported(resultErr) {
+				return nil, resultErr
+			}
+			logger.Debug("QMI USSD NoWait 异步结果不受支持，回退同步 originate",
+				"control_path", q.controlPath,
+				"err", resultErr,
+			)
+			q.resetUSSDChannelsLocked()
+		} else {
+			if !qmiUSSDNoWaitUnsupported(err) {
+				if qmiUSSDOperationDeadlineExceeded(opCtx, err) {
+					q.ussdAwaitRelease = true
+					_ = src.VOICECancelUSSD(context.Background())
+					return nil, errors.New("USSD 响应网络超时（QMI 异步请求超时）")
+				}
+				return nil, fmt.Errorf("发送 QMI USSD 失败: %w", qmiUSSDDecorateQMIError(err))
+			}
+			logger.Debug("QMI USSD NoWait 不可用，回退同步 originate",
+				"control_path", q.controlPath,
+				"err", qmiUSSDDecorateQMIError(err),
+			)
 		}
-		logger.Debug("QMI USSD NoWait 不可用，回退同步 originate",
-			"control_path", q.controlPath,
-			"err", qmiUSSDDecorateQMIError(err),
-		)
 	}
 
 	resp, err := src.VOICEOriginateUSSD(opCtx, req)
@@ -160,7 +187,9 @@ func qmiUSSDNoWaitUnsupported(err error) bool {
 		return false
 	}
 	switch qmiErr.ErrorCode {
-	case qmi.QMIErrInvalidQmiCmd, qmi.QMIErrNotSupported, qmi.QMIErrOpDeviceUnsupported:
+	case qmiUSSDProtocolErrorInvalidQMICommand,
+		qmiUSSDProtocolErrorNotSupported,
+		qmiUSSDProtocolErrorOpDeviceUnsupported:
 		return true
 	default:
 		return false
@@ -426,7 +455,13 @@ func qmiUSSDResultFromNoWait(info *qmi.VoiceUSSDNoWaitIndication) (USSDResult, e
 		return USSDResult{}, nil, false
 	}
 	if info.HasErrorCode {
-		return USSDResult{}, fmt.Errorf("QMI USSD 失败: error_code=0x%04X", info.ErrorCode), true
+		protocolErr := &qmi.QMIError{
+			Service:   qmi.ServiceVOICE,
+			MessageID: qmi.VOICEOriginateUSSDNoWait,
+			Result:    0x0001,
+			ErrorCode: info.ErrorCode,
+		}
+		return USSDResult{}, fmt.Errorf("QMI USSD 失败: %w", qmiUSSDDecorateQMIError(protocolErr)), true
 	}
 	if info.HasFailureCause {
 		return USSDResult{}, fmt.Errorf("QMI USSD 失败: %s", qmiUSSDFailureCauseDetail(info.FailureCause)), true
@@ -470,14 +505,24 @@ func qmiUSSDDecorateQMIError(err error) error {
 
 func qmiUSSDProtocolErrorName(code uint16) string {
 	switch code {
-	case 0x005c:
+	case qmiUSSDProtocolErrorSUPSFailureCase:
 		return "SUPS_FAILURE_CASE"
-	case qmi.QMIErrInvalidArg:
-		return "INVALID_ARG"
-	case qmi.QMIErrNotSupported:
-		return "NOT_SUPPORTED"
-	case qmi.QMIErrOpDeviceUnsupported:
+	case qmiUSSDProtocolErrorOpDeviceUnsupported:
 		return "OP_DEVICE_UNSUPPORTED"
+	case qmiUSSDProtocolErrorInvalidArg:
+		return "INVALID_ARG"
+	case qmiUSSDProtocolErrorDeviceNotReady:
+		return "DEVICE_NOT_READY"
+	case qmiUSSDProtocolErrorNetworkNotReady:
+		return "NETWORK_NOT_READY"
+	case qmiUSSDProtocolErrorInvalidQMICommand:
+		return "INVALID_QMI_COMMAND"
+	case qmiUSSDProtocolErrorNoRadio:
+		return "NO_RADIO"
+	case qmiUSSDProtocolErrorNotSupported:
+		return "NOT_SUPPORTED"
+	case qmiUSSDProtocolErrorNoSubscription:
+		return "NO_SUBSCRIPTION"
 	default:
 		return ""
 	}
