@@ -11,6 +11,11 @@ import { ElLoading } from 'element-plus'
 
 let bootFinished = false
 let bootErrorOverlay: HTMLDivElement | null = null
+let assetReloadScheduled = false
+
+const ASSET_RELOAD_STORAGE_KEY = 'vohive:asset-reload-at'
+const ASSET_RELOAD_QUERY_KEY = '__asset_reload'
+const ASSET_RELOAD_COOLDOWN_MS = 60_000
 
 function escapeHtml(text: string) {
   return text
@@ -43,6 +48,50 @@ function isChunkLoadLikeError(err: unknown) {
 function isScriptLoadErrorEvent(e: Event) {
   const t = e.target
   return t instanceof HTMLScriptElement && !!t.src
+}
+
+// A page left open across a backend upgrade still owns the previous build's
+// entry module. Its next lazy route import therefore requests an immutable
+// hashed chunk that no longer exists. Reload the HTML once with a cache-busting
+// query; throttle recovery so a genuinely broken deployment cannot loop.
+function recoverFromStaleAsset() {
+  if (assetReloadScheduled) return true
+
+  const now = Date.now()
+  let lastReload = 0
+  try {
+    lastReload = Number(sessionStorage.getItem(ASSET_RELOAD_STORAGE_KEY) || 0)
+  } catch {
+    // Restricted browsing contexts may disable sessionStorage; the URL marker
+    // below still provides one-shot loop protection.
+  }
+
+  const nextURL = new URL(window.location.href)
+  const queryReload = Number(nextURL.searchParams.get(ASSET_RELOAD_QUERY_KEY) || 0)
+  if (now - Math.max(lastReload, queryReload) < ASSET_RELOAD_COOLDOWN_MS) {
+    return false
+  }
+
+  try {
+    sessionStorage.setItem(ASSET_RELOAD_STORAGE_KEY, String(now))
+  } catch {
+    // URL marker is the fallback.
+  }
+  nextURL.searchParams.set(ASSET_RELOAD_QUERY_KEY, String(now))
+  assetReloadScheduled = true
+  window.location.replace(nextURL.toString())
+  return true
+}
+
+function clearAssetReloadQuery() {
+  try {
+    const currentURL = new URL(window.location.href)
+    if (!currentURL.searchParams.has(ASSET_RELOAD_QUERY_KEY)) return
+    currentURL.searchParams.delete(ASSET_RELOAD_QUERY_KEY)
+    window.history.replaceState(window.history.state, '', currentURL.toString())
+  } catch {
+    // URL cleanup is cosmetic; recovery already succeeded.
+  }
 }
 
 function showBootError(err: unknown, opts: { force?: boolean } = {}) {
@@ -99,19 +148,24 @@ window.addEventListener('error', (e) => {
   debugCollector.recordJsError(ev.error || ev.message, 'window.error')
   if (isScriptLoadErrorEvent(e)) {
     const t = e.target as HTMLScriptElement
+    if (recoverFromStaleAsset()) return
     showBootError(`脚本加载失败：${String(t?.src || '')}`, { force: true })
     return
   }
-  if (!bootFinished || isChunkLoadLikeError(ev.error || ev.message)) {
-    showBootError(ev.error || ev.message, { force: isChunkLoadLikeError(ev.error || ev.message) })
+  const chunkLoadError = isChunkLoadLikeError(ev.error || ev.message)
+  if (chunkLoadError && recoverFromStaleAsset()) return
+  if (!bootFinished || chunkLoadError) {
+    showBootError(ev.error || ev.message, { force: chunkLoadError })
   }
 })
 
 window.addEventListener('unhandledrejection', (e) => {
   const ev = e as PromiseRejectionEvent
   debugCollector.recordJsError(ev.reason, 'unhandledrejection')
-  if (!bootFinished || isChunkLoadLikeError(ev.reason)) {
-    showBootError(ev.reason, { force: isChunkLoadLikeError(ev.reason) })
+  const chunkLoadError = isChunkLoadLikeError(ev.reason)
+  if (chunkLoadError && recoverFromStaleAsset()) return
+  if (!bootFinished || chunkLoadError) {
+    showBootError(ev.reason, { force: chunkLoadError })
   }
 })
 
@@ -124,8 +178,10 @@ const app = createApp(App)
 
 app.config.errorHandler = (err) => {
   debugCollector.recordJsError(err, 'vue.errorHandler')
-  if (!bootFinished || isChunkLoadLikeError(err)) {
-    showBootError(err, { force: isChunkLoadLikeError(err) })
+  const chunkLoadError = isChunkLoadLikeError(err)
+  if (chunkLoadError && recoverFromStaleAsset()) return
+  if (!bootFinished || chunkLoadError) {
+    showBootError(err, { force: chunkLoadError })
   }
 }
 
@@ -134,11 +190,13 @@ app.use(router)
 app.use(ElLoading)
 
 router.onError((err) => {
+  if (isChunkLoadLikeError(err) && recoverFromStaleAsset()) return
   showBootError(err, { force: true })
 })
 
 app.mount('#app')
 bootFinished = true
+setTimeout(clearAssetReloadQuery, ASSET_RELOAD_COOLDOWN_MS)
 
 if ('requestIdleCallback' in window) {
   const win = window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number }

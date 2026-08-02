@@ -130,8 +130,10 @@ func (s *Session) ikeDispatchLoop() {
 	for {
 		pkt, err := transport.ReceiveIKE(ctx)
 		if err != nil {
-			// ReceiveIKE returns only on a packet, ctx cancel, or a closed
-			// transport channel — all of which mean the session is ending.
+			if ctx.Err() == nil {
+				s.logger.Warn("SWu outer IKE transport stopped", zap.Error(err))
+				s.triggerSessionDown()
+			}
 			return
 		}
 		s.handleInboundIKE(pkt.Data)

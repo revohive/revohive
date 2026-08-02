@@ -160,3 +160,19 @@ func (p *Pool) EnableVoWiFi(deviceID string) error {
 	}
 	return p.voWiFiHost().Enable(p.ctx, deviceID)
 }
+
+// RequestEnableVoWiFi records the enable intent synchronously and performs the
+// long tunnel handshake in the background. A disable submitted after this
+// method returns is therefore guaranteed to supersede/cancel this start.
+func (p *Pool) RequestEnableVoWiFi(deviceID string) error {
+	if p == nil {
+		return fmt.Errorf("VoWiFi 设备池未初始化")
+	}
+	if p.IsESIMSwitching(deviceID) {
+		return fmt.Errorf("设备 %s 正在切卡，暂不允许启动 VoWiFi", deviceID)
+	}
+	if p.GetWorker(deviceID) == nil {
+		return fmt.Errorf("设备 %s 不存在", deviceID)
+	}
+	return p.voWiFiHost().EnableAsync(p.ctx, deviceID, nil)
+}

@@ -203,6 +203,44 @@ func TestHandleVoWiFiStartupErrorAPDUBusyStaysBelowWarn(t *testing.T) {
 	}
 }
 
+func TestHandleVoWiFiStartupCancellationIsControlledAbort(t *testing.T) {
+	logger.Setup(logger.LogConfig{Debug: true, Filename: filepath.Join(t.TempDir(), "app.log")})
+	p := NewPool(&config.Config{})
+	defer p.cancel()
+	ch := logger.GlobalBroadcaster.Subscribe()
+	defer logger.GlobalBroadcaster.Unsubscribe(ch)
+
+	startedAt := time.Now()
+	w := &Worker{ID: "dev-1", restoreNetworkAfterVoWiFi: true}
+	err := p.handleVoWiFiStartupError(
+		"trace-canceled",
+		"dev-1",
+		"",
+		0,
+		startedAt,
+		w,
+		runtimehost.State{LastErrorClass: "swu_connect"},
+		context.Canceled,
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("handleVoWiFiStartupError() error = %v, want context.Canceled", err)
+	}
+	if !w.restoreNetworkAfterVoWiFi {
+		t.Fatal("canceled startup consumed network restoration state before lifecycle teardown")
+	}
+
+	entries := drainLoggerEntries(ch)
+	if countLogSuffix(entries, "info", "VoWiFi 启动已取消") != 1 {
+		t.Fatalf("controlled cancellation info count = %d, want 1", countLogSuffix(entries, "info", "VoWiFi 启动已取消"))
+	}
+	if countLogSuffix(entries, "warn", "VoWiFi 失败汇总") != 0 {
+		t.Fatal("controlled cancellation emitted retryable failure summary")
+	}
+	if countLogSuffix(entries, "error", "VoWiFi 启动失败") != 0 {
+		t.Fatal("controlled cancellation emitted startup error")
+	}
+}
+
 func drainLoggerEntries(ch <-chan logger.LogEntry) []logger.LogEntry {
 	entries := make([]logger.LogEntry, 0)
 	for {
@@ -247,6 +285,47 @@ func TestPoolLifecycleEntrypointsSubmitControllerCommands(t *testing.T) {
 	want := []string{"enable:dev-1", "disable:dev-1", "restart:dev-1"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("submitted commands = %v, want %v", got, want)
+	}
+}
+
+func TestRequestEnableVoWiFiReturnsWhileLifecycleRuns(t *testing.T) {
+	p := NewPool(&config.Config{})
+	defer p.cancel()
+	deviceID := "dev-async-enable"
+	p.workers[deviceID] = &Worker{ID: deviceID}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	p.voWiFiHost().LifecycleControllerForTest().TestRun = func(_ context.Context, cmd vowifihost.LifecycleCommand) error {
+		if cmd.Kind != vowifihost.LifecycleCommandEnable {
+			t.Fatalf("kind = %s, want enable", cmd.Kind.String())
+		}
+		close(started)
+		<-release
+		close(finished)
+		return nil
+	}
+
+	if err := p.RequestEnableVoWiFi(deviceID); err != nil {
+		t.Fatalf("RequestEnableVoWiFi() error = %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("asynchronous enable lifecycle did not start")
+	}
+	select {
+	case <-finished:
+		t.Fatal("RequestEnableVoWiFi blocked until lifecycle completion")
+	default:
+	}
+
+	close(release)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("asynchronous enable lifecycle did not finish")
 	}
 }
 

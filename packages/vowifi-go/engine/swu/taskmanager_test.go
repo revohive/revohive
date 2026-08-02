@@ -13,6 +13,16 @@ func fastRetryConfig() RetryConfig {
 	return RetryConfig{MaxRetries: 3, InitialTimeout: 15 * time.Millisecond, MaxTimeout: 0, BackoffFactor: 1.8}
 }
 
+func TestRetryExhaustionBudget(t *testing.T) {
+	if got, want := retryExhaustionBudget(RetryConfig{}), 165*time.Second+61*time.Millisecond+120*time.Microsecond; got != want {
+		t.Fatalf("default retry exhaustion budget = %s, want %s", got, want)
+	}
+	capped := RetryConfig{MaxRetries: 3, InitialTimeout: time.Second, MaxTimeout: 2 * time.Second, BackoffFactor: 3}
+	if got, want := retryExhaustionBudget(capped), 7*time.Second; got != want {
+		t.Fatalf("capped retry exhaustion budget = %s, want %s", got, want)
+	}
+}
+
 // TestTaskManagerDeliversImmediateResponse: a reply that arrives before the
 // deadline is delivered with no retransmission.
 func TestTaskManagerDeliversImmediateResponse(t *testing.T) {

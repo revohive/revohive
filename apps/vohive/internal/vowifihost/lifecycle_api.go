@@ -20,6 +20,14 @@ func (m *Manager) Enable(ctx context.Context, deviceID string) error {
 	})
 }
 
+func (m *Manager) EnableAsync(ctx context.Context, deviceID string, onResult func(error)) error {
+	return m.lifecycleController().SubmitAsync(ctx, LifecycleCommand{
+		DeviceID: deviceID,
+		Kind:     LifecycleCommandEnable,
+		Reason:   "enable",
+	}, onResult)
+}
+
 func (m *Manager) Disable(ctx context.Context, deviceID, reason string, restoreRadio bool) error {
 	deviceID = strings.TrimSpace(deviceID)
 	reason = strings.TrimSpace(reason)

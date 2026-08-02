@@ -40,16 +40,41 @@ func TestResolveVoWiFiCountryProxySelectsUSProxy(t *testing.T) {
 	if err := db.UpsertUpstreamProxyCountryRule(db.UpstreamProxyCountryRule{CountryCode: "US", UpstreamProxyID: "proxy-us", Enabled: true}); err != nil {
 		t.Fatalf("UpsertUpstreamProxyCountryRule() error=%v", err)
 	}
-	got := resolveVoWiFiCountryProxy("310", "trace-1", "dev-1")
+	got, err := resolveVoWiFiCountryProxy("310", "trace-1", "dev-1")
+	if err != nil {
+		t.Fatalf("resolveVoWiFiCountryProxy() error=%v", err)
+	}
 	if got == nil || got.ID != "proxy-us" || got.Addr != "127.0.0.1:1080" || !got.Enabled {
 		t.Fatalf("resolveVoWiFiCountryProxy()=%+v, want proxy-us", got)
+	}
+	if len(got.DNSServers) != 2 || got.DNSServers[0] != "1.1.1.1:53" {
+		t.Fatalf("resolveVoWiFiCountryProxy() DNS=%v, want defaults", got.DNSServers)
 	}
 }
 
 func TestResolveVoWiFiCountryProxyDirectWhenNoCountryRule(t *testing.T) {
 	openDeviceTestDB(t)
 	loadDeviceCountryTableFixture(t)
-	if got := resolveVoWiFiCountryProxy("404", "trace-1", "dev-1"); got != nil {
+	got, err := resolveVoWiFiCountryProxy("404", "trace-1", "dev-1")
+	if err != nil {
+		t.Fatalf("resolveVoWiFiCountryProxy(404) error=%v", err)
+	}
+	if got != nil {
 		t.Fatalf("resolveVoWiFiCountryProxy(404)=%+v, want nil direct", got)
+	}
+}
+
+func TestResolveVoWiFiCountryProxyFailsClosedForDisabledProxy(t *testing.T) {
+	openDeviceTestDB(t)
+	loadDeviceCountryTableFixture(t)
+	if err := db.UpsertUpstreamProxy(db.UpstreamProxy{ID: "proxy-us", Addr: "127.0.0.1:1080", Enabled: false}); err != nil {
+		t.Fatalf("UpsertUpstreamProxy() error=%v", err)
+	}
+	if err := db.UpsertUpstreamProxyCountryRule(db.UpstreamProxyCountryRule{CountryCode: "US", UpstreamProxyID: "proxy-us", Enabled: true}); err != nil {
+		t.Fatalf("UpsertUpstreamProxyCountryRule() error=%v", err)
+	}
+	got, err := resolveVoWiFiCountryProxy("310", "trace-1", "dev-1")
+	if err == nil || got != nil {
+		t.Fatalf("resolveVoWiFiCountryProxy()=(%+v, %v), want nil error", got, err)
 	}
 }

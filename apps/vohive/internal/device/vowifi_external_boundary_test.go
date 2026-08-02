@@ -23,6 +23,7 @@ func TestVoWiFiHostImportsApprovedPublicPackages(t *testing.T) {
 		"github.com/iniwex5/vowifi-go/runtimehost/voiceclient": true,
 		"github.com/iniwex5/vowifi-go/runtimehost/voicehost":   true,
 		"github.com/iniwex5/vowifi-go/smscodec":                true,
+		"github.com/iniwex5/vowifi-go/transport/socks5":        true,
 	}
 	var offenders []string
 	fset := token.NewFileSet()

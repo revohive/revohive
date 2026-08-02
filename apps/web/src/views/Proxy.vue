@@ -297,6 +297,7 @@ const upstreamForm = ref<UpstreamProxy>({
   addr: '',
   username: '',
   password: '',
+  dns_servers: ['1.1.1.1:53', '8.8.8.8:53'],
   enabled: true
 })
 
@@ -363,11 +364,15 @@ function openUpstreamDrawer(proxy?: UpstreamProxy) {
       addr: '',
       username: '',
       password: '',
+      dns_servers: ['1.1.1.1:53', '8.8.8.8:53'],
       enabled: true
     }
   } else {
     editingUpstream.value = proxy
-    upstreamForm.value = { ...proxy }
+    upstreamForm.value = {
+      ...proxy,
+      dns_servers: [...(proxy.dns_servers || ['1.1.1.1:53', '8.8.8.8:53'])]
+    }
     // 密码脱敏时清空，让用户重新输入
     if (upstreamForm.value.password === '****') {
       upstreamForm.value.password = ''
@@ -381,6 +386,7 @@ async function saveUpstreamForm() {
   form.id = (form.id || '').trim()
   form.name = (form.name || '').trim()
   form.addr = (form.addr || '').trim()
+  form.dns_servers = (form.dns_servers || []).map(server => server.trim()).filter(Boolean)
 
   if (!form.id) {
     ElMessage.warning('ID 不能为空')
@@ -389,6 +395,9 @@ async function saveUpstreamForm() {
   if (!form.addr) {
     ElMessage.warning('Socks5 地址不能为空')
     return
+  }
+  if (form.dns_servers.length === 0) {
+    form.dns_servers = ['1.1.1.1:53', '8.8.8.8:53']
   }
   const addrWarning = upstreamProxyAddressWarning(form.addr)
   if (addrWarning) {
@@ -401,12 +410,12 @@ async function saveUpstreamForm() {
       // 更新
       const result = await upstreamStore.updateProxy(form.id, form)
       if (!result.ok) throw new Error(result.error.message || '更新失败')
-      ElMessage.success('前置代理已更新，并通过连通性探测')
+      ElMessage.success(form.enabled ? '前置代理已更新，并通过完整 UDP/DNS 探测' : '前置代理已更新并禁用')
     } else {
       // 新增
       const result = await upstreamStore.createProxy(form)
       if (!result.ok) throw new Error(result.error.message || '创建失败')
-      ElMessage.success('前置代理已创建，并通过连通性探测')
+      ElMessage.success(form.enabled ? '前置代理已创建，并通过完整 UDP/DNS 探测' : '前置代理已创建（当前禁用）')
     }
     upstreamDrawerOpen.value = false
     await fetchUpstream()
@@ -546,7 +555,7 @@ usePollingScheduler(() => fetchUpstream({ silent: true }), 10000, {
             </div>
             <div>
               <div class="text-lg font-bold text-gray-900 dark:text-white">VoWiFi 漫游前置代理</div>
-              <div class="text-xs text-gray-500">VoWiFi 通过 Socks5 代理穿透连接海外运营商。注意 Socks5 端必须支持 UDP Associate</div>
+              <div class="text-xs text-gray-500">IKE、ESP 与 ePDG DNS 统一经 SOCKS5 UDP Associate；未配置国家保持直连</div>
             </div>
           </div>
           <el-button type="primary" @click="openUpstreamDrawer()" class="!border-0">
@@ -576,6 +585,9 @@ usePollingScheduler(() => fetchUpstream({ silent: true }), 10000, {
                 <div class="text-xs text-gray-500 mt-0.5 truncate">
                   Socks5 · <span class="font-mono">{{ proxy.addr }}</span>
                   <span v-if="proxy.username"> · 鉴权: {{ proxy.username }}</span>
+                </div>
+                <div class="text-[11px] text-gray-400 mt-0.5 truncate">
+                  DNS · <span class="font-mono">{{ (proxy.dns_servers || []).join(' · ') }}</span>
                 </div>
               </div>
             </div>
@@ -798,7 +810,7 @@ usePollingScheduler(() => fetchUpstream({ silent: true }), 10000, {
     </el-drawer>
 
     <!-- ═══════════ 前置代理编辑 Drawer ═══════════ -->
-    <el-drawer v-model="upstreamDrawerOpen" :title="editingUpstream ? '编辑前置代理' : '新增前置代理'" size="520px">
+    <el-drawer v-model="upstreamDrawerOpen" :title="editingUpstream ? '编辑前置代理' : '新增前置代理'" size="560px">
       <div class="space-y-6 pb-6">
         <div class="space-y-4">
           <div class="flex items-center gap-2 pb-2 border-b border-gray-100 dark:border-gray-800">
@@ -820,13 +832,31 @@ usePollingScheduler(() => fetchUpstream({ silent: true }), 10000, {
           <div class="space-y-1">
             <label class="text-xs font-bold text-gray-500 uppercase tracking-wider">Socks5 地址</label>
             <el-input v-model="upstreamForm.addr" placeholder="host:port，例如 1.2.3.4:1080 或 [2001:db8::1]:1080" />
-            <div class="text-xs text-gray-400 mt-1">VoWiFi 通过此 Socks5 代理连接运营商，实现跨区域本地 VoWiFi。{{ upstreamProxyIPv6AddressHint }}。保存时会自动探测 Socks5 握手与 UDP Associate。</div>
+            <div class="text-xs text-gray-400 mt-1">VoWiFi 的 IKE、ESP 与 ePDG DNS 解析均通过此代理。{{ upstreamProxyIPv6AddressHint }}。保存时会探测完整 UDP 与 DNS 路径。</div>
+          </div>
+
+          <div class="space-y-1">
+            <label class="text-xs font-bold text-gray-500 uppercase tracking-wider">代理 DNS</label>
+            <el-select
+              v-model="upstreamForm.dns_servers"
+              multiple
+              :multiple-limit="4"
+              filterable
+              allow-create
+              default-first-option
+              class="w-full"
+              placeholder="输入 IP:端口后回车"
+            >
+              <el-option label="Cloudflare · 1.1.1.1:53" value="1.1.1.1:53" />
+              <el-option label="Google · 8.8.8.8:53" value="8.8.8.8:53" />
+            </el-select>
+            <div class="text-xs text-gray-400 mt-1">仅支持 IP 字面量，最多 4 个；ePDG 域名不会使用本机 DNS。IPv6 DNS 请写成 [IPv6]:53。</div>
           </div>
 
           <div class="ui-panel-muted p-3 flex items-center justify-between rounded-lg">
             <div>
               <div class="text-sm font-bold text-gray-800 dark:text-gray-100">启用代理</div>
-              <div class="text-xs text-gray-500">禁用后绑定到该代理的国家规则会回退为直连</div>
+              <div class="text-xs text-gray-500">若仍有启用的国家规则绑定此代理，对应 VoWiFi 启动将被阻止，不会泄漏到直连</div>
             </div>
             <el-switch v-model="upstreamForm.enabled" />
           </div>

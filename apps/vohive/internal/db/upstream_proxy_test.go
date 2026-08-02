@@ -70,7 +70,7 @@ func TestUpstreamProxyCountryRuleDirectWhenNoRuleOrDisabled(t *testing.T) {
 	}
 }
 
-func TestUpstreamProxyCountryRuleDirectWhenUnknownMCCOrMissingProxy(t *testing.T) {
+func TestUpstreamProxyCountryRuleDirectWhenUnknownMCCAndFailsClosedForMissingProxy(t *testing.T) {
 	openTestDB(t)
 	proxy, country, err := GetHomeMCCUpstreamProxy("404")
 	if err != nil || proxy != nil || country != "" {
@@ -80,7 +80,21 @@ func TestUpstreamProxyCountryRuleDirectWhenUnknownMCCOrMissingProxy(t *testing.T
 		t.Fatalf("UpsertUpstreamProxyCountryRule() error=%v", err)
 	}
 	proxy, country, err = GetHomeMCCUpstreamProxy("310")
-	if err != nil || proxy != nil || country != "US" {
-		t.Fatalf("missing proxy proxy=%+v country=%q err=%v, want nil/US/nil", proxy, country, err)
+	if err == nil || proxy != nil || country != "US" {
+		t.Fatalf("missing proxy proxy=%+v country=%q err=%v, want nil/US/error", proxy, country, err)
+	}
+}
+
+func TestUpstreamProxyNormalizesDNSDefaults(t *testing.T) {
+	openTestDB(t)
+	if err := UpsertUpstreamProxy(UpstreamProxy{ID: "proxy-us", Addr: "127.0.0.1:1080", Enabled: true}); err != nil {
+		t.Fatalf("UpsertUpstreamProxy() error=%v", err)
+	}
+	proxy, err := GetUpstreamProxyByID("proxy-us")
+	if err != nil {
+		t.Fatalf("GetUpstreamProxyByID() error=%v", err)
+	}
+	if proxy == nil || len(proxy.DNSServers) != 2 || proxy.DNSServers[0] != "1.1.1.1:53" || proxy.DNSServers[1] != "8.8.8.8:53" {
+		t.Fatalf("DNS defaults=%v", proxy)
 	}
 }

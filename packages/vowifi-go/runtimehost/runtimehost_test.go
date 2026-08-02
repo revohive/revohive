@@ -11,6 +11,7 @@ import (
 
 	"github.com/emiago/sipgo/sip"
 	"github.com/iniwex5/vowifi-go/engine/ikev2"
+	"github.com/iniwex5/vowifi-go/engine/ipsec"
 	"github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/engine/swu"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/imscore"
@@ -463,6 +464,55 @@ func TestBuildSWUConfigUsesBinaryDefaultsWithoutCarrierPreset(t *testing.T) {
 	}
 }
 
+func TestBuildSWUConfigWiresSOCKS5TransportAndProxyDNS(t *testing.T) {
+	prepared := identity.PreparedSession{
+		Profile:  identity.Profile{IMSI: "262022617582708", MCC: "262", MNC: "02"},
+		EPDGAddr: "epdg.example.test",
+	}
+	cfg, err := buildSWUConfig(StartRequest{
+		DeviceID: "dev-1",
+		TraceID:  "trace-1",
+		Prepared: &prepared,
+		SIM:      NewReaderSIMAdapter(runtimeHostTestAKAProvider{}),
+		Proxy: &ProxyConfig{
+			ID:         "proxy-de",
+			Addr:       "proxy.example.test:1080",
+			Username:   "alice",
+			Password:   "secret",
+			DNSServers: []string{"192.0.2.53"},
+			Enabled:    true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildSWUConfig: %v", err)
+	}
+	if cfg.Transport.Mode != ipsec.TransportModeSOCKS5 || cfg.Transport.SOCKS5 == nil {
+		t.Fatalf("transport = %#v", cfg.Transport)
+	}
+	if cfg.Transport.SOCKS5.ID != "proxy-de" || cfg.Transport.SOCKS5.Addr != "proxy.example.test:1080" ||
+		!reflect.DeepEqual(cfg.Transport.SOCKS5.DNSServers, []string{"192.0.2.53:53"}) {
+		t.Fatalf("SOCKS5 config = %#v", cfg.Transport.SOCKS5)
+	}
+	if cfg.RemoteAddr != "epdg.example.test:500" {
+		t.Fatalf("RemoteAddr = %q", cfg.RemoteAddr)
+	}
+}
+
+func TestBuildSWUConfigRejectsDisabledSelectedProxy(t *testing.T) {
+	prepared := identity.PreparedSession{
+		Profile:  identity.Profile{IMSI: "262022617582708", MCC: "262", MNC: "02"},
+		EPDGAddr: "epdg.example.test",
+	}
+	_, err := buildSWUConfig(StartRequest{
+		Prepared: &prepared,
+		SIM:      NewReaderSIMAdapter(runtimeHostTestAKAProvider{}),
+		Proxy:    &ProxyConfig{ID: "proxy-de", Addr: "127.0.0.1:1080", Enabled: false},
+	})
+	if err == nil {
+		t.Fatal("disabled selected proxy was accepted")
+	}
+}
+
 func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 	oldFactory := newSIPTransportForStart
 	t.Cleanup(func() { newSIPTransportForStart = oldFactory })
@@ -687,6 +737,14 @@ func TestSIPNetworkTransportConfigForStartDefaultsDiagnosticsOffAndPropagatesExp
 	}
 	if config.RegistrarDomain != "ims.example" || !reflect.DeepEqual(config.RegistrarCandidates, sipConfig.RegistrarCandidates) {
 		t.Fatalf("registrar discovery config not propagated: %+v", config)
+	}
+	if config.MTU != 0 {
+		t.Fatalf("direct transport MTU override = %d, want default", config.MTU)
+	}
+
+	proxyConfig := sipNetworkTransportConfigForStart(StartRequest{Proxy: &ProxyConfig{Enabled: true}}, session, sipConfig)
+	if proxyConfig.MTU != socks5InnerMTU {
+		t.Fatalf("SOCKS5 transport MTU = %d, want %d", proxyConfig.MTU, socks5InnerMTU)
 	}
 
 	request := StartRequest{SIPDiagnostics: SIPDiagnostics{

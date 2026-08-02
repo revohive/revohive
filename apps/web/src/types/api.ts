@@ -414,6 +414,7 @@ export type UpstreamProxy = {
   addr: string        // Socks5 服务器地址 (host:port；IPv6 使用 [IPv6]:port)
   username: string
   password?: string   // 列表接口返回脱敏值 "****"
+  dns_servers: string[] // ePDG 域名通过这些 DNS 的 UDP/53 经 SOCKS5 解析
   enabled: boolean
   created_at?: string
   updated_at?: string

@@ -230,6 +230,12 @@ func (p *Pool) prepareVoWiFiStartContext(deviceID, traceID, runtimeEPDGOverride 
 		"aka_app_preference", prepared.IMSIdentity.AKAAppPreference,
 		"applied", prepared.IMSIdentity.Applied)
 
+	proxyCfg, errProxy := resolveVoWiFiCountryProxy(startProfile.MCC, traceID, deviceID)
+	if errProxy != nil {
+		return startCtx, errProxy
+	}
+	startCtx.Proxy = proxyCfg
+
 	if nc := w.NetworkController(); nc != nil {
 		w.restoreNetworkAfterVoWiFi = w.Config.NetworkEnabled
 		logger.Info("VoWiFi 启用中，停止网络功能", "trace_id", traceID, "device", deviceID)
@@ -263,23 +269,22 @@ func (p *Pool) prepareVoWiFiStartContext(deviceID, traceID, runtimeEPDGOverride 
 		}
 	}
 
-	startCtx.Proxy = resolveVoWiFiCountryProxy(startProfile.MCC, traceID, deviceID)
-
 	startCtx.NetworkMode = modemIface.GetNetworkMode()
 	startCtx.StartupState = newVoWiFiSIMReadyStartupState(deviceID, startCtx.NetworkMode, time.Now())
 	p.recordVoWiFiStartupState(deviceID, startCtx.StartupState)
 	return startCtx, nil
 }
 
-func resolveVoWiFiCountryProxy(homeMCC, traceID, deviceID string) *runtimehost.ProxyConfig {
+func resolveVoWiFiCountryProxy(homeMCC, traceID, deviceID string) (*runtimehost.ProxyConfig, error) {
 	proxy, countryCode, err := db.GetHomeMCCUpstreamProxy(homeMCC)
 	if err != nil {
-		logger.Warn("VoWiFi 启动前读取国家前置代理配置失败",
+		logger.Error("VoWiFi 启动被前置代理路由配置拦截",
 			"trace_id", traceID,
 			"device", deviceID,
 			"home_mcc", strings.TrimSpace(homeMCC),
+			"proxy_country_code", countryCode,
 			"err", err)
-		return nil
+		return nil, fmt.Errorf("VoWiFi 前置代理路由不可用: %w", err)
 	}
 	if proxy == nil {
 		logger.Info("VoWiFi 国家前置代理未命中，使用直连",
@@ -289,7 +294,7 @@ func resolveVoWiFiCountryProxy(homeMCC, traceID, deviceID string) *runtimehost.P
 			"proxy_country_code", countryCode,
 			"mcc_table_ready", upstreamproxy.CountryTableReady(),
 			"proxy_route", "direct")
-		return nil
+		return nil, nil
 	}
 	logger.Info("VoWiFi 国家前置代理已命中",
 		"trace_id", traceID,
@@ -297,14 +302,17 @@ func resolveVoWiFiCountryProxy(homeMCC, traceID, deviceID string) *runtimehost.P
 		"home_mcc", strings.TrimSpace(homeMCC),
 		"proxy_country_code", countryCode,
 		"upstream_proxy_id", proxy.ID,
+		"upstream_proxy_addr", proxy.Addr,
+		"upstream_proxy_dns", proxy.DNSServers,
 		"proxy_route", "country_rule")
 	return &runtimehost.ProxyConfig{
-		ID:       proxy.ID,
-		Addr:     proxy.Addr,
-		Username: proxy.Username,
-		Password: proxy.Password,
-		Enabled:  proxy.Enabled,
-	}
+		ID:         proxy.ID,
+		Addr:       proxy.Addr,
+		Username:   proxy.Username,
+		Password:   proxy.Password,
+		DNSServers: append([]string(nil), proxy.DNSServers...),
+		Enabled:    proxy.Enabled,
+	}, nil
 }
 
 func (p *Pool) beforeVoWiFiStart(deviceID string, modemIface runtimehost.Modem, proxyCfg *runtimehost.ProxyConfig) func(context.Context, runtimehost.SessionConfig) error {
@@ -314,10 +322,11 @@ func (p *Pool) beforeVoWiFiStart(deviceID string, modemIface runtimehost.Modem, 
 		p.recordVoWiFiStartupState(deviceID, startupState)
 		if proxyCfg != nil && proxyCfg.Enabled && strings.TrimSpace(proxyCfg.Addr) != "" {
 			probeRes, probeErr := upstreamproxy.ProbeSOCKS5(startCtx, upstreamproxy.ProbeConfig{
-				ProxyAddr: proxyCfg.Addr,
-				Username:  proxyCfg.Username,
-				Password:  proxyCfg.Password,
-				Timeout:   5 * time.Second,
+				ProxyAddr:  proxyCfg.Addr,
+				Username:   proxyCfg.Username,
+				Password:   proxyCfg.Password,
+				DNSServers: proxyCfg.DNSServers,
+				Timeout:    5 * time.Second,
 			})
 			if probeErr != nil {
 				startupState.LastErrorClass = "proxy"

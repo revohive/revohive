@@ -122,3 +122,22 @@ func TestUpstreamProxyCountryRulesAPIRejectsUnknownCountryAndMissingProxy(t *tes
 		t.Fatalf("missing proxy status=%d body=%s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestUpstreamProxyCountryRulesAPIRejectsEnabledRuleForDisabledProxy(t *testing.T) {
+	loadAPICountryTableFixture(t)
+	server := newUpstreamProxyCountryRulesTestServer(t)
+	if err := db.UpsertUpstreamProxy(db.UpstreamProxy{ID: "proxy-us", Addr: "127.0.0.1:1080", Enabled: false}); err != nil {
+		t.Fatalf("UpsertUpstreamProxy() error=%v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPut, "/api/upstream-proxy-country-rules/US", strings.NewReader(`{"upstream_proxy_id":"proxy-us","enabled":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rr)
+	c.Request = req
+	c.Params = gin.Params{{Key: "country_code", Value: "US"}}
+	server.handleUpsertUpstreamProxyCountryRule(c)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}

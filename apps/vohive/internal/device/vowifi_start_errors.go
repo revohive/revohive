@@ -1,6 +1,7 @@
 package device
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -37,6 +38,17 @@ func (p *Pool) handleVoWiFiStartupError(traceID, deviceID, runtimeEPDGOverride s
 		p.scheduleVoWiFiAPDUBusyRecover(deviceID, runtimeEPDGOverride, generation)
 		p.restoreNetworkAfterVoWiFiStartupFailure(traceID, deviceID, w)
 		logger.Debug("EnableVoWiFi 结束（APDU busy）", "trace_id", traceID, "device", deviceID, "cost_ms", time.Since(enableStart).Milliseconds())
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		// Disable/restart/switch deliberately cancel an in-flight start. The
+		// winning lifecycle command owns radio/SMS restoration, so treating this
+		// as a retryable startup failure would both mislead operators and race its
+		// teardown policy.
+		logger.Info("VoWiFi 启动已取消",
+			"trace_id", traceID,
+			"device", deviceID,
+			"cost_ms", time.Since(enableStart).Milliseconds())
 		return err
 	}
 

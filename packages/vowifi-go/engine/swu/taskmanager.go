@@ -44,6 +44,23 @@ func (c RetryConfig) normalized() RetryConfig {
 	return c
 }
 
+// retryExhaustionBudget is the nominal time from the initial send until the
+// final response deadline. The polling tick can add at most a small scheduling
+// delay, but this value makes a long silent IKE wait explicit in diagnostics.
+func retryExhaustionBudget(config RetryConfig) time.Duration {
+	cfg := config.normalized()
+	timeout := cfg.InitialTimeout
+	total := timeout
+	for retry := 0; retry < cfg.MaxRetries; retry++ {
+		timeout = time.Duration(float64(timeout) * cfg.BackoffFactor)
+		if cfg.MaxTimeout > 0 && timeout > cfg.MaxTimeout {
+			timeout = cfg.MaxTimeout
+		}
+		total += timeout
+	}
+	return total
+}
+
 // OutgoingMessage is a pending IKE request awaiting its response.
 type OutgoingMessage struct {
 	MsgID       uint32

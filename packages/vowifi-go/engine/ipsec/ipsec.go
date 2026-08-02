@@ -671,7 +671,7 @@ func ResolveUDPAddrAll(network, address string) ([]*net.UDPAddr, error) {
 	return out, nil
 }
 
-func (m *SocketManager) Start(ctx context.Context) error {
+func (m *SocketManager) Start(context.Context) error {
 	if m == nil {
 		return nil
 	}
@@ -680,7 +680,7 @@ func (m *SocketManager) Start(ctx context.Context) error {
 		return err
 	}
 	m.conn = conn
-	go m.readLoop(ctx)
+	go m.readLoop()
 	return nil
 }
 
@@ -693,14 +693,11 @@ func (m *SocketManager) Stop() error {
 		if m.conn != nil {
 			_ = m.conn.Close()
 		}
-		close(m.ikePackets)
-		close(m.espPackets)
-		close(m.netEvents)
 	})
 	return nil
 }
 
-func (m *SocketManager) readLoop(ctx context.Context) {
+func (m *SocketManager) readLoop() {
 	// IKE_AUTH frames carrying a full certificate chain can be far larger than
 	// a single MTU; a 4096 read buffer silently truncated them. 65535 covers
 	// the maximum UDP/Jumbogram sizes an ePDG will send.
@@ -710,13 +707,14 @@ func (m *SocketManager) readLoop(ctx context.Context) {
 		if err != nil {
 			select {
 			case <-m.done:
-			case <-ctx.Done():
+				return
 			default:
 				select {
 				case m.netEvents <- NetEvent{Type: "read_error", Err: err}:
 				default:
 				}
 			}
+			_ = m.Stop()
 			return
 		}
 		m.trackRemotePort(addr)
@@ -820,20 +818,6 @@ func (m *SocketManager) SendNATKeepalive() error {
 	return err
 }
 
-func (m *SocketManager) IKEPackets() <-chan Packet {
-	if m == nil {
-		return nil
-	}
-	return m.ikePackets
-}
-
-func (m *SocketManager) ESPPackets() <-chan Packet {
-	if m == nil {
-		return nil
-	}
-	return m.espPackets
-}
-
 func (m *SocketManager) NetEventsChan() <-chan NetEvent {
 	if m == nil {
 		return nil
@@ -842,24 +826,34 @@ func (m *SocketManager) NetEventsChan() <-chan NetEvent {
 }
 
 func (m *SocketManager) ReceiveIKE(ctx context.Context) (Packet, error) {
+	if m == nil {
+		return Packet{}, net.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
-	case pkt, ok := <-m.IKEPackets():
-		if !ok {
-			return Packet{}, context.Canceled
-		}
+	case pkt := <-m.ikePackets:
 		return pkt, nil
+	case <-m.done:
+		return Packet{}, net.ErrClosed
 	case <-ctx.Done():
 		return Packet{}, ctx.Err()
 	}
 }
 
 func (m *SocketManager) ReceiveESP(ctx context.Context) (Packet, error) {
+	if m == nil {
+		return Packet{}, net.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
-	case pkt, ok := <-m.ESPPackets():
-		if !ok {
-			return Packet{}, context.Canceled
-		}
+	case pkt := <-m.espPackets:
 		return pkt, nil
+	case <-m.done:
+		return Packet{}, net.ErrClosed
 	case <-ctx.Done():
 		return Packet{}, ctx.Err()
 	}
@@ -959,9 +953,6 @@ func cloneIP(ip net.IP) net.IP {
 	return append(net.IP(nil), ip...)
 }
 
-func (m *SocketManager) RawFD() uintptr     { return 0 }
-func (m *SocketManager) SetUDPEncap() error { return nil }
-
 func ParseSockExtError([]byte) (NetEvent, error) {
 	return NetEvent{}, errors.New("sock extended errors unavailable")
 }
@@ -1031,74 +1022,6 @@ func copyDatagramBytes(data []byte) []byte {
 	out := make([]byte, len(data))
 	copy(out, data)
 	return out
-}
-
-type Socks5Config struct {
-	Addr     string
-	Username string
-	Password string
-}
-
-type Socks5Transport struct {
-	*SocketManager
-	Config Socks5Config
-}
-
-func NewSocks5Transport(cfg Socks5Config, localAddr, remoteAddr string) (*Socks5Transport, error) {
-	manager, err := NewSocketManager(localAddr, remoteAddr)
-	if err != nil {
-		return nil, err
-	}
-	return &Socks5Transport{SocketManager: manager, Config: cfg}, nil
-}
-
-func EncodeSocks5UDPDatagram(addr *net.UDPAddr, payload []byte) ([]byte, error) {
-	if addr == nil {
-		return nil, errors.New("nil UDP addr")
-	}
-	host := addr.IP.To4()
-	atyp := byte(1)
-	if host == nil {
-		host = addr.IP.To16()
-		atyp = 4
-	}
-	if host == nil {
-		return nil, errors.New("invalid UDP addr IP")
-	}
-	out := []byte{0, 0, 0, atyp}
-	out = append(out, host...)
-	var port [2]byte
-	binary.BigEndian.PutUint16(port[:], uint16(addr.Port))
-	out = append(out, port[:]...)
-	out = append(out, payload...)
-	return out, nil
-}
-
-func DecodeSocks5UDPDatagram(data []byte) (*net.UDPAddr, []byte, error) {
-	if len(data) < 4 || data[2] != 0 {
-		return nil, nil, errors.New("invalid socks5 UDP header")
-	}
-	off := 4
-	var ip net.IP
-	switch data[3] {
-	case 1:
-		if len(data) < off+4+2 {
-			return nil, nil, ErrPacketTooShort
-		}
-		ip = net.IP(clone(data[off : off+4]))
-		off += 4
-	case 4:
-		if len(data) < off+16+2 {
-			return nil, nil, ErrPacketTooShort
-		}
-		ip = net.IP(clone(data[off : off+16]))
-		off += 16
-	default:
-		return nil, nil, errors.New("unsupported socks5 address type")
-	}
-	port := int(binary.BigEndian.Uint16(data[off : off+2]))
-	off += 2
-	return &net.UDPAddr{IP: ip, Port: port}, clone(data[off:]), nil
 }
 
 func clone(in []byte) []byte {

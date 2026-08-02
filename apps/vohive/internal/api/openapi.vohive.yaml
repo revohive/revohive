@@ -1050,7 +1050,7 @@ paths:
           $ref: '#/components/responses/ErrorMessage'
     post:
       tags: [upstream-proxies]
-      summary: 新增前置代理并即时探测
+      summary: 新增前置代理；启用时即时探测 SOCKS5 UDP 与代理 DNS
       requestBody:
         required: true
         content:
@@ -1059,7 +1059,7 @@ paths:
               $ref: '#/components/schemas/UpstreamProxy'
       responses:
         '200':
-          description: 保存并探测成功
+          description: 已保存；启用的代理已通过完整 UDP/DNS 探测
           content:
             application/json:
               schema:
@@ -1078,7 +1078,7 @@ paths:
   /upstream-proxies/{proxy_id}:
     put:
       tags: [upstream-proxies]
-      summary: 更新前置代理并即时探测
+      summary: 更新前置代理；启用时即时探测 SOCKS5 UDP 与代理 DNS
       parameters:
         - $ref: '#/components/parameters/UpstreamProxyIDPath'
       requestBody:
@@ -1124,7 +1124,7 @@ paths:
   /upstream-proxies/{proxy_id}/actions/probe:
     post:
       tags: [upstream-proxies]
-      summary: 手动探测前置代理能力
+      summary: 手动探测 SOCKS5 UDP Associate 与代理 DNS 能力
       parameters:
         - $ref: '#/components/parameters/UpstreamProxyIDPath'
       responses:
@@ -1202,6 +1202,12 @@ paths:
           $ref: '#/components/responses/ErrorMessage'
         '404':
           $ref: '#/components/responses/ErrorMessage'
+        '409':
+          description: 启用的国家规则不能绑定到禁用代理
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           $ref: '#/components/responses/ErrorMessage'
         '503':
@@ -1524,7 +1530,13 @@ paths:
               $ref: '#/components/schemas/EnabledStateRequest'
       responses:
         '200':
-          description: 设置成功
+          description: 停用完成
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceStatusResponse'
+        '202':
+          description: 启用意图已接受，VoWiFi 握手在后台继续
           content:
             application/json:
               schema:
@@ -2915,6 +2927,12 @@ components:
           type: string
         password:
           type: string
+        dns_servers:
+          type: array
+          maxItems: 4
+          description: 经 SOCKS5 UDP relay 访问的 DNS IP:port；为空时使用 1.1.1.1:53 与 8.8.8.8:53
+          items:
+            type: string
         enabled:
           type: boolean
         created_at:
@@ -2977,9 +2995,19 @@ components:
           type: boolean
         udp_associate_ok:
           type: boolean
+        dns_ok:
+          type: boolean
         auth_method:
           type: string
         relay_addr:
+          type: string
+        dns_servers:
+          type: array
+          items:
+            type: string
+        dns_server:
+          type: string
+        resolved_ip:
           type: string
         duration_ms:
           type: integer

@@ -1188,6 +1188,13 @@ func TestConnectRunsIKEAuthLoopAndInstallsChildSA(t *testing.T) {
 	}
 }
 
+func TestProxyTransportRequiresNATTraversalBeforeDataPlane(t *testing.T) {
+	s := NewSession(&Config{Transport: ipsec.TransportConfig{Mode: ipsec.TransportModeSOCKS5}}, nil)
+	if err := s.bringUpEstablished(context.Background()); err == nil {
+		t.Fatal("proxy data plane started without IKE NAT traversal")
+	}
+}
+
 func TestConnectUDPUsesSocketManagerAndInstallsChildSA(t *testing.T) {
 	serverAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
 	if err != nil {

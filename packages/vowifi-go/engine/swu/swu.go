@@ -95,7 +95,7 @@ type Session struct {
 	tsr            []ikev2.TrafficSelector
 	ikeFragmentMTU int
 	fragments      *fragmentBuffer
-	socket         *ipsec.SocketManager
+	socket         ipsec.OuterTransport
 	innerPacketMu  sync.RWMutex
 	innerPacket    InnerPacketEndpoint
 	msgBuffer      []byte
@@ -171,6 +171,7 @@ type Config struct {
 	DeviceID   string
 	RemoteAddr string
 	LocalAddr  string
+	Transport  ipsec.TransportConfig
 	Identity   string
 	IMSI       string
 	MCC        string
@@ -255,6 +256,7 @@ type userspaceInnerPacketEndpoint struct {
 	done    chan struct{}
 	closeMu sync.RWMutex
 	closed  bool
+	cancel  context.CancelFunc
 	stats   dataPlaneRuntimeStats
 }
 
@@ -553,7 +555,7 @@ func (s *Session) ConnectUDP(ctx context.Context) error {
 	if remoteAddr == "" {
 		return errors.New("SWu remote address unavailable")
 	}
-	socket, err := ipsec.NewSocketManager(localAddr, remoteAddr)
+	socket, err := ipsec.NewOuterTransport(s.cfg.Transport, localAddr, remoteAddr)
 	if err != nil {
 		return err
 	}
@@ -580,7 +582,7 @@ func (s *Session) ConnectUDP(ctx context.Context) error {
 // abortConnect unwinds a failed ConnectUDP: stop the IKE runtime (dispatcher +
 // TaskManager), tear down any partial data plane, drop the socket ownership and
 // close it. Matches the binary's connectOnce error paths.
-func (s *Session) abortConnect(socket *ipsec.SocketManager) {
+func (s *Session) abortConnect(socket ipsec.OuterTransport) {
 	s.stopSessionRuntime()
 	s.stopDataPlane()
 	s.mu.Lock()
@@ -600,6 +602,13 @@ func (s *Session) abortConnect(socket *ipsec.SocketManager) {
 // 0x1322660 success-tail). It returns the first error without unwinding; callers
 // stop the data plane / socket as appropriate to their context.
 func (s *Session) bringUpEstablished(ctx context.Context) error {
+	s.mu.RLock()
+	proxyMode := s.cfg != nil && s.cfg.Transport.Mode == ipsec.TransportModeSOCKS5
+	natDetected := s.natDetected
+	s.mu.RUnlock()
+	if proxyMode && !natDetected {
+		return errors.New("SOCKS5 transport requires IKE NAT traversal, but the ePDG did not negotiate NAT-T")
+	}
 	if err := s.startDataPlane(ctx); err != nil {
 		return err
 	}
@@ -655,7 +664,7 @@ func (s *Session) stopEstablishedTimers() {
 	}
 }
 
-func (s *Session) Socket() *ipsec.SocketManager {
+func (s *Session) Socket() ipsec.OuterTransport {
 	if s == nil {
 		return nil
 	}
@@ -878,7 +887,6 @@ func (s *Session) applyNATDetection(spir uint64, peerSourceHash, peerDestination
 	s.mu.Unlock()
 	if socket != nil {
 		socket.SetRemotePort(4500)
-		_ = socket.SetUDPEncap()
 	}
 	if s.logger != nil {
 		s.logger.Debug("IKE NAT detected; switching IKE transport to UDP/4500")
@@ -928,7 +936,7 @@ func (s *Session) buildIKESAInitPacket() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.logIKESAInitProposalProfile(0, proposals, saPayload)
+	s.logIKESAInitProposalProfile(0, proposals, saPayload, remoteIP, remotePort)
 	// Payload order mirrors the binary: [Cookie?] SA KE Nonce NAT-D-src NAT-D-dest
 	// Fragmentation. The two NAT-D notifies are always present in production
 	// (the socket supplies resolved addresses); dest is no longer gated on the
@@ -1567,7 +1575,16 @@ func (e *userspaceInnerPacketEndpoint) start(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	go e.readOuterESP(ctx)
+	readCtx, cancel := context.WithCancel(ctx)
+	e.closeMu.Lock()
+	if e.closed {
+		e.closeMu.Unlock()
+		cancel()
+		return
+	}
+	e.cancel = cancel
+	e.closeMu.Unlock()
+	go e.readOuterESP(readCtx)
 }
 
 func (e *userspaceInnerPacketEndpoint) WritePacket(ctx context.Context, packet []byte) error {
@@ -1631,10 +1648,15 @@ func (e *userspaceInnerPacketEndpoint) Close() error {
 		return nil
 	}
 	e.closeMu.Lock()
-	defer e.closeMu.Unlock()
+	cancel := e.cancel
+	e.cancel = nil
 	if !e.closed {
 		e.closed = true
 		close(e.done)
+	}
+	e.closeMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	return nil
 }
@@ -1664,22 +1686,21 @@ func (e *userspaceInnerPacketEndpoint) readOuterESP(ctx context.Context) {
 			atomicAddUint64(&e.stats.decapsulationErrors, 1)
 			return
 		}
-		select {
-		case pkt, ok := <-socket.ESPPackets():
-			if !ok {
-				return
-			}
-			packet, _, err := e.session.DecapsulateESP(pkt.Data)
-			if err != nil {
+		pkt, err := socket.ReceiveESP(ctx)
+		if err != nil {
+			if ctx.Err() == nil && !e.isClosed() {
 				atomicAddUint64(&e.stats.decapsulationErrors, 1)
-				continue
+				e.session.logger.Warn("SWu outer ESP transport stopped", zap.Error(err))
+				e.session.triggerSessionDown()
 			}
-			e.handleOuterESP(packet)
-		case <-e.done:
-			return
-		case <-ctx.Done():
 			return
 		}
+		packet, _, err := e.session.DecapsulateESP(pkt.Data)
+		if err != nil {
+			atomicAddUint64(&e.stats.decapsulationErrors, 1)
+			continue
+		}
+		e.handleOuterESP(packet)
 	}
 }
 
@@ -3965,6 +3986,7 @@ func (s *Session) resetForReauthentication() {
 	s.eapIdentity = ""
 	s.akaIdentityTranscript = nil
 	s.established = false
+	s.natDetected = false
 	s.nextMessageID = 0
 	s.lastRekeyTime = time.Time{}
 	s.lastIKERekeyTime = time.Time{}
@@ -4177,7 +4199,7 @@ func (s *Session) runNATKeepaliveLoop(ctx context.Context, interval time.Duratio
 	}
 }
 
-func (s *Session) requireSocket() (*ipsec.SocketManager, error) {
+func (s *Session) requireSocket() (ipsec.OuterTransport, error) {
 	if s == nil {
 		return nil, ErrNotImplemented
 	}
@@ -4541,9 +4563,17 @@ func (s *Session) swuLogFields(fields ...zap.Field) []zap.Field {
 	return append(out, fields...)
 }
 
-func (s *Session) logIKESAInitProposalProfile(retryProfile int, proposals []string, sa *ikev2.EncryptedPayloadSA) {
+func (s *Session) logIKESAInitProposalProfile(retryProfile int, proposals []string, sa *ikev2.EncryptedPayloadSA, remoteIP net.IP, remotePort uint16) {
 	if s == nil || s.logger == nil {
 		return
+	}
+	retryConfig := DefaultRetryConfig()
+	remoteEndpoint := ""
+	if s.cfg != nil {
+		retryConfig = s.cfg.RetryConfig.normalized()
+	}
+	if remoteIP != nil {
+		remoteEndpoint = net.JoinHostPort(remoteIP.String(), strconv.Itoa(int(remotePort)))
 	}
 	s.logger.Info("IKE SA_INIT 提议画像",
 		s.swuLogFields(
@@ -4552,6 +4582,9 @@ func (s *Session) logIKESAInitProposalProfile(retryProfile int, proposals []stri
 			zap.Strings("effective_alg_set", []string{"aes_cbc", "aes_gcm", "dh_modp/ecp", "prf_sha1/sha2", "sha1/sha2"}),
 			zap.String("effective_cipher_policy", "balanced"),
 			zap.Strings("configured_ike_proposals", append([]string(nil), proposals...)),
+			zap.String("remote_endpoint", remoteEndpoint),
+			zap.Int("retransmit_max_retries", retryConfig.MaxRetries),
+			zap.Int64("retransmission_budget_ms", retryExhaustionBudget(retryConfig).Milliseconds()),
 		)...,
 	)
 }
@@ -5102,9 +5135,8 @@ func parsePRF(name string) (uint16, error) {
 // natDetectionAddrs returns the (local, remote) IP:port pairs the IKE SA's NAT-D
 // hashes should cover, mirroring the binary's buildIKESAInitPacket (0x134eac0):
 //
-//   - remote = the DNS-resolved ePDG address the socket dials (socket.RemoteIP,
-//     already resolved by ipsec.NewSocketManager) — not the raw FQDN, which
-//     net.ParseIP cannot parse and previously caused the dest NAT-D to be dropped.
+//   - remote = the DNS-resolved logical ePDG address exposed by the active outer
+//     transport — not the raw FQDN or a SOCKS5 relay address.
 //   - local  = the socket's bound address; when bound to the wildcard (0.0.0.0),
 //     a route probe (detectOutboundIPv4) discovers the egress IP toward the ePDG.
 //

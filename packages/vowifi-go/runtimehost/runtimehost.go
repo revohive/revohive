@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/iniwex5/vowifi-go/engine/ikev2"
+	"github.com/iniwex5/vowifi-go/engine/ipsec"
 	swusim "github.com/iniwex5/vowifi-go/engine/sim"
 	"github.com/iniwex5/vowifi-go/engine/swu"
 	"github.com/iniwex5/vowifi-go/internal/vowifi/imscore"
@@ -20,6 +21,7 @@ import (
 	"github.com/iniwex5/vowifi-go/runtimehost/identity"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
 	"github.com/iniwex5/vowifi-go/runtimehost/voicehost"
+	proxytransport "github.com/iniwex5/vowifi-go/transport/socks5"
 	"go.uber.org/zap"
 )
 
@@ -86,6 +88,10 @@ const StartModeMain StartMode = "main"
 
 const DataplaneModeUserspace = "userspace"
 
+// socks5InnerMTU reserves enough room for ESP, the largest SOCKS5 UDP address
+// header, and an IPv6 outer path without relying on IP fragmentation.
+const socks5InnerMTU = 1340
+
 type SIPDiagnostics struct {
 	Mode         string
 	Path         string
@@ -94,11 +100,12 @@ type SIPDiagnostics struct {
 }
 
 type ProxyConfig struct {
-	ID       string
-	Addr     string
-	Username string
-	Password string
-	Enabled  bool
+	ID         string
+	Addr       string
+	Username   string
+	Password   string
+	DNSServers []string
+	Enabled    bool
 }
 
 type SessionConfig struct {
@@ -503,6 +510,9 @@ func sipNetworkTransportConfigForStart(req StartRequest, session *swu.Session, s
 			zap.String("device_id", req.DeviceID),
 		),
 	}
+	if req.Proxy != nil && req.Proxy.Enabled {
+		cfg.MTU = socks5InnerMTU
+	}
 	if session != nil {
 		cfg.InnerPacketEndpoint = session.InnerPacketEndpoint()
 		cfg.DNSServers = append([]net.IP(nil), session.CPConfig().DNS...)
@@ -733,11 +743,36 @@ func buildSWUConfig(req StartRequest) (*swu.Config, error) {
 			reconnectHandler("swu_session_down")
 		}
 	}
+	transport := ipsec.TransportConfig{Mode: ipsec.TransportModeDirect}
+	if req.Proxy != nil {
+		if !req.Proxy.Enabled {
+			return nil, fmt.Errorf("selected upstream proxy %q is disabled", strings.TrimSpace(req.Proxy.ID))
+		}
+		proxyAddr := strings.TrimSpace(req.Proxy.Addr)
+		if proxyAddr == "" {
+			return nil, fmt.Errorf("selected upstream proxy %q has no address", strings.TrimSpace(req.Proxy.ID))
+		}
+		dnsServers, err := proxytransport.DNSServerStrings(req.Proxy.DNSServers)
+		if err != nil {
+			return nil, fmt.Errorf("selected upstream proxy %q DNS configuration: %w", strings.TrimSpace(req.Proxy.ID), err)
+		}
+		transport = ipsec.TransportConfig{
+			Mode: ipsec.TransportModeSOCKS5,
+			SOCKS5: &ipsec.Socks5Config{
+				ID:         strings.TrimSpace(req.Proxy.ID),
+				Addr:       proxyAddr,
+				Username:   req.Proxy.Username,
+				Password:   req.Proxy.Password,
+				DNSServers: dnsServers,
+			},
+		}
+	}
 	return &swu.Config{
 		SessionID:             req.TraceID,
 		DeviceID:              req.DeviceID,
 		LocalAddr:             "0.0.0.0:0",
 		RemoteAddr:            remoteAddr,
+		Transport:             transport,
 		IMSI:                  profile.IMSI,
 		MCC:                   profile.MCC,
 		MNC:                   profile.MNC,
@@ -897,7 +932,13 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 	}
 	session, err = connectSWUForStart(ctx, swuCfg, currentLogger())
 	if err != nil {
-		inst.setError("swu_connect", err.Error(), "swu_connect_failed")
+		errorClass := "swu_connect"
+		reason := "swu_connect_failed"
+		if stage := ipsec.TransportErrorStage(err); stage != "" {
+			errorClass = stage
+			reason = stage
+		}
+		inst.setError(errorClass, err.Error(), reason)
 		return inst, err
 	}
 	// Re-check before declaring tunnel-ready: ShouldRun may have flipped during
@@ -933,13 +974,31 @@ func Start(ctx context.Context, req StartRequest) (*Instance, error) {
 	inst.obs["sms_ready"] = inst.state.SMSReady
 	inst.obs["sms_service"] = inst.service != nil
 	inst.obs["epdg"] = swuCfg.RemoteAddr
+	transportMode := swuCfg.Transport.Mode
+	if transportMode == "" {
+		transportMode = ipsec.TransportModeDirect
+	}
+	inst.obs["outer_transport"] = string(transportMode)
+	if proxy := swuCfg.Transport.SOCKS5; proxy != nil {
+		inst.obs["upstream_proxy_id"] = proxy.ID
+		inst.obs["upstream_proxy_addr"] = proxy.Addr
+		inst.obs["upstream_proxy_dns"] = append([]string(nil), proxy.DNSServers...)
+	}
 	inst.mu.Unlock()
 	inst.publish(ctx, "state")
 	if req.Dispatch != nil {
+		data := map[string]any{
+			"epdg":            swuCfg.RemoteAddr,
+			"dataplane_mode":  DataplaneModeUserspace,
+			"outer_transport": string(transportMode),
+		}
+		if proxy := swuCfg.Transport.SOCKS5; proxy != nil {
+			data["upstream_proxy_id"] = proxy.ID
+		}
 		req.Dispatch.Dispatch(ctx, eventhost.Generic{
 			DevID: req.DeviceID,
 			Kind:  "runtime_tunnel_ready",
-			Data:  map[string]any{"epdg": swuCfg.RemoteAddr, "dataplane_mode": DataplaneModeUserspace},
+			Data:  data,
 		})
 	}
 	return inst, nil

@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -1139,18 +1140,18 @@ func (s *Server) handleVoWiFiEnable(c *gin.Context) {
 		return
 	}
 
-	if err := s.pool.EnableVoWiFi(deviceID); err != nil {
+	if err := s.pool.RequestEnableVoWiFi(deviceID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
-			"message": "VoWiFi 启用失败: " + err.Error(),
+			"message": "VoWiFi 启用请求失败: " + err.Error(),
 			"device":  deviceID,
 		})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"status":  "ok",
-		"message": "VoWiFi 已启用，设备已进入飞行模式",
+	c.JSON(http.StatusAccepted, gin.H{
+		"status":  "accepted",
+		"message": "VoWiFi 启用请求已提交",
 		"device":  deviceID,
 	})
 }
@@ -1781,10 +1782,15 @@ func (s *Server) handleStatic(c *gin.Context) {
 	if filePath == "" {
 		filePath = "index.html"
 	}
+	allowSPAFallback := !isFrontendAssetPath(filePath)
 
 	// 尝试打开文件
 	f, err := s.fs.Open(filePath)
 	if err != nil {
+		if !allowSPAFallback {
+			writeMissingFrontendAsset(c)
+			return
+		}
 		// 文件不存在，回退到 index.html (SPA 模式)
 		filePath = "index.html"
 		f, err = s.fs.Open(filePath)
@@ -1804,6 +1810,10 @@ func (s *Server) handleStatic(c *gin.Context) {
 	// 如果是目录，回退到 index.html
 	if stat.IsDir() {
 		f.Close()
+		if !allowSPAFallback {
+			writeMissingFrontendAsset(c)
+			return
+		}
 		filePath = "index.html"
 		f, err = s.fs.Open(filePath)
 		if err != nil {
@@ -1825,6 +1835,7 @@ func (s *Server) handleStatic(c *gin.Context) {
 	}
 
 	// 设置 Content-Type
+	c.Header("X-Content-Type-Options", "nosniff")
 	contentType := "application/octet-stream"
 	if strings.HasSuffix(filePath, ".html") {
 		contentType = "text/html; charset=utf-8"
@@ -1849,6 +1860,17 @@ func (s *Server) handleStatic(c *gin.Context) {
 
 	// 使用 http.ServeContent 直接响应文件内容
 	http.ServeContent(c.Writer, c.Request, filePath, stat.ModTime(), f.(io.ReadSeeker))
+}
+
+func isFrontendAssetPath(filePath string) bool {
+	filePath = strings.TrimPrefix(strings.TrimSpace(filePath), "/")
+	return strings.HasPrefix(filePath, "assets/") || path.Ext(filePath) != ""
+}
+
+func writeMissingFrontendAsset(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.String(http.StatusNotFound, "Not Found")
 }
 
 func (s *Server) handleSystemInfo(c *gin.Context) {

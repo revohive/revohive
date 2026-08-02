@@ -33,6 +33,7 @@ type SIPNetworkTransportConfig struct {
 	RegistrarCandidates        []string
 	RegistrarDomain            string
 	DNSServers                 []net.IP
+	MTU                        int
 	Timeout                    time.Duration
 	ProtectedTCPConnectTimeout time.Duration
 	InnerPacketEndpoint        imsnet.PacketEndpoint
@@ -139,7 +140,7 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 		}
 	}
 
-	networkCfg := imsnet.Config{Endpoint: cfg.InnerPacketEndpoint}
+	networkCfg := imsnet.Config{Endpoint: cfg.InnerPacketEndpoint, MTU: cfg.MTU}
 	if localIP.To4() != nil {
 		networkCfg.LocalIPv4 = localIP
 	} else {

@@ -12,7 +12,7 @@ import (
 
 // ── 前置代理管理 API（主服务） ──
 
-func normalizeUpstreamProxyPayload(existing *db.UpstreamProxy, req db.UpstreamProxy) db.UpstreamProxy {
+func normalizeUpstreamProxyPayload(existing *db.UpstreamProxy, req db.UpstreamProxy) (db.UpstreamProxy, error) {
 	out := req
 	out.ID = strings.TrimSpace(out.ID)
 	out.Name = strings.TrimSpace(out.Name)
@@ -25,16 +25,25 @@ func normalizeUpstreamProxyPayload(existing *db.UpstreamProxy, req db.UpstreamPr
 		if out.Password == "" {
 			out.Password = existing.Password
 		}
+		if out.DNSServers == nil {
+			out.DNSServers = append([]string(nil), existing.DNSServers...)
+		}
 	}
-	return out
+	dnsServers, err := upstreamproxy.NormalizeDNSServers(out.DNSServers)
+	if err != nil {
+		return db.UpstreamProxy{}, err
+	}
+	out.DNSServers = dnsServers
+	return out, nil
 }
 
 func probeUpstreamProxyConfig(c *gin.Context, proxy db.UpstreamProxy) (upstreamproxy.ProbeResult, error) {
 	return upstreamproxy.ProbeSOCKS5(c.Request.Context(), upstreamproxy.ProbeConfig{
-		ProxyAddr: proxy.Addr,
-		Username:  proxy.Username,
-		Password:  proxy.Password,
-		Timeout:   5 * time.Second,
+		ProxyAddr:  proxy.Addr,
+		Username:   proxy.Username,
+		Password:   proxy.Password,
+		DNSServers: proxy.DNSServers,
+		Timeout:    5 * time.Second,
 	})
 }
 
@@ -59,7 +68,12 @@ func (s *Server) handleCreateUpstreamProxy(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "参数解析失败: " + err.Error()})
 		return
 	}
-	req = normalizeUpstreamProxyPayload(nil, req)
+	var err error
+	req, err = normalizeUpstreamProxyPayload(nil, req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "DNS 配置无效: " + err.Error()})
+		return
+	}
 	if req.ID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "id 不能为空"})
 		return
@@ -68,22 +82,30 @@ func (s *Server) handleCreateUpstreamProxy(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "addr 不能为空"})
 		return
 	}
-	result, probeErr := probeUpstreamProxyConfig(c, req)
-	if probeErr != nil {
-		c.JSON(http.StatusBadGateway, gin.H{
-			"status":  "error",
-			"message": "前置代理探测失败: " + result.FailureSummary(),
-			"result":  result,
-		})
-		return
+	var result upstreamproxy.ProbeResult
+	if req.Enabled {
+		var probeErr error
+		result, probeErr = probeUpstreamProxyConfig(c, req)
+		if probeErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{
+				"status":  "error",
+				"message": "前置代理探测失败: " + result.FailureSummary(),
+				"result":  result,
+			})
+			return
+		}
 	}
 	if err := db.UpsertUpstreamProxy(req); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
 		return
 	}
+	message := "前置代理已保存（当前禁用）"
+	if req.Enabled {
+		message = "前置代理已保存，并已通过完整 UDP/DNS 探测"
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "ok",
-		"message": "前置代理已保存，并已通过探测",
+		"message": message,
 		"result":  result,
 	})
 }
@@ -106,27 +128,39 @@ func (s *Server) handleUpdateUpstreamProxy(c *gin.Context) {
 		return
 	}
 	req.ID = id
-	req = normalizeUpstreamProxyPayload(existing, req)
+	req, err = normalizeUpstreamProxyPayload(existing, req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "DNS 配置无效: " + err.Error()})
+		return
+	}
 	if req.Addr == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "addr 不能为空"})
 		return
 	}
-	result, probeErr := probeUpstreamProxyConfig(c, req)
-	if probeErr != nil {
-		c.JSON(http.StatusBadGateway, gin.H{
-			"status":  "error",
-			"message": "前置代理探测失败: " + result.FailureSummary(),
-			"result":  result,
-		})
-		return
+	var result upstreamproxy.ProbeResult
+	if req.Enabled {
+		var probeErr error
+		result, probeErr = probeUpstreamProxyConfig(c, req)
+		if probeErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{
+				"status":  "error",
+				"message": "前置代理探测失败: " + result.FailureSummary(),
+				"result":  result,
+			})
+			return
+		}
 	}
 	if err := db.UpsertUpstreamProxy(req); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
 		return
 	}
+	message := "前置代理已更新（当前禁用）"
+	if req.Enabled {
+		message = "前置代理已更新，并已通过完整 UDP/DNS 探测"
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "ok",
-		"message": "前置代理已更新，并已通过探测",
+		"message": message,
 		"result":  result,
 	})
 }
@@ -155,10 +189,11 @@ func (s *Server) handleProbeUpstreamProxy(c *gin.Context) {
 	}
 
 	result, probeErr := upstreamproxy.ProbeSOCKS5(c.Request.Context(), upstreamproxy.ProbeConfig{
-		ProxyAddr: proxy.Addr,
-		Username:  proxy.Username,
-		Password:  proxy.Password,
-		Timeout:   5 * time.Second,
+		ProxyAddr:  proxy.Addr,
+		Username:   proxy.Username,
+		Password:   proxy.Password,
+		DNSServers: proxy.DNSServers,
+		Timeout:    5 * time.Second,
 	})
 	if probeErr != nil {
 		c.JSON(http.StatusBadGateway, gin.H{
@@ -243,6 +278,10 @@ func (s *Server) handleUpsertUpstreamProxyCountryRule(c *gin.Context) {
 	}
 	if proxy == nil {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "前置代理不存在"})
+		return
+	}
+	if req.Enabled && !proxy.Enabled {
+		c.JSON(http.StatusConflict, gin.H{"status": "error", "message": "不能将启用的国家规则绑定到已禁用的前置代理"})
 		return
 	}
 	rule := db.UpstreamProxyCountryRule{

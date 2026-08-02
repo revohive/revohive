@@ -262,21 +262,6 @@ func cloneBytes(b []byte) []byte {
 	return out
 }
 
-func TestSocks5UDPDatagramRoundTrip(t *testing.T) {
-	addr := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 4500}
-	encoded, err := EncodeSocks5UDPDatagram(addr, []byte{1, 2, 3})
-	if err != nil {
-		t.Fatalf("EncodeSocks5UDPDatagram: %v", err)
-	}
-	gotAddr, payload, err := DecodeSocks5UDPDatagram(encoded)
-	if err != nil {
-		t.Fatalf("DecodeSocks5UDPDatagram: %v", err)
-	}
-	if !gotAddr.IP.Equal(addr.IP) || gotAddr.Port != addr.Port || !bytes.Equal(payload, []byte{1, 2, 3}) {
-		t.Fatalf("decoded addr=%v payload=% X", gotAddr, payload)
-	}
-}
-
 // TestESPAESGCMMatchesIndependentComputation de-circularizes the AES-GCM ESP
 // path. The other AEAD tests use the SAME SecurityAssociation to encrypt and
 // decrypt, so a bug in the KEYMAT split, nonce (salt||explicit IV), AAD
