@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const (
@@ -78,179 +77,199 @@ type SMSDeliveryStatus struct {
 	Parts      []SMSDeliveryPart `json:"parts"`
 }
 
-func CreateSMSDelivery(messageID, imsi, deviceID, peer, content string, partsTotal int, at time.Time) error {
+type SMSDeliveryPartReport struct {
+	MessageID string
+	PartNo    int
+	InReplyTo string
+	CallID    string
+	DeviceID  string
+	RPMR      int
+	State     string
+	SIPCode   int
+	RPCause   int
+	ErrorText string
+	At        time.Time
+}
+
+func CreateSMSDelivery(delivery SMSDelivery, parts []SMSDeliveryPart) error {
 	if DB == nil {
 		return nil
 	}
-	messageID = strings.TrimSpace(messageID)
+	messageID := strings.TrimSpace(delivery.MessageID)
 	if messageID == "" {
 		return errors.New("message_id 不能为空")
 	}
+	if len(parts) == 0 {
+		return errors.New("SMS delivery parts 不能为空")
+	}
+	at := delivery.CreatedAt
 	if at.IsZero() {
 		at = time.Now()
 	}
-	imsi = strings.TrimSpace(imsi)
-	row := SMSDelivery{
-		MessageID:  messageID,
-		IMSI:       imsi,
-		ICCID:      GetICCIDForIMSI(imsi),
-		DeviceID:   strings.TrimSpace(deviceID),
-		Peer:       strings.TrimSpace(peer),
-		Content:    content,
-		PartsTotal: partsTotal,
-		Acks:       0,
-		State:      SMSDeliveryStatePending,
-		LastError:  "",
-		CreatedAt:  at,
-		UpdatedAt:  at,
+	delivery.MessageID = messageID
+	delivery.IMSI = strings.TrimSpace(delivery.IMSI)
+	delivery.ICCID = GetICCIDForIMSI(delivery.IMSI)
+	delivery.DeviceID = strings.TrimSpace(delivery.DeviceID)
+	delivery.Peer = strings.TrimSpace(delivery.Peer)
+	delivery.PartsTotal = len(parts)
+	delivery.Acks = 0
+	delivery.State = SMSDeliveryStatePending
+	delivery.LastError = ""
+	delivery.CreatedAt = at
+	delivery.UpdatedAt = at
+
+	seen := make([]bool, len(parts)+1)
+	for i := range parts {
+		part := &parts[i]
+		if part.PartNo < 1 || part.PartNo > len(parts) || seen[part.PartNo] {
+			return errors.New("SMS delivery part_no 必须连续且唯一")
+		}
+		seen[part.PartNo] = true
+		part.MessageID = messageID
+		part.CallID = strings.TrimSpace(part.CallID)
+		part.InReplyTo = ""
+		part.State = SMSDeliveryPartStatePending
+		part.SIPCode = 0
+		part.RPCause = 0
+		part.ErrorText = ""
+		part.ReportAt = nil
+		if part.SentAt.IsZero() {
+			part.SentAt = at
+		}
+		part.CreatedAt = at
+		part.UpdatedAt = at
 	}
-	return DB.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "message_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"imsi", "iccid", "device_id", "peer", "content", "parts_total", "state", "last_error", "updated_at"}),
-	}).Create(&row).Error
+	for partNo := 1; partNo <= len(parts); partNo++ {
+		if !seen[partNo] {
+			return errors.New("SMS delivery part_no 必须连续且唯一")
+		}
+	}
+
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&delivery).Error; err != nil {
+			return err
+		}
+		return tx.Create(&parts).Error
+	})
 }
 
-func UpsertSMSDeliveryPart(messageID string, partNo int, callID string, rpMR int, state string, sentAt time.Time) error {
-	if DB == nil {
-		return nil
-	}
-	messageID = strings.TrimSpace(messageID)
-	if messageID == "" || partNo <= 0 {
-		return errors.New("message_id/part_no 非法")
-	}
-	if sentAt.IsZero() {
-		sentAt = time.Now()
-	}
-	if strings.TrimSpace(state) == "" {
-		state = SMSDeliveryPartStatePending
-	}
-	part := SMSDeliveryPart{
-		MessageID: messageID,
-		PartNo:    partNo,
-		CallID:    strings.TrimSpace(callID),
-		RPMR:      rpMR,
-		State:     strings.TrimSpace(state),
-		SentAt:    sentAt,
-		CreatedAt: sentAt,
-		UpdatedAt: sentAt,
-	}
-	return DB.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "message_id"}, {Name: "part_no"}},
-		DoUpdates: clause.Assignments(map[string]any{
-			"call_id":    part.CallID,
-			"rp_mr":      part.RPMR,
-			"state":      part.State,
-			"sent_at":    part.SentAt,
-			"updated_at": sentAt,
-		}),
-	}).Create(&part).Error
-}
-
-func MarkSMSDeliveryPartReport(inReplyTo, callID, deviceID string, rpMR int, state string, sipCode int, rpCause int, errText string, at time.Time) (SMSDeliveryPart, error) {
+func ApplySMSDeliveryPartReport(report SMSDeliveryPartReport) (SMSDeliveryPart, error) {
 	if DB == nil {
 		return SMSDeliveryPart{}, gorm.ErrRecordNotFound
 	}
+	at := report.At
 	if at.IsZero() {
 		at = time.Now()
 	}
-	state = strings.TrimSpace(state)
+	state := strings.TrimSpace(report.State)
 	if state == "" {
 		state = SMSDeliveryPartStateFailed
 	}
-
-	deviceID = strings.TrimSpace(deviceID)
-	baseQuery := func() *gorm.DB {
-		q := DB.Model(&SMSDeliveryPart{})
-		if deviceID != "" {
-			q = q.Joins("JOIN sms_delivery ON sms_delivery.message_id = sms_delivery_part.message_id").
-				Where("sms_delivery.device_id = ?", deviceID)
-		}
-		return q
+	switch state {
+	case SMSDeliveryPartStatePending, SMSDeliveryPartStateAcked, SMSDeliveryPartStateFailed, SMSDeliveryPartStateTimeout:
+	default:
+		return SMSDeliveryPart{}, errors.New("SMS delivery part state 非法")
 	}
 
-	findLatest := func(q *gorm.DB) (SMSDeliveryPart, error) {
-		var p SMSDeliveryPart
-		err := q.Order("sms_delivery_part.created_at desc").First(&p).Error
-		return p, err
-	}
-
-	inReplyTo = strings.TrimSpace(inReplyTo)
-	callID = strings.TrimSpace(callID)
-
+	messageID := strings.TrimSpace(report.MessageID)
+	deviceID := strings.TrimSpace(report.DeviceID)
+	inReplyTo := strings.TrimSpace(report.InReplyTo)
+	callID := strings.TrimSpace(report.CallID)
 	var part SMSDeliveryPart
-	var err error
-	if inReplyTo != "" {
-		part, err = findLatest(baseQuery().Where("sms_delivery_part.call_id = ?", inReplyTo))
-	}
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return SMSDeliveryPart{}, err
-	}
-	if part.ID == 0 && callID != "" {
-		part, err = findLatest(baseQuery().Where("sms_delivery_part.call_id = ?", callID))
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return SMSDeliveryPart{}, err
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		baseQuery := func() *gorm.DB {
+			q := tx.Model(&SMSDeliveryPart{})
+			if deviceID != "" {
+				q = q.Joins("JOIN sms_delivery ON sms_delivery.message_id = sms_delivery_part.message_id").
+					Where("sms_delivery.device_id = ?", deviceID)
+			}
+			return q
 		}
-	}
-	if part.ID == 0 && rpMR >= 0 {
-		cutoff := at.Add(-120 * time.Second)
-		part, err = findLatest(baseQuery().
-			Where("sms_delivery_part.rp_mr = ? AND sms_delivery_part.created_at >= ?", rpMR, cutoff).
-			Where("sms_delivery_part.state IN ?", []string{SMSDeliveryPartStatePending, SMSDeliveryPartStateAcked, SMSDeliveryPartStateFailed, SMSDeliveryPartStateTimeout}))
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return SMSDeliveryPart{}, err
+		findLatest := func(q *gorm.DB) (SMSDeliveryPart, error) {
+			var candidate SMSDeliveryPart
+			err := q.Order("sms_delivery_part.created_at desc").First(&candidate).Error
+			return candidate, err
 		}
-	}
-	if part.ID == 0 {
-		return SMSDeliveryPart{}, gorm.ErrRecordNotFound
-	}
 
-	reportAt := at
-	updates := map[string]any{
-		"in_reply_to": inReplyTo,
-		"state":       state,
-		"sip_code":    sipCode,
-		"rp_cause":    rpCause,
-		"error_text":  strings.TrimSpace(errText),
-		"report_at":   &reportAt,
-		"updated_at":  at,
-	}
-	if err := DB.Model(&SMSDeliveryPart{}).Where("id = ?", part.ID).Updates(updates).Error; err != nil {
-		return SMSDeliveryPart{}, err
-	}
-	if err := DB.First(&part, part.ID).Error; err != nil {
-		return SMSDeliveryPart{}, err
-	}
-	if err := RecomputeSMSDelivery(part.MessageID, at); err != nil {
+		var findErr error
+		exactMatch := messageID != "" || report.PartNo > 0
+		if exactMatch {
+			if messageID == "" || report.PartNo <= 0 {
+				return errors.New("SMS delivery report 精确匹配需要 message_id 和 part_no")
+			}
+			part, findErr = findLatest(baseQuery().Where(
+				"sms_delivery_part.message_id = ? AND sms_delivery_part.part_no = ?", messageID, report.PartNo,
+			))
+			if findErr != nil {
+				return findErr
+			}
+		}
+		if part.ID == 0 && inReplyTo != "" {
+			part, findErr = findLatest(baseQuery().Where("sms_delivery_part.call_id = ?", inReplyTo))
+		}
+		if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
+			return findErr
+		}
+		if part.ID == 0 && callID != "" {
+			part, findErr = findLatest(baseQuery().Where("sms_delivery_part.call_id = ?", callID))
+		}
+		if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
+			return findErr
+		}
+		if part.ID == 0 && report.RPMR >= 0 {
+			cutoff := at.Add(-120 * time.Second)
+			part, findErr = findLatest(baseQuery().
+				Where("sms_delivery_part.rp_mr = ? AND sms_delivery_part.created_at >= ?", report.RPMR, cutoff).
+				Where("sms_delivery_part.state IN ?", []string{SMSDeliveryPartStatePending, SMSDeliveryPartStateAcked, SMSDeliveryPartStateFailed, SMSDeliveryPartStateTimeout}))
+			if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
+				return findErr
+			}
+		}
+		if part.ID == 0 {
+			return gorm.ErrRecordNotFound
+		}
+
+		reportAt := at
+		updates := map[string]any{
+			"state":      state,
+			"sip_code":   report.SIPCode,
+			"rp_cause":   report.RPCause,
+			"error_text": strings.TrimSpace(report.ErrorText),
+			"report_at":  &reportAt,
+			"updated_at": at,
+		}
+		if inReplyTo != "" {
+			updates["in_reply_to"] = inReplyTo
+		}
+		if err := tx.Model(&SMSDeliveryPart{}).Where("id = ?", part.ID).Updates(updates).Error; err != nil {
+			return err
+		}
+		if err := tx.First(&part, part.ID).Error; err != nil {
+			return err
+		}
+		return recomputeSMSDelivery(tx, part.MessageID, at)
+	})
+	if err != nil {
 		return SMSDeliveryPart{}, err
 	}
 	return part, nil
 }
 
-func RecomputeSMSDelivery(messageID string, at time.Time) error {
-	if DB == nil {
-		return nil
-	}
-	messageID = strings.TrimSpace(messageID)
-	if messageID == "" {
-		return nil
-	}
-	if at.IsZero() {
-		at = time.Now()
-	}
-
-	var total int64
-	if err := DB.Model(&SMSDeliveryPart{}).Where("message_id = ?", messageID).Count(&total).Error; err != nil {
+func recomputeSMSDelivery(tx *gorm.DB, messageID string, at time.Time) error {
+	var delivery SMSDelivery
+	if err := tx.Where("message_id = ?", messageID).First(&delivery).Error; err != nil {
 		return err
 	}
-	if total == 0 {
-		return nil
+	var storedParts int64
+	if err := tx.Model(&SMSDeliveryPart{}).Where("message_id = ?", messageID).Count(&storedParts).Error; err != nil {
+		return err
 	}
 	var acked int64
-	if err := DB.Model(&SMSDeliveryPart{}).Where("message_id = ? AND state = ?", messageID, SMSDeliveryPartStateAcked).Count(&acked).Error; err != nil {
+	if err := tx.Model(&SMSDeliveryPart{}).Where("message_id = ? AND state = ?", messageID, SMSDeliveryPartStateAcked).Count(&acked).Error; err != nil {
 		return err
 	}
 	var failedPart SMSDeliveryPart
-	failErr := DB.Model(&SMSDeliveryPart{}).
+	failErr := tx.Model(&SMSDeliveryPart{}).
 		Where("message_id = ? AND state IN ?", messageID, []string{SMSDeliveryPartStateFailed, SMSDeliveryPartStateTimeout}).
 		Order("updated_at desc").
 		First(&failedPart).Error
@@ -260,7 +279,11 @@ func RecomputeSMSDelivery(messageID string, at time.Time) error {
 		state = SMSDeliveryStateFailed
 		lastError = strings.TrimSpace(failedPart.ErrorText)
 	} else if errors.Is(failErr, gorm.ErrRecordNotFound) {
-		if acked == total {
+		expected := int64(delivery.PartsTotal)
+		if storedParts > expected {
+			expected = storedParts
+		}
+		if expected > 0 && acked == expected {
 			state = SMSDeliveryStateAcked
 		} else if acked > 0 {
 			state = SMSDeliveryStatePartialAck
@@ -269,7 +292,7 @@ func RecomputeSMSDelivery(messageID string, at time.Time) error {
 		return failErr
 	}
 
-	return DB.Model(&SMSDelivery{}).Where("message_id = ?", messageID).Updates(map[string]any{
+	return tx.Model(&SMSDelivery{}).Where("message_id = ?", messageID).Updates(map[string]any{
 		"acks":       int(acked),
 		"state":      state,
 		"last_error": lastError,
@@ -309,26 +332,4 @@ func GetSMSDeliveryStatus(messageID string) (*SMSDeliveryStatus, error) {
 		Parts:      parts,
 	}
 	return out, nil
-}
-
-func UpdateSMSDeliveryState(messageID, state, lastError string, acks int, at time.Time) error {
-	if DB == nil {
-		return nil
-	}
-	messageID = strings.TrimSpace(messageID)
-	if messageID == "" {
-		return nil
-	}
-	if at.IsZero() {
-		at = time.Now()
-	}
-	updates := map[string]any{"updated_at": at}
-	if strings.TrimSpace(state) != "" {
-		updates["state"] = strings.TrimSpace(state)
-	}
-	if acks >= 0 {
-		updates["acks"] = acks
-	}
-	updates["last_error"] = strings.TrimSpace(lastError)
-	return DB.Model(&SMSDelivery{}).Where("message_id = ?", messageID).Updates(updates).Error
 }

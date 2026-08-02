@@ -35,70 +35,81 @@ type fakeDeliveryStore struct {
 	lastError string
 	parts     []messaging.DeliveryPartStatus
 	reports   []messaging.DeliveryPartStatus
+	createErr error
+	applyErr  error
 }
 
-func (f *fakeDeliveryStore) CreateSMSDelivery(messageID, _, _, _, _ string, _ int, _ time.Time) error {
-	f.createdID = messageID
-	f.state = "pending"
-	return nil
-}
-
-func (f *fakeDeliveryStore) UpsertSMSDeliveryPart(messageID string, partNo int, callID string, rpMR int, state string, sentAt time.Time) error {
-	f.parts = append(f.parts, messaging.DeliveryPartStatus{
-		PartNo:    partNo,
-		CallID:    callID,
-		RPMR:      rpMR,
-		State:     state,
-		SentAt:    sentAt,
-		CreatedAt: sentAt,
-		UpdatedAt: sentAt,
-	})
-	return nil
-}
-
-func (f *fakeDeliveryStore) MarkSMSDeliveryPartReport(inReplyTo, callID, _ string, rpMR int, state string, sipCode int, rpCause int, errText string, at time.Time) (messaging.DeliveryPartMatch, error) {
-	report := messaging.DeliveryPartStatus{
-		InReplyTo: inReplyTo,
-		CallID:    callID,
-		RPMR:      rpMR,
-		State:     state,
-		SIPCode:   sipCode,
-		RPCause:   rpCause,
-		ErrorText: errText,
-		UpdatedAt: at,
+func (f *fakeDeliveryStore) CreateSMSDelivery(draft messaging.DeliveryDraft) error {
+	if f.createErr != nil {
+		return f.createErr
 	}
-	f.reports = append(f.reports, report)
+	f.createdID = draft.MessageID
+	f.state = "pending"
+	f.parts = make([]messaging.DeliveryPartStatus, 0, len(draft.Parts))
+	for _, part := range draft.Parts {
+		f.parts = append(f.parts, messaging.DeliveryPartStatus{
+			PartNo:    part.PartNo,
+			CallID:    part.CallID,
+			RPMR:      part.RPMR,
+			State:     "pending",
+			SentAt:    part.SentAt,
+			CreatedAt: draft.CreatedAt,
+			UpdatedAt: draft.CreatedAt,
+		})
+	}
+	return nil
+}
+
+func (f *fakeDeliveryStore) ApplySMSDeliveryPartReport(report messaging.DeliveryPartReport) (messaging.DeliveryPartMatch, error) {
+	if f.applyErr != nil {
+		return messaging.DeliveryPartMatch{}, f.applyErr
+	}
+	status := messaging.DeliveryPartStatus{
+		InReplyTo: report.InReplyTo,
+		CallID:    report.CallID,
+		RPMR:      report.RPMR,
+		State:     report.State,
+		SIPCode:   report.SIPCode,
+		RPCause:   report.RPCause,
+		ErrorText: report.ErrorText,
+		UpdatedAt: report.At,
+	}
+	f.reports = append(f.reports, status)
 	for i := range f.parts {
-		if (inReplyTo != "" && f.parts[i].CallID == inReplyTo) || f.parts[i].CallID == callID || f.parts[i].RPMR == rpMR {
-			f.parts[i].State = state
-			f.parts[i].SIPCode = sipCode
-			f.parts[i].RPCause = rpCause
-			f.parts[i].ErrorText = errText
-			f.parts[i].UpdatedAt = at
-			return messaging.DeliveryPartMatch{MessageID: f.createdID, PartNo: f.parts[i].PartNo, State: state}, nil
+		matchesExact := report.MessageID != "" && report.PartNo > 0 && report.MessageID == f.createdID && report.PartNo == f.parts[i].PartNo
+		matchesCorrelation := report.MessageID == "" && ((report.InReplyTo != "" && f.parts[i].CallID == report.InReplyTo) || (report.CallID != "" && f.parts[i].CallID == report.CallID) || f.parts[i].RPMR == report.RPMR)
+		if matchesExact || matchesCorrelation {
+			f.parts[i].State = report.State
+			f.parts[i].SIPCode = report.SIPCode
+			f.parts[i].RPCause = report.RPCause
+			f.parts[i].ErrorText = report.ErrorText
+			f.parts[i].UpdatedAt = report.At
+			f.recompute()
+			return messaging.DeliveryPartMatch{MessageID: f.createdID, PartNo: f.parts[i].PartNo, State: report.State}, nil
 		}
 	}
 	return messaging.DeliveryPartMatch{}, nil
 }
 
-func (f *fakeDeliveryStore) RecomputeSMSDelivery(string, time.Time) error {
+func (f *fakeDeliveryStore) recompute() {
 	acked := 0
 	for _, p := range f.parts {
+		if p.State == "failed" || p.State == "timeout" {
+			f.state = "failed"
+			f.lastError = p.ErrorText
+			return
+		}
 		if p.State == "acked" {
 			acked++
 		}
 	}
 	if len(f.parts) > 0 && acked == len(f.parts) {
 		f.state = "acked"
+	} else if acked > 0 {
+		f.state = "partial_ack"
+	} else {
+		f.state = "pending"
 	}
-	return nil
-}
-
-func (f *fakeDeliveryStore) UpdateSMSDeliveryState(messageID, state, lastError string, _ int, _ time.Time) error {
-	f.createdID = messageID
-	f.state = state
-	f.lastError = lastError
-	return nil
 }
 
 func (f *fakeDeliveryStore) GetSMSDeliveryStatus(messageID string) (*messaging.DeliveryStatus, error) {
@@ -243,17 +254,52 @@ func TestServiceSendSMSRequiresTransportAndMarksFailure(t *testing.T) {
 		SMSC:          "+15550009999",
 		NewMessageID:  func() string { return "msg-fail" },
 	})
-	_, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if err == nil {
 		t.Fatal("SendSMSWithOptions err=nil")
 	}
+	if out.MessageID != "msg-fail" || out.PartsTotal != 1 || out.DeliveryState != "failed" {
+		t.Fatalf("failure outcome=%+v", out)
+	}
 	if store.state != "failed" || store.lastError != "sip failed" {
 		t.Fatalf("store state=%q lastError=%q", store.state, store.lastError)
+	}
+	if len(store.parts) != 1 || store.parts[0].State != "failed" {
+		t.Fatalf("parts=%+v", store.parts)
 	}
 
 	svc = NewService(Config{})
 	if _, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{}); !errors.Is(err, ErrNoTransport) {
 		t.Fatalf("no transport err=%v", err)
+	}
+}
+
+func TestServiceSendSMSCreatesAllPartsBeforeFirstMultipartSend(t *testing.T) {
+	store := &fakeDeliveryStore{}
+	tx := &fakeSMSTransport{err: errors.New("first part failed")}
+	svc := NewService(Config{
+		DeliveryStore: store,
+		SMSTransport:  tx,
+		SMSC:          "+15550009999",
+		NewMessageID:  func() string { return "msg-multipart-fail" },
+	})
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", strings.Repeat("multipart ", 80), messaging.SendOptions{})
+	if err == nil || !strings.Contains(err.Error(), "first part failed") {
+		t.Fatalf("err=%v", err)
+	}
+	if out.MessageID != "msg-multipart-fail" || out.PartsTotal < 2 || out.DeliveryState != "failed" {
+		t.Fatalf("outcome=%+v", out)
+	}
+	if len(store.parts) != out.PartsTotal {
+		t.Fatalf("stored parts=%d want %d", len(store.parts), out.PartsTotal)
+	}
+	if store.parts[0].State != "failed" {
+		t.Fatalf("first part=%+v", store.parts[0])
+	}
+	for _, part := range store.parts[1:] {
+		if part.State != "pending" {
+			t.Fatalf("unsent part=%+v want pending", part)
+		}
 	}
 }
 
@@ -395,9 +441,12 @@ func TestServiceSendSMSWithSIPTransportWaitsForIndependentRPError(t *testing.T) 
 	})
 	svc.registered.Store(true)
 
-	_, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if err == nil || !strings.Contains(err.Error(), "RP-ERROR cause 28") {
 		t.Fatalf("err=%v", err)
+	}
+	if out.MessageID != "msg-independent-error" || out.PartsTotal != 1 || out.DeliveryState != "failed" {
+		t.Fatalf("failure outcome=%+v", out)
 	}
 	if store.state != "failed" || !strings.Contains(store.lastError, "RP-ERROR cause 28") {
 		t.Fatalf("store state=%q lastError=%q", store.state, store.lastError)
@@ -431,9 +480,12 @@ func TestServiceSendSMSWithSIPTransportTimesOutWaitingForSubmitReport(t *testing
 	})
 	svc.registered.Store(true)
 
-	_, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if !errors.Is(err, ErrSubmitReportTimeout) {
 		t.Fatalf("err=%v", err)
+	}
+	if out.MessageID != "msg-submit-timeout" || out.PartsTotal != 1 || out.DeliveryState != "failed" {
+		t.Fatalf("failure outcome=%+v", out)
 	}
 	if store.state != "failed" || store.lastError != ErrSubmitReportTimeout.Error() {
 		t.Fatalf("store state=%q lastError=%q", store.state, store.lastError)
@@ -467,15 +519,67 @@ func TestServiceSendSMSWithSIPTransportHandlesRPError(t *testing.T) {
 	})
 	svc.registered.Store(true)
 
-	_, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
 	if err == nil || !strings.Contains(err.Error(), "RP-ERROR cause 28") {
 		t.Fatalf("err=%v", err)
 	}
-	if store.state != "failed" || store.lastError != "RP-ERROR cause 28" {
+	if out.MessageID != "msg-error" || out.PartsTotal != 1 || out.DeliveryState != "failed" {
+		t.Fatalf("failure outcome=%+v", out)
+	}
+	if store.state != "failed" || !strings.Contains(store.lastError, "RP-ERROR cause 28") {
 		t.Fatalf("store state=%q lastError=%q", store.state, store.lastError)
 	}
 	if len(store.reports) != 1 || store.reports[0].State != "failed" || store.reports[0].RPCause != 28 {
 		t.Fatalf("reports=%+v", store.reports)
+	}
+}
+
+func TestServiceSendSMSReturnsIdentityWhenAtomicDeliveryCreateFails(t *testing.T) {
+	store := &fakeDeliveryStore{createErr: errors.New("database unavailable")}
+	tx := &fakeSMSTransport{}
+	svc := NewService(Config{
+		SMSC:          "+15550009999",
+		DeliveryStore: store,
+		SMSTransport:  tx,
+		NewMessageID:  func() string { return "msg-create-failure" },
+	})
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if err == nil || !strings.Contains(err.Error(), "create SMS delivery") {
+		t.Fatalf("err=%v", err)
+	}
+	if out.MessageID != "msg-create-failure" || out.PartsTotal != 1 || out.DeliveryState != "failed" {
+		t.Fatalf("failure outcome=%+v", out)
+	}
+	if len(tx.sent) != 0 {
+		t.Fatalf("transport sent %d parts before atomic delivery creation", len(tx.sent))
+	}
+}
+
+func TestServiceSendSMSPreservesNetworkAckWhenDeliveryReportPersistenceFails(t *testing.T) {
+	store := &fakeDeliveryStore{applyErr: errors.New("report write failed")}
+	tx := &smsSIPTransport{handler: func(req *sip.Request) (*sip.Response, error) {
+		class := smscodec.ClassifyRPDU(req.Body())
+		return sip.NewResponseFromRequest(req, sip.StatusAccepted, "Accepted", []byte{smscodec.RPMessageTypeAckMT, class.MessageRef}), nil
+	}}
+	svc := NewService(Config{
+		DeviceID:      "dev-1",
+		IMSI:          "001010123456789",
+		SMSC:          "+15550009999",
+		DeliveryStore: store,
+		SIPTransport:  tx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+		NewMessageID: func() string { return "msg-report-write-failure" },
+	})
+	svc.registered.Store(true)
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if err == nil || !strings.Contains(err.Error(), "persist SMS delivery part 1") {
+		t.Fatalf("err=%v", err)
+	}
+	if out.MessageID != "msg-report-write-failure" || out.PartsTotal != 1 || out.DeliveryState != "acked" {
+		t.Fatalf("network outcome=%+v", out)
 	}
 }
 

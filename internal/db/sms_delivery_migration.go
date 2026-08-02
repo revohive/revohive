@@ -1,6 +1,10 @@
 package db
 
-import "gorm.io/gorm"
+import (
+	"time"
+
+	"gorm.io/gorm"
+)
 
 const smsDeliveryPartUniqueIndex = "uk_sms_delivery_part_message_part"
 
@@ -29,6 +33,20 @@ WHERE id NOT IN (
 		for _, legacy := range []string{"idx_sms_delivery_part_mid_no", "idx_sms_delivery_part_message_id"} {
 			if err := tx.Exec(`DROP INDEX IF EXISTS ` + legacy).Error; err != nil {
 				return err
+			}
+		}
+		if tx.Migrator().HasTable(&SMSDelivery{}) &&
+			tx.Migrator().HasColumn(&SMSDelivery{}, "parts_total") &&
+			tx.Migrator().HasColumn(&SMSDeliveryPart{}, "state") {
+			var messageIDs []string
+			if err := tx.Model(&SMSDelivery{}).Pluck("message_id", &messageIDs).Error; err != nil {
+				return err
+			}
+			now := time.Now()
+			for _, messageID := range messageIDs {
+				if err := recomputeSMSDelivery(tx, messageID, now); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

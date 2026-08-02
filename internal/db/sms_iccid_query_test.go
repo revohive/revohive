@@ -144,7 +144,15 @@ func TestCreateSMSDeliveryPopulatesICCID(t *testing.T) {
 	if err := DB.Create(&SIMCard{ICCID: "ICC_DLV", IMSI: "IMSI_DLV"}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := CreateSMSDelivery("msg-1", "IMSI_DLV", "wwan0", "+10086", "hi", 1, time.Now()); err != nil {
+	now := time.Now()
+	if err := CreateSMSDelivery(SMSDelivery{
+		MessageID: "msg-1",
+		IMSI:      "IMSI_DLV",
+		DeviceID:  "wwan0",
+		Peer:      "+10086",
+		Content:   "hi",
+		CreatedAt: now,
+	}, []SMSDeliveryPart{{PartNo: 1, CallID: "call-1", RPMR: 1, SentAt: now}}); err != nil {
 		t.Fatalf("CreateSMSDelivery error=%v", err)
 	}
 	st, err := GetSMSDeliveryStatus("msg-1")

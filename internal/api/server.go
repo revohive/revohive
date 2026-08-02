@@ -1029,8 +1029,8 @@ func (s *Server) handleSendSMS(c *gin.Context) {
 	// 获取 IMSI 用于入库
 	imsi = worker.GetIMSI()
 	messageID := ""
-	partsTotal := 1
-	deliveryState := "acked"
+	partsTotal := 0
+	deliveryState := ""
 
 	if s.pool.IsVoWiFiActive(deviceID) {
 		// VoWiFi 模式下使用 IMS Core 发送；短信历史由宿主侧 runtime event / failure recorder 入库。
@@ -1043,6 +1043,12 @@ func (s *Server) handleSendSMS(c *gin.Context) {
 		}
 		messageID = strings.TrimSpace(outcome.MessageID)
 		if err != nil {
+			if partsTotal <= 0 {
+				partsTotal = 1
+			}
+			if deliveryState == "" {
+				deliveryState = "failed"
+			}
 			_ = device.RecordVoWiFiSMSSendFailure(s.pool, deviceID, req.Phone, req.Message, time.Now())
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"status":         "error",
@@ -1074,6 +1080,14 @@ func (s *Server) handleSendSMS(c *gin.Context) {
 		if imsi != "" {
 			_ = db.SaveSMS(imsi, worker.ID, req.Phone, req.Message, 2, 2, time.Now())
 		}
+		partsTotal = 1
+		deliveryState = "acked"
+	}
+	if partsTotal <= 0 {
+		partsTotal = 1
+	}
+	if deliveryState == "" {
+		deliveryState = "pending"
 	}
 
 	c.JSON(http.StatusOK, gin.H{

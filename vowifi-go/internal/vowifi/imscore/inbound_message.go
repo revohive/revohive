@@ -94,7 +94,7 @@ func (s *Service) handleInboundMESSAGE(ctx context.Context, req *sip.Request, se
 		s.markInboundDeliveryReport(req, int(class.MessageRef), "acked", sip.StatusOK, 0, "")
 		return out, nil
 	case "rp-error":
-		errText := messaging.RPCauseText(int(class.Cause))
+		errText := formatRPError(int(class.Cause))
 		out := InboundSMSResult{
 			Kind:          "rp-error",
 			MessageRef:    class.MessageRef,
@@ -107,6 +107,14 @@ func (s *Service) handleInboundMESSAGE(ctx context.Context, req *sip.Request, se
 		res := sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Bad Request", nil)
 		return InboundSMSResult{Kind: "unsupported-rpdu", SIPResponse: res}, fmt.Errorf("unsupported IMS SMS RPDU type 0x%02x", class.MessageType)
 	}
+}
+
+func formatRPError(cause int) string {
+	errText := fmt.Sprintf("RP-ERROR cause %d", cause)
+	if causeText := strings.TrimSpace(messaging.RPCauseText(cause)); causeText != "" {
+		errText += ": " + causeText
+	}
+	return errText
 }
 
 func (s *Service) handleInboundRPData(ctx context.Context, req *sip.Request, rpdu []byte, rpMR byte, sendAckSync bool) (InboundSMSResult, error) {
@@ -365,23 +373,21 @@ func (s *Service) markInboundDeliveryReport(req *sip.Request, rpMR int, state st
 	inReplyTo := firstHeaderValue(req, "In-Reply-To")
 	callID := firstHeaderValue(req, "Call-ID")
 	var match messaging.DeliveryPartMatch
+	var storeErr error
 	if s.store != nil {
-		match, _ = s.store.MarkSMSDeliveryPartReport(
-			inReplyTo,
-			callID,
-			s.deviceID,
-			rpMR,
-			state,
-			sipCode,
-			rpCause,
-			errText,
-			s.now(),
-		)
-		if strings.TrimSpace(match.MessageID) != "" {
-			_ = s.store.RecomputeSMSDelivery(match.MessageID, s.now())
-		}
+		match, storeErr = s.store.ApplySMSDeliveryPartReport(messaging.DeliveryPartReport{
+			InReplyTo: inReplyTo,
+			CallID:    callID,
+			DeviceID:  s.deviceID,
+			RPMR:      rpMR,
+			State:     state,
+			SIPCode:   sipCode,
+			RPCause:   rpCause,
+			ErrorText: errText,
+			At:        s.now(),
+		})
 	}
-	s.completePendingSMSReport(inReplyTo, callID, rpMR, state, sipCode, rpCause, errText, match)
+	s.completePendingSMSReport(inReplyTo, callID, rpMR, state, sipCode, rpCause, errText, match, storeErr)
 }
 
 func (s *Service) buildRPAckMESSAGE(inReplyTo *sip.Request, messageRef byte) (*sip.Request, error) {

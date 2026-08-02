@@ -2,7 +2,6 @@ package device
 
 import (
 	"errors"
-	"time"
 
 	"github.com/iniwex5/vohive/internal/db"
 	"github.com/iniwex5/vowifi-go/runtimehost/messaging"
@@ -11,16 +10,40 @@ import (
 
 type vowifiDeliveryStore struct{}
 
-func (vowifiDeliveryStore) CreateSMSDelivery(messageID, imsi, deviceID, peer, content string, partsTotal int, at time.Time) error {
-	return db.CreateSMSDelivery(messageID, imsi, deviceID, peer, content, partsTotal, at)
+func (vowifiDeliveryStore) CreateSMSDelivery(draft messaging.DeliveryDraft) error {
+	parts := make([]db.SMSDeliveryPart, 0, len(draft.Parts))
+	for _, part := range draft.Parts {
+		parts = append(parts, db.SMSDeliveryPart{
+			PartNo: part.PartNo,
+			CallID: part.CallID,
+			RPMR:   part.RPMR,
+			SentAt: part.SentAt,
+		})
+	}
+	return db.CreateSMSDelivery(db.SMSDelivery{
+		MessageID: draft.MessageID,
+		IMSI:      draft.IMSI,
+		DeviceID:  draft.DeviceID,
+		Peer:      draft.Peer,
+		Content:   draft.Content,
+		CreatedAt: draft.CreatedAt,
+	}, parts)
 }
 
-func (vowifiDeliveryStore) UpsertSMSDeliveryPart(messageID string, partNo int, callID string, rpMR int, state string, sentAt time.Time) error {
-	return db.UpsertSMSDeliveryPart(messageID, partNo, callID, rpMR, state, sentAt)
-}
-
-func (vowifiDeliveryStore) MarkSMSDeliveryPartReport(inReplyTo, callID, deviceID string, rpMR int, state string, sipCode int, rpCause int, errText string, at time.Time) (messaging.DeliveryPartMatch, error) {
-	part, err := db.MarkSMSDeliveryPartReport(inReplyTo, callID, deviceID, rpMR, state, sipCode, rpCause, errText, at)
+func (vowifiDeliveryStore) ApplySMSDeliveryPartReport(report messaging.DeliveryPartReport) (messaging.DeliveryPartMatch, error) {
+	part, err := db.ApplySMSDeliveryPartReport(db.SMSDeliveryPartReport{
+		MessageID: report.MessageID,
+		PartNo:    report.PartNo,
+		InReplyTo: report.InReplyTo,
+		CallID:    report.CallID,
+		DeviceID:  report.DeviceID,
+		RPMR:      report.RPMR,
+		State:     report.State,
+		SIPCode:   report.SIPCode,
+		RPCause:   report.RPCause,
+		ErrorText: report.ErrorText,
+		At:        report.At,
+	})
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return messaging.DeliveryPartMatch{}, messaging.ErrDeliveryNotFound
@@ -34,14 +57,6 @@ func (vowifiDeliveryStore) MarkSMSDeliveryPartReport(inReplyTo, callID, deviceID
 	}, nil
 }
 
-func (vowifiDeliveryStore) RecomputeSMSDelivery(messageID string, at time.Time) error {
-	return db.RecomputeSMSDelivery(messageID, at)
-}
-
-func (vowifiDeliveryStore) UpdateSMSDeliveryState(messageID, state, lastError string, acks int, at time.Time) error {
-	return db.UpdateSMSDeliveryState(messageID, state, lastError, acks, at)
-}
-
 func (vowifiDeliveryStore) GetSMSDeliveryStatus(messageID string) (*messaging.DeliveryStatus, error) {
 	status, err := db.GetSMSDeliveryStatus(messageID)
 	if err != nil {
@@ -53,6 +68,7 @@ func (vowifiDeliveryStore) GetSMSDeliveryStatus(messageID string) (*messaging.De
 	out := &messaging.DeliveryStatus{
 		MessageID:  status.MessageID,
 		IMSI:       status.IMSI,
+		ICCID:      status.ICCID,
 		DeviceID:   status.DeviceID,
 		Peer:       status.Peer,
 		Content:    status.Content,

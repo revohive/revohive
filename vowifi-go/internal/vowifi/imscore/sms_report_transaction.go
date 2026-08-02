@@ -24,12 +24,13 @@ type smsPendingReport struct {
 }
 
 type smsPendingReportResult struct {
-	MessageID string
-	PartNo    int
-	State     string
-	SIPCode   int
-	RPCause   int
-	ErrorText string
+	MessageID  string
+	PartNo     int
+	State      string
+	SIPCode    int
+	RPCause    int
+	ErrorText  string
+	StoreError string
 }
 
 func (s *Service) registerPendingSMSReport(messageID string, partNo int, callID string, rpMR int, at time.Time) *smsPendingReport {
@@ -61,31 +62,6 @@ func (s *Service) registerPendingSMSReport(messageID string, partNo int, callID 
 	return p
 }
 
-func (s *Service) updatePendingSMSReportCallID(p *smsPendingReport, callID string) {
-	if s == nil || p == nil {
-		return
-	}
-	callID = strings.TrimSpace(callID)
-	norm := normalizeSMSCallID(callID)
-	s.pendingReportMu.Lock()
-	defer s.pendingReportMu.Unlock()
-	s.ensurePendingReportMapsLocked()
-	if p.CallID != "" && s.pendingReportByCallID[p.CallID] == p {
-		delete(s.pendingReportByCallID, p.CallID)
-	}
-	if p.NormalizedID != "" && s.pendingReportByNormID[p.NormalizedID] == p {
-		delete(s.pendingReportByNormID, p.NormalizedID)
-	}
-	p.CallID = callID
-	p.NormalizedID = norm
-	if p.CallID != "" {
-		s.pendingReportByCallID[p.CallID] = p
-	}
-	if p.NormalizedID != "" {
-		s.pendingReportByNormID[p.NormalizedID] = p
-	}
-}
-
 func (s *Service) waitPendingSMSReport(ctx context.Context, p *smsPendingReport) (smsPendingReportResult, error) {
 	if p == nil {
 		return smsPendingReportResult{}, nil
@@ -114,7 +90,7 @@ func (s *Service) waitPendingSMSReport(ctx context.Context, p *smsPendingReport)
 	}
 }
 
-func (s *Service) completePendingSMSReport(inReplyTo, callID string, rpMR int, state string, sipCode int, rpCause int, errText string, match messaging.DeliveryPartMatch) {
+func (s *Service) completePendingSMSReport(inReplyTo, callID string, rpMR int, state string, sipCode int, rpCause int, errText string, match messaging.DeliveryPartMatch, storeErr error) {
 	p := s.takePendingSMSReport(inReplyTo, callID, rpMR)
 	if p == nil {
 		return
@@ -126,6 +102,9 @@ func (s *Service) completePendingSMSReport(inReplyTo, callID string, rpMR int, s
 		SIPCode:   sipCode,
 		RPCause:   rpCause,
 		ErrorText: strings.TrimSpace(errText),
+	}
+	if storeErr != nil {
+		out.StoreError = "persist inbound SMS delivery report: " + storeErr.Error()
 	}
 	if out.MessageID == "" {
 		out.MessageID = p.MessageID
@@ -230,23 +209,6 @@ func (s *Service) ensurePendingReportMapsLocked() {
 	if s.pendingReportsByRPMR == nil {
 		s.pendingReportsByRPMR = make(map[int][]*smsPendingReport)
 	}
-}
-
-func (s *Service) markSMSPartReport(messageID, callID string, rpMR int, state string, sipCode int, rpCause int, errText string) error {
-	if s == nil || s.store == nil {
-		return nil
-	}
-	match, err := s.store.MarkSMSDeliveryPartReport("", callID, s.deviceID, rpMR, state, sipCode, rpCause, errText, s.now())
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(match.MessageID) != "" {
-		return s.store.RecomputeSMSDelivery(match.MessageID, s.now())
-	}
-	if strings.TrimSpace(messageID) != "" {
-		return s.store.RecomputeSMSDelivery(messageID, s.now())
-	}
-	return nil
 }
 
 func normalizeSMSCallID(raw string) string {

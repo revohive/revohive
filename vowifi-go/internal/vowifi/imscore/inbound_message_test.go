@@ -554,7 +554,7 @@ func TestServiceHandleInboundMESSAGEUpdatesDeliveryFromRPError(t *testing.T) {
 	if out.Kind != "rp-error" || out.MessageRef != 0x42 {
 		t.Fatalf("out=%+v", out)
 	}
-	if store.state != "pending" || len(store.reports) != 1 || store.reports[0].State != "failed" || store.reports[0].RPCause != 28 {
+	if store.state != "failed" || len(store.reports) != 1 || store.reports[0].State != "failed" || store.reports[0].RPCause != 28 {
 		t.Fatalf("store state=%q reports=%+v", store.state, store.reports)
 	}
 }

@@ -370,39 +370,20 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 	if err != nil {
 		return messaging.SendOutcome{}, err
 	}
-	messageID := s.newID()
-	if strings.TrimSpace(messageID) == "" {
-		messageID = newMessageID()
-	}
-	now := s.now()
-	if s.store != nil {
-		if err := s.store.CreateSMSDelivery(messageID, s.imsi, s.deviceID, to, text, len(tpdus), now); err != nil {
-			return messaging.SendOutcome{}, err
-		}
-	}
-
-	acked := 0
+	messages := make([]OutboundSMSMessage, 0, len(tpdus))
 	for idx, tpdu := range tpdus {
 		partNo := idx + 1
 		rpMRByte, err := newRPMR()
 		if err != nil {
-			_ = s.markDeliveryFailed(messageID, err)
 			return messaging.SendOutcome{}, err
 		}
 		rpMR := int(rpMRByte)
 		rpdu, err := smscodec.BuildRPData(byte(rpMR), tpdu, smsc)
 		if err != nil {
-			_ = s.markDeliveryFailed(messageID, err)
 			return messaging.SendOutcome{}, err
 		}
 		callID := newSMSCallID()
-		if s.store != nil {
-			if err := s.store.UpsertSMSDeliveryPart(messageID, partNo, callID, rpMR, "pending", now); err != nil {
-				return messaging.SendOutcome{}, err
-			}
-		}
 		msg := OutboundSMSMessage{
-			MessageID:  messageID,
 			DeviceID:   s.deviceID,
 			IMSI:       s.imsi,
 			To:         to,
@@ -418,27 +399,64 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 		if req, err := s.buildOutboundMESSAGE(msg); err == nil {
 			msg.SIPRequest = req
 		} else if usingSIPTransport {
-			_ = s.markDeliveryFailed(messageID, err)
 			return messaging.SendOutcome{}, err
 		}
+		messages = append(messages, msg)
+	}
+
+	messageID := s.newID()
+	if strings.TrimSpace(messageID) == "" {
+		messageID = newMessageID()
+	}
+	messageID = strings.TrimSpace(messageID)
+	now := s.now()
+	outcome := messaging.SendOutcome{MessageID: messageID, PartsTotal: len(messages), DeliveryState: "pending"}
+	for i := range messages {
+		messages[i].MessageID = messageID
+	}
+	if s.store != nil {
+		draft := messaging.DeliveryDraft{
+			MessageID: messageID,
+			IMSI:      s.imsi,
+			DeviceID:  s.deviceID,
+			Peer:      to,
+			Content:   text,
+			CreatedAt: now,
+			Parts:     make([]messaging.DeliveryPartDraft, 0, len(messages)),
+		}
+		for _, msg := range messages {
+			draft.Parts = append(draft.Parts, messaging.DeliveryPartDraft{
+				PartNo: msg.PartNo,
+				CallID: msg.CallID,
+				RPMR:   msg.RPMR,
+				SentAt: now,
+			})
+		}
+		if err := s.store.CreateSMSDelivery(draft); err != nil {
+			outcome.DeliveryState = "failed"
+			return outcome, fmt.Errorf("create SMS delivery: %w", err)
+		}
+	}
+
+	acked := 0
+	for _, msg := range messages {
 		var pending *smsPendingReport
 		if usingSIPTransport {
-			pending = s.registerPendingSMSReport(messageID, partNo, callID, rpMR, now)
+			pending = s.registerPendingSMSReport(messageID, msg.PartNo, msg.CallID, msg.RPMR, now)
 		}
 		result, err := tx.SendSMSRPData(ctx, msg)
 		if err != nil {
 			s.unregisterPendingSMSReport(pending)
-			_ = s.markDeliveryFailed(messageID, err)
-			return messaging.SendOutcome{}, err
+			return s.failSMSDeliveryPart(outcome, msg, result, "failed", 0, err)
 		}
-		if strings.TrimSpace(result.CallID) != "" && result.CallID != callID {
-			callID = strings.TrimSpace(result.CallID)
-			s.updatePendingSMSReportCallID(pending, callID)
-			if s.store != nil {
-				if err := s.store.UpsertSMSDeliveryPart(messageID, partNo, callID, rpMR, "pending", now); err != nil {
-					return messaging.SendOutcome{}, err
-				}
-			}
+		if resultCallID := strings.TrimSpace(result.CallID); resultCallID != "" && resultCallID != msg.CallID {
+			s.unregisterPendingSMSReport(pending)
+			err := fmt.Errorf("IMS MESSAGE response Call-ID %q does not match request %q", resultCallID, msg.CallID)
+			return s.failSMSDeliveryPart(outcome, msg, result, "failed", 0, err)
+		}
+		if result.SIPCode != 0 && !isPositiveSIPCode(result.SIPCode) {
+			err := fmt.Errorf("IMS MESSAGE failed with SIP status %d", result.SIPCode)
+			return s.failSMSDeliveryPart(outcome, msg, result, "failed", 0, err)
 		}
 		if isPositiveSIPCode(result.SIPCode) {
 			if len(result.RPDU) == 0 && usingSIPTransport {
@@ -449,36 +467,36 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 					if errors.Is(err, ErrSubmitReportTimeout) {
 						state = "timeout"
 					}
-					_ = s.markSMSPartReport(messageID, callID, rpMR, state, result.SIPCode, 0, err.Error())
-					_ = s.markDeliveryFailed(messageID, err)
-					return messaging.SendOutcome{}, err
+					return s.failSMSDeliveryPart(outcome, msg, result, state, 0, err)
 				}
 				switch report.State {
 				case "acked":
 					acked++
+					if report.StoreError != "" {
+						outcome.DeliveryState = smsDeliveryState(acked, len(messages))
+						return outcome, errors.New(report.StoreError)
+					}
 				case "failed":
 					errText := strings.TrimSpace(report.ErrorText)
 					if errText == "" {
-						errText = messaging.RPCauseText(report.RPCause)
+						errText = formatRPError(report.RPCause)
 					}
-					err := fmt.Errorf("RP-ERROR cause %d", report.RPCause)
-					if errText != "" {
-						err = fmt.Errorf("RP-ERROR cause %d: %s", report.RPCause, errText)
+					err := errors.New(errText)
+					outcome.DeliveryState = "failed"
+					if report.StoreError != "" {
+						err = errors.Join(err, errors.New(report.StoreError))
 					}
-					_ = s.markDeliveryFailed(messageID, err)
-					return messaging.SendOutcome{}, err
+					return outcome, err
 				case "timeout":
-					err := ErrSubmitReportTimeout
-					_ = s.markDeliveryFailed(messageID, err)
-					return messaging.SendOutcome{}, err
+					outcome.DeliveryState = "failed"
+					return outcome, ErrSubmitReportTimeout
 				}
 			}
 			if len(result.RPDU) > 0 {
 				s.unregisterPendingSMSReport(pending)
 				rpdu, err := smscodec.DecodeBodyMaybeHex(result.RPDU)
 				if err != nil {
-					_ = s.markDeliveryFailed(messageID, err)
-					return messaging.SendOutcome{}, err
+					return s.failSMSDeliveryPart(outcome, msg, result, "failed", 0, err)
 				}
 				class := smscodec.ClassifyRPDU(rpdu)
 				switch class.Name {
@@ -487,30 +505,18 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 					if usingSIPTransport {
 						s.maybeNotifySMSReady(ctx)
 					}
-					if s.store != nil {
-						_, _ = s.store.MarkSMSDeliveryPartReport("", callID, s.deviceID, rpMR, "acked", result.SIPCode, 0, "", s.now())
+					if err := s.applySMSDeliveryPartReport(msg, result, "acked", 0, ""); err != nil {
+						outcome.DeliveryState = smsDeliveryState(acked, len(messages))
+						return outcome, err
 					}
 				case "rp-error":
-					errText := messaging.RPCauseText(int(class.Cause))
-					if s.store != nil {
-						_, _ = s.store.MarkSMSDeliveryPartReport("", callID, s.deviceID, rpMR, "failed", result.SIPCode, int(class.Cause), errText, s.now())
-					}
-					err := fmt.Errorf("RP-ERROR cause %d", class.Cause)
-					_ = s.markDeliveryFailed(messageID, err)
-					return messaging.SendOutcome{}, err
+					err := errors.New(formatRPError(int(class.Cause)))
+					return s.failSMSDeliveryPart(outcome, msg, result, "failed", int(class.Cause), err)
 				default:
 					err := fmt.Errorf("unexpected IMS SMS RPDU type %q", class.Name)
-					_ = s.markDeliveryFailed(messageID, err)
-					return messaging.SendOutcome{}, err
+					return s.failSMSDeliveryPart(outcome, msg, result, "failed", 0, err)
 				}
 			}
-		}
-	}
-	if s.store != nil {
-		if acked > 0 {
-			_ = s.store.RecomputeSMSDelivery(messageID, s.now())
-		} else {
-			_ = s.store.UpdateSMSDeliveryState(messageID, "pending", "", 0, s.now())
 		}
 	}
 	if s.dispatch != nil {
@@ -522,11 +528,55 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 			TotalParts: len(tpdus),
 		})
 	}
-	state := "pending"
-	if acked == len(tpdus) {
-		state = "acked"
+	outcome.DeliveryState = smsDeliveryState(acked, len(messages))
+	return outcome, nil
+}
+
+func (s *Service) failSMSDeliveryPart(outcome messaging.SendOutcome, msg OutboundSMSMessage, result SMSPartResult, state string, rpCause int, sendErr error) (messaging.SendOutcome, error) {
+	outcome.DeliveryState = "failed"
+	if sendErr == nil {
+		sendErr = errors.New("SMS delivery failed")
 	}
-	return messaging.SendOutcome{MessageID: messageID, PartsTotal: len(tpdus), DeliveryState: state}, nil
+	errText := ""
+	if sendErr != nil {
+		errText = sendErr.Error()
+	}
+	if storeErr := s.applySMSDeliveryPartReport(msg, result, state, rpCause, errText); storeErr != nil {
+		sendErr = errors.Join(sendErr, storeErr)
+	}
+	return outcome, sendErr
+}
+
+func (s *Service) applySMSDeliveryPartReport(msg OutboundSMSMessage, result SMSPartResult, state string, rpCause int, errText string) error {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	_, err := s.store.ApplySMSDeliveryPartReport(messaging.DeliveryPartReport{
+		MessageID: msg.MessageID,
+		PartNo:    msg.PartNo,
+		CallID:    msg.CallID,
+		DeviceID:  s.deviceID,
+		RPMR:      msg.RPMR,
+		State:     state,
+		SIPCode:   result.SIPCode,
+		RPCause:   rpCause,
+		ErrorText: errText,
+		At:        s.now(),
+	})
+	if err != nil {
+		return fmt.Errorf("persist SMS delivery part %d: %w", msg.PartNo, err)
+	}
+	return nil
+}
+
+func smsDeliveryState(acked, total int) string {
+	if total > 0 && acked == total {
+		return "acked"
+	}
+	if acked > 0 {
+		return "partial_ack"
+	}
+	return "pending"
 }
 
 func (s *Service) businessTransactionContext(parent context.Context) (context.Context, context.CancelFunc) {
@@ -561,17 +611,6 @@ func (s *Service) GetSMSDeliveryStatus(messageID string) (*messaging.DeliverySta
 		return nil, messaging.ErrDeliveryNotFound
 	}
 	return s.store.GetSMSDeliveryStatus(messageID)
-}
-
-func (s *Service) markDeliveryFailed(messageID string, err error) error {
-	if s == nil || s.store == nil {
-		return nil
-	}
-	msg := ""
-	if err != nil {
-		msg = err.Error()
-	}
-	return s.store.UpdateSMSDeliveryState(messageID, "failed", msg, 0, s.now())
 }
 
 func isPositiveSIPCode(code int) bool {

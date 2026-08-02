@@ -82,12 +82,40 @@ type DeliveryPartMatch struct {
 	State     string
 }
 
+type DeliveryDraft struct {
+	MessageID string
+	IMSI      string
+	DeviceID  string
+	Peer      string
+	Content   string
+	CreatedAt time.Time
+	Parts     []DeliveryPartDraft
+}
+
+type DeliveryPartDraft struct {
+	PartNo int
+	CallID string
+	RPMR   int
+	SentAt time.Time
+}
+
+type DeliveryPartReport struct {
+	MessageID string
+	PartNo    int
+	InReplyTo string
+	CallID    string
+	DeviceID  string
+	RPMR      int
+	State     string
+	SIPCode   int
+	RPCause   int
+	ErrorText string
+	At        time.Time
+}
+
 type DeliveryStore interface {
-	CreateSMSDelivery(messageID, imsi, deviceID, peer, content string, partsTotal int, at time.Time) error
-	UpsertSMSDeliveryPart(messageID string, partNo int, callID string, rpMR int, state string, sentAt time.Time) error
-	MarkSMSDeliveryPartReport(inReplyTo, callID, deviceID string, rpMR int, state string, sipCode int, rpCause int, errText string, at time.Time) (DeliveryPartMatch, error)
-	RecomputeSMSDelivery(messageID string, at time.Time) error
-	UpdateSMSDeliveryState(messageID, state, lastError string, acks int, at time.Time) error
+	CreateSMSDelivery(DeliveryDraft) error
+	ApplySMSDeliveryPartReport(DeliveryPartReport) (DeliveryPartMatch, error)
 	GetSMSDeliveryStatus(messageID string) (*DeliveryStatus, error)
 }
 
