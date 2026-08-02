@@ -177,7 +177,7 @@ func (s *Service) buildIPSec3GPPPolicy(auth AKAChallengeResult, securityServerHe
 	if err != nil {
 		return ipsec3gpp.Policy{}, err
 	}
-	client, server, err := ipsec3gpp.SelectSecurityMechanismPair(clientOffers, serverOffers)
+	client, server, err := ipsec3gpp.SelectSecurityMechanismPair(clientOffers, serverOffers, s.strictSecurityServerOffer)
 	if err != nil {
 		return ipsec3gpp.Policy{}, err
 	}

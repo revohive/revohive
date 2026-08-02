@@ -60,6 +60,7 @@ type IMSRegisterTemplate struct {
 	IncludePANIAuthenticated    bool                         `yaml:"include_pani_authenticated"`
 	EnableInitialRejectFallback bool                         `yaml:"enable_initial_reject_fallback"`
 	UsePlainDigestPlaceholder   bool                         `yaml:"use_plain_digest_placeholder"`
+	StrictSecurityServerOffer   *bool                        `yaml:"strict_security_server_offer"`
 	RegisterPolicy              IMSRegisterPolicy            `yaml:"register_policy"`
 }
 
@@ -311,6 +312,7 @@ func addPreset(out map[string]EffectiveCarrierConfig, preset EffectiveCarrierCon
 	preset.ESPProposals = append([]string(nil), preset.ESPProposals...)
 	preset.IMSRegisterTemplate.SecurityClientMechanisms = append([]IPSec3GPPSecurityMechanism(nil), preset.IMSRegisterTemplate.SecurityClientMechanisms...)
 	preset.IMSRegisterTemplate.ContactParamOrder = append([]string(nil), preset.IMSRegisterTemplate.ContactParamOrder...)
+	preset.IMSRegisterTemplate.StrictSecurityServerOffer = cloneBool(preset.IMSRegisterTemplate.StrictSecurityServerOffer)
 	preset.IMSRegisterTemplate.RegisterPolicy.TemporaryStatusCodes = append([]int(nil), preset.IMSRegisterTemplate.RegisterPolicy.TemporaryStatusCodes...)
 	preset.IMSRegisterTemplate.RegisterPolicy.ForbiddenStatusCodes = append([]int(nil), preset.IMSRegisterTemplate.RegisterPolicy.ForbiddenStatusCodes...)
 	preset.IMSRegisterTemplate.RegisterPolicy.InitialRejectFallbackStatusCodes = append([]int(nil), preset.IMSRegisterTemplate.RegisterPolicy.InitialRejectFallbackStatusCodes...)
@@ -433,6 +435,9 @@ func mergeIMSRegisterTemplate(dst *IMSRegisterTemplate, src IMSRegisterTemplate)
 	if src.UsePlainDigestPlaceholder {
 		dst.UsePlainDigestPlaceholder = true
 	}
+	if src.StrictSecurityServerOffer != nil {
+		dst.StrictSecurityServerOffer = cloneBool(src.StrictSecurityServerOffer)
+	}
 	mergeIMSRegisterPolicy(&dst.RegisterPolicy, src.RegisterPolicy)
 }
 
@@ -463,8 +468,17 @@ func cloneConfig(in EffectiveCarrierConfig) EffectiveCarrierConfig {
 	out.ESPProposals = append([]string(nil), in.ESPProposals...)
 	out.IMSRegisterTemplate.SecurityClientMechanisms = append([]IPSec3GPPSecurityMechanism(nil), in.IMSRegisterTemplate.SecurityClientMechanisms...)
 	out.IMSRegisterTemplate.ContactParamOrder = append([]string(nil), in.IMSRegisterTemplate.ContactParamOrder...)
+	out.IMSRegisterTemplate.StrictSecurityServerOffer = cloneBool(in.IMSRegisterTemplate.StrictSecurityServerOffer)
 	out.IMSRegisterTemplate.RegisterPolicy.TemporaryStatusCodes = append([]int(nil), in.IMSRegisterTemplate.RegisterPolicy.TemporaryStatusCodes...)
 	out.IMSRegisterTemplate.RegisterPolicy.ForbiddenStatusCodes = append([]int(nil), in.IMSRegisterTemplate.RegisterPolicy.ForbiddenStatusCodes...)
 	out.IMSRegisterTemplate.RegisterPolicy.InitialRejectFallbackStatusCodes = append([]int(nil), in.IMSRegisterTemplate.RegisterPolicy.InitialRejectFallbackStatusCodes...)
 	return out
+}
+
+func cloneBool(in *bool) *bool {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
 }

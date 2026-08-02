@@ -15,7 +15,7 @@ func TestParseAndSelectSecurityMechanism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseSecurityMechanisms server: %v", err)
 	}
-	selectedClient, selectedServer, err := SelectSecurityMechanismPair(client, server)
+	selectedClient, selectedServer, err := SelectSecurityMechanismPair(client, server, true)
 	if err != nil {
 		t.Fatalf("SelectSecurityMechanismPair: %v", err)
 	}
@@ -36,7 +36,7 @@ func TestSelectSecurityMechanismPairDefaultsMissingEncryptionToNull(t *testing.T
 	if err != nil {
 		t.Fatalf("ParseSecurityMechanisms server: %v", err)
 	}
-	selectedClient, selectedServer, err := SelectSecurityMechanismPair(client, server)
+	selectedClient, selectedServer, err := SelectSecurityMechanismPair(client, server, true)
 	if err != nil {
 		t.Fatalf("SelectSecurityMechanismPair: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestSelectSecurityMechanismPairDefaultsMissingEncryptionToNull(t *testing.T
 	}
 }
 
-func TestSelectSecurityMechanismPairRejectsMissingAuthenticationAlgorithm(t *testing.T) {
+func TestSelectSecurityMechanismPairInfersMissingAuthenticationAlgorithmFromClient(t *testing.T) {
 	client, err := ParseSecurityMechanisms(`ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7; spi-s=8; port-c=5062; port-s=5064`)
 	if err != nil {
 		t.Fatalf("ParseSecurityMechanisms client: %v", err)
@@ -78,8 +78,90 @@ func TestSelectSecurityMechanismPairRejectsMissingAuthenticationAlgorithm(t *tes
 	if err != nil {
 		t.Fatalf("ParseSecurityMechanisms server: %v", err)
 	}
-	if _, _, err := SelectSecurityMechanismPair(client, server); err == nil {
-		t.Fatal("SelectSecurityMechanismPair accepted missing server authentication algorithm")
+	selectedClient, selectedServer, err := SelectSecurityMechanismPair(client, server, true)
+	if err != nil {
+		t.Fatalf("SelectSecurityMechanismPair: %v", err)
+	}
+	if selectedClient.Alg != "hmac-sha-1-96" || selectedServer.Alg != "hmac-sha-1-96" {
+		t.Fatalf("selected algorithms client=%q server=%q", selectedClient.Alg, selectedServer.Alg)
+	}
+}
+
+func TestSelectSecurityMechanismPairStrictRejectsUnadvertisedSupportedOffer(t *testing.T) {
+	client, err := ParseSecurityMechanisms(`ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7; spi-s=8; port-c=5062; port-s=5064`)
+	if err != nil {
+		t.Fatalf("ParseSecurityMechanisms client: %v", err)
+	}
+	server, err := ParseSecurityMechanisms(`ipsec-3gpp; alg=hmac-md5-96; ealg=null; spi-c=11; spi-s=22; port-c=5060; port-s=5070`)
+	if err != nil {
+		t.Fatalf("ParseSecurityMechanisms server: %v", err)
+	}
+	if _, _, err := SelectSecurityMechanismPair(client, server, true); err == nil {
+		t.Fatal("strict selection accepted an unadvertised Security-Server algorithm pair")
+	}
+}
+
+func TestSelectSecurityMechanismPairPermissiveAcceptsLocallySupportedOffer(t *testing.T) {
+	client, err := ParseSecurityMechanisms(`ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7; spi-s=8; port-c=5062; port-s=5064`)
+	if err != nil {
+		t.Fatalf("ParseSecurityMechanisms client: %v", err)
+	}
+	server, err := ParseSecurityMechanisms(`ipsec-3gpp; alg=hmac-md5-96; ealg=null; spi-c=11; spi-s=22; port-c=5060; port-s=5070`)
+	if err != nil {
+		t.Fatalf("ParseSecurityMechanisms server: %v", err)
+	}
+	selectedClient, selectedServer, err := SelectSecurityMechanismPair(client, server, false)
+	if err != nil {
+		t.Fatalf("SelectSecurityMechanismPair: %v", err)
+	}
+	if selectedClient.Alg != "hmac-md5-96" || selectedClient.EAlg != "null" || selectedServer.Alg != "hmac-md5-96" || selectedServer.EAlg != "null" {
+		t.Fatalf("selected client=%+v server=%+v", selectedClient, selectedServer)
+	}
+	if selectedClient.SPIc != 7 || selectedClient.SPIs != 8 || selectedClient.PortC != 5062 || selectedClient.PortS != 5064 {
+		t.Fatalf("permissive selection lost client transport parameters: %+v", selectedClient)
+	}
+	if _, err := NewPolicy(PolicyConfig{
+		LocalIP:     net.ParseIP("192.0.2.10"),
+		RemoteIP:    net.ParseIP("198.51.100.20"),
+		ClientOffer: selectedClient,
+		ServerOffer: selectedServer,
+		CK:          bytes.Repeat([]byte{0xa1}, 16),
+		IK:          bytes.Repeat([]byte{0xb2}, 16),
+		Replay:      32,
+	}); err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+}
+
+func TestSelectSecurityMechanismPairPermissiveRejectsUnsupportedOffer(t *testing.T) {
+	client, err := ParseSecurityMechanisms(`ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7; spi-s=8; port-c=5062; port-s=5064`)
+	if err != nil {
+		t.Fatalf("ParseSecurityMechanisms client: %v", err)
+	}
+	server, err := ParseSecurityMechanisms(`ipsec-3gpp; alg=hmac-sha-256-128; ealg=aes-gcm; spi-c=11; spi-s=22; port-c=5060; port-s=5070`)
+	if err != nil {
+		t.Fatalf("ParseSecurityMechanisms server: %v", err)
+	}
+	if _, _, err := SelectSecurityMechanismPair(client, server, false); err == nil {
+		t.Fatal("permissive selection accepted locally unsupported algorithms")
+	}
+}
+
+func TestSelectSecurityMechanismPairUsesQAndEncryptedOfferPreference(t *testing.T) {
+	client, err := ParseSecurityMechanisms(`ipsec-3gpp; alg=hmac-md5-96; ealg=null; spi-c=7; spi-s=8; port-c=5062; port-s=5064, ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=7; spi-s=8; port-c=5062; port-s=5064`)
+	if err != nil {
+		t.Fatalf("ParseSecurityMechanisms client: %v", err)
+	}
+	server, err := ParseSecurityMechanisms(`ipsec-3gpp; q=1; alg=hmac-md5-96; ealg=null; spi-c=11; spi-s=22; port-c=5060; port-s=5070, ipsec-3gpp; q=0.95; alg=hmac-sha-1-96; ealg=aes-cbc; spi-c=33; spi-s=44; port-c=5080; port-s=5090`)
+	if err != nil {
+		t.Fatalf("ParseSecurityMechanisms server: %v", err)
+	}
+	_, selectedServer, err := SelectSecurityMechanismPair(client, server, true)
+	if err != nil {
+		t.Fatalf("SelectSecurityMechanismPair: %v", err)
+	}
+	if selectedServer.SPIc != 33 || selectedServer.EAlg != "aes-cbc" {
+		t.Fatalf("selected server = %+v, want encrypted offer with q bonus", selectedServer)
 	}
 }
 

@@ -370,6 +370,7 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 		zap.String("register_template", imsRegisterTemplateForLog(prepared)),
 		zap.String("register_policy", firstNonEmpty(sipCfg.RegisterPolicy.ID, "default")),
 		zap.String("register_policy_source", registerPolicySourceForLog(sipCfg)),
+		zap.Bool("strict_security_server_offer", sipCfg.StrictSecurityServerOffer != nil && *sipCfg.StrictSecurityServerOffer),
 		zap.Strings("registrar_candidates", sipCfg.RegistrarCandidates),
 	)
 	ipsecInstaller, ok := sipTx.(imscore.IPSec3GPPInstaller)
@@ -460,6 +461,10 @@ func applyIMSRegisterTemplate(cfg *imscore.SIPMessageConfig, tpl carrier.IMSRegi
 	}
 	if tpl.UsePlainDigestPlaceholder {
 		cfg.UsePlainDigestPlaceholder = true
+	}
+	if tpl.StrictSecurityServerOffer != nil {
+		strict := *tpl.StrictSecurityServerOffer
+		cfg.StrictSecurityServerOffer = &strict
 	}
 	if tpl.EnableInitialRejectFallback {
 		cfg.EnableInitialRejectFallback = true

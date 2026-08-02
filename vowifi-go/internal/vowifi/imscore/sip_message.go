@@ -54,6 +54,7 @@ type SIPMessageConfig struct {
 	IncludePANIAuthenticated    bool
 	SecAgreeMode                string
 	UsePlainDigestPlaceholder   bool
+	StrictSecurityServerOffer   *bool
 	EnableInitialRejectFallback bool
 	RegisterPolicy              RegisterPolicy
 	SecurityClientMechanisms    []SecurityMechanism

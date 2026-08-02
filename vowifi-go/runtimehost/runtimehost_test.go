@@ -164,6 +164,7 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 		return runtimeHostSIPTransportStub{}, nil
 	}
 
+	strictSecurityServerOffer := false
 	prepared := identity.PreparedSession{
 		Profile: identity.Profile{IMSI: "001010123456789", MCC: "001", MNC: "01", IMEI: "356938031234561"},
 		IMSIdentity: identity.IMSIdentity{
@@ -188,6 +189,7 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 				IncludePANIAuthenticated:    true,
 				SecAgreeMode:                "off",
 				UsePlainDigestPlaceholder:   true,
+				StrictSecurityServerOffer:   &strictSecurityServerOffer,
 				EnableInitialRejectFallback: true,
 				RegisterPolicy: carrier.IMSRegisterPolicy{
 					ID:                               "custom-policy",
@@ -222,6 +224,9 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 	}
 	if !got.UsePlainDigestPlaceholder {
 		t.Fatalf("UsePlainDigestPlaceholder not propagated: %#v", got)
+	}
+	if got.StrictSecurityServerOffer == nil || *got.StrictSecurityServerOffer {
+		t.Fatalf("StrictSecurityServerOffer = %v, want explicit false", got.StrictSecurityServerOffer)
 	}
 	if !got.EnableInitialRejectFallback || got.RegisterPolicy.ID != "custom-policy" ||
 		!reflect.DeepEqual(got.RegisterPolicy.TemporaryStatusCodes, []int{480, 503}) ||

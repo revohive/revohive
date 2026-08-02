@@ -144,6 +144,7 @@ type Service struct {
 	includePANIAuthenticated    bool
 	secAgreeMode                string
 	usePlainDigestPlaceholder   bool
+	strictSecurityServerOffer   bool
 	registerCallID              string
 	registerFromTag             string
 	registerCSeq                uint32
@@ -303,6 +304,7 @@ func NewService(cfg Config) *Service {
 		includePANIAuthenticated:    sipCfg.IncludePANIAuthenticated,
 		secAgreeMode:                strings.TrimSpace(sipCfg.SecAgreeMode),
 		usePlainDigestPlaceholder:   sipCfg.UsePlainDigestPlaceholder,
+		strictSecurityServerOffer:   sipCfg.StrictSecurityServerOffer != nil && *sipCfg.StrictSecurityServerOffer,
 		registerCallID:              sipkit.NewCallID(localHost),
 		registerFromTag:             sipkit.NewTag(),
 		securityClient:              append([]SecurityMechanism(nil), sipCfg.SecurityClientMechanisms...),

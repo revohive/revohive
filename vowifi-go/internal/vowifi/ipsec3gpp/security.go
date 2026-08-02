@@ -15,6 +15,9 @@ type SecurityMechanism struct {
 	SPIs  uint32
 	PortC int
 	PortS int
+
+	preference    float64
+	hasPreference bool
 }
 
 func ParseSecurityMechanisms(raw string) ([]SecurityMechanism, error) {
@@ -36,30 +39,135 @@ func ParseSecurityMechanisms(raw string) ([]SecurityMechanism, error) {
 	return out, nil
 }
 
-func SelectSecurityMechanismPair(clientOffers, serverOffers []SecurityMechanism) (SecurityMechanism, SecurityMechanism, error) {
+func SelectSecurityMechanismPair(clientOffers, serverOffers []SecurityMechanism, strictServerOffer bool) (SecurityMechanism, SecurityMechanism, error) {
+	var selectedClient SecurityMechanism
+	var selectedServer SecurityMechanism
+	bestScore := -1.0
+	found := false
 	for _, serverOffer := range serverOffers {
-		server := withSecurityMechanismDefaults(serverOffer)
-		if !isIPSec3GPP(server) {
+		client, server, ok := resolveSecurityMechanismPair(clientOffers, serverOffer, strictServerOffer)
+		if !ok {
 			continue
 		}
-		for _, clientOffer := range clientOffers {
-			client := withSecurityMechanismDefaults(clientOffer)
-			if securityMechanismCompatible(client, server) {
-				return client, server, nil
-			}
+		score := securityMechanismPreference(serverOffer)
+		if normalizeEncAlg(server.EAlg) != "null" {
+			score += 0.1
+		}
+		if !found || score > bestScore {
+			selectedClient = client
+			selectedServer = server
+			bestScore = score
+			found = true
 		}
 	}
-	return SecurityMechanism{}, SecurityMechanism{}, fmt.Errorf("ipsec3gpp: no Security-Server offer matches Security-Client")
+	if found {
+		return selectedClient, selectedServer, nil
+	}
+	if strictServerOffer {
+		return SecurityMechanism{}, SecurityMechanism{}, fmt.Errorf("ipsec3gpp: no Security-Server offer matches Security-Client")
+	}
+	return SecurityMechanism{}, SecurityMechanism{}, fmt.Errorf("ipsec3gpp: no usable Security-Server offer")
 }
 
-func securityMechanismCompatible(client, server SecurityMechanism) bool {
-	if !isIPSec3GPP(client) || !isIPSec3GPP(server) {
+func resolveSecurityMechanismPair(clientOffers []SecurityMechanism, serverOffer SecurityMechanism, strictServerOffer bool) (SecurityMechanism, SecurityMechanism, bool) {
+	serverTransport := withSecurityMechanismDefaults(serverOffer)
+	if !hasCompleteSecurityTransport(serverTransport) {
+		return SecurityMechanism{}, SecurityMechanism{}, false
+	}
+	for _, clientOffer := range clientOffers {
+		client, ok := canonicalSupportedSecurityMechanism(clientOffer, false)
+		if !ok || !hasCompleteSecurityTransport(client) || !serverOfferMatchesClient(serverOffer, client) {
+			continue
+		}
+		server := serverTransport
+		server.Alg = client.Alg
+		server.EAlg = client.EAlg
+		server.Prot = client.Prot
+		server.Mode = client.Mode
+		return client, server, true
+	}
+	if strictServerOffer {
+		return SecurityMechanism{}, SecurityMechanism{}, false
+	}
+
+	server, ok := canonicalSupportedSecurityMechanism(serverOffer, true)
+	if !ok || !hasCompleteSecurityTransport(server) {
+		return SecurityMechanism{}, SecurityMechanism{}, false
+	}
+	client, ok := firstSecurityClientTransport(clientOffers)
+	if !ok {
+		return SecurityMechanism{}, SecurityMechanism{}, false
+	}
+	client.Alg = server.Alg
+	client.EAlg = server.EAlg
+	client.Prot = server.Prot
+	client.Mode = server.Mode
+	return client, server, true
+}
+
+func serverOfferMatchesClient(serverOffer, client SecurityMechanism) bool {
+	server := withSecurityMechanismDefaults(serverOffer)
+	if strings.TrimSpace(serverOffer.Alg) != "" && normalizeAuthAlg(server.Alg) != client.Alg {
 		return false
 	}
-	return normalizeAuthAlg(client.Alg) == normalizeAuthAlg(server.Alg) &&
-		normalizeEncAlg(client.EAlg) == normalizeEncAlg(server.EAlg) &&
-		normalizeProt(client.Prot) == normalizeProt(server.Prot) &&
-		normalizeMode(client.Mode) == normalizeMode(server.Mode)
+	if normalizeEncAlg(server.EAlg) != client.EAlg {
+		return false
+	}
+	if strings.TrimSpace(serverOffer.Prot) != "" && normalizeProt(server.Prot) != client.Prot {
+		return false
+	}
+	if strings.TrimSpace(serverOffer.Mode) != "" && normalizeMode(server.Mode) != client.Mode {
+		return false
+	}
+	return true
+}
+
+func canonicalSupportedSecurityMechanism(mech SecurityMechanism, defaultAuth bool) (SecurityMechanism, bool) {
+	mech = withSecurityMechanismDefaults(mech)
+	if strings.TrimSpace(mech.Alg) == "" && defaultAuth {
+		mech.Alg = "hmac-sha-1-96"
+	}
+	mech.Alg = normalizeAuthAlg(mech.Alg)
+	mech.EAlg = normalizeEncAlg(mech.EAlg)
+	mech.Prot = normalizeProt(mech.Prot)
+	mech.Mode = normalizeMode(mech.Mode)
+	switch mech.Alg {
+	case "hmac-md5-96", "hmac-sha-1-96":
+	default:
+		return SecurityMechanism{}, false
+	}
+	switch mech.EAlg {
+	case "null", "aes-cbc", "3des-cbc":
+	default:
+		return SecurityMechanism{}, false
+	}
+	if mech.Prot != "esp" || mech.Mode != "trans" {
+		return SecurityMechanism{}, false
+	}
+	return mech, true
+}
+
+func firstSecurityClientTransport(clientOffers []SecurityMechanism) (SecurityMechanism, bool) {
+	for _, client := range clientOffers {
+		client = withSecurityMechanismDefaults(client)
+		if hasCompleteSecurityTransport(client) {
+			return client, true
+		}
+	}
+	return SecurityMechanism{}, false
+}
+
+func hasCompleteSecurityTransport(mech SecurityMechanism) bool {
+	return isIPSec3GPP(mech) &&
+		mech.SPIc != 0 && mech.SPIs != 0 && mech.SPIc != mech.SPIs &&
+		mech.PortC > 0 && mech.PortS > 0 && mech.PortC != mech.PortS
+}
+
+func securityMechanismPreference(mech SecurityMechanism) float64 {
+	if mech.hasPreference {
+		return mech.preference
+	}
+	return 1
 }
 
 func isIPSec3GPP(mech SecurityMechanism) bool {
@@ -91,6 +199,11 @@ func parseSecurityMechanism(entry string) (SecurityMechanism, bool, error) {
 			mech.Prot = value
 		case "mod", "mode":
 			mech.Mode = value
+		case "q":
+			if v, err := strconv.ParseFloat(strings.TrimSpace(value), 64); err == nil {
+				mech.preference = v
+				mech.hasPreference = true
+			}
 		case "spi-c":
 			v, err := parseUint32Param(key, value)
 			if err != nil {
@@ -117,7 +230,7 @@ func parseSecurityMechanism(entry string) (SecurityMechanism, bool, error) {
 			mech.PortS = v
 		}
 	}
-	return withSecurityMechanismDefaults(mech), true, nil
+	return mech, true, nil
 }
 
 func withSecurityMechanismDefaults(mech SecurityMechanism) SecurityMechanism {
