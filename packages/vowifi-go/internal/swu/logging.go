@@ -68,17 +68,20 @@ func (s *Session) logSelectedIKEProposal(proposal ikev2.Proposal) {
 	if s == nil || s.logger == nil {
 		return
 	}
-	profile := selectedIKEProfileForLog(proposal)
-	if proposal.Number == 1 && profile == "preferred" {
+	proposalNumber := int(proposal.Number)
+	if proposalNumber <= 0 {
+		proposalNumber = 1
+	}
+	fields := s.swuLogFields(
+		zap.Strings("configured_ike_proposals", configuredIKEProposalsForLog(s)),
+		zap.Int("selected_proposal_number", proposalNumber),
+		zap.String("selected_ike", ikeProposalForLog(proposal)),
+	)
+	if proposalNumber == 1 {
+		s.logger.Info("IKE 算法协商成功", fields...)
 		return
 	}
-	s.logger.Warn("服务端未采用本地首选 IKE 画像，回落到 legacy 算法组合",
-		s.swuLogFields(
-			zap.Strings("configured_ike_proposals", configuredIKEProposalsForLog(s)),
-			zap.String("selected_profile", profile),
-			zap.String("selected_dh", selectedDHForLog(proposal)),
-		)...,
-	)
+	s.logger.Warn("服务端选择非首选 IKE 提议", fields...)
 }
 
 func (s *Session) logEAPAKAChallenge(identifier byte, attrs map[byte]*eapaka.Attribute) {
@@ -229,26 +232,6 @@ func espProposalForLog(proposal ikev2.Proposal) string {
 		parts = append(parts, integ)
 	}
 	return strings.Join(parts, "-")
-}
-
-func selectedIKEProfileForLog(proposal ikev2.Proposal) string {
-	integ := findProposalTransform(proposal, ikev2.TransformIntegrity)
-	prf := findProposalTransform(proposal, ikev2.TransformPRF)
-	dh := findProposalTransform(proposal, ikev2.TransformDiffieHellman)
-	if integ != nil && integ.ID == ikev2.AUTH_HMAC_SHA1_96 {
-		return "sha1_legacy"
-	}
-	if prf != nil && prf.ID == ikev2.PRF_HMAC_SHA1 {
-		return "sha1_legacy"
-	}
-	if dh != nil && dh.ID == ikev2.DH_MODP1024 {
-		return "dh_modp1024"
-	}
-	return "preferred"
-}
-
-func selectedDHForLog(proposal ikev2.Proposal) string {
-	return dhTransformForLog(findProposalTransform(proposal, ikev2.TransformDiffieHellman), true)
 }
 
 func findProposalTransform(proposal ikev2.Proposal, transformType uint8) *ikev2.Transform {
