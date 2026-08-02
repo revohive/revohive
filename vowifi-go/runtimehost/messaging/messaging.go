@@ -36,14 +36,6 @@ type SendOutcome struct {
 	DeliveryState string
 }
 
-type USSDResult struct {
-	Status    int    `json:"status"`
-	Text      string `json:"text"`
-	RawText   string `json:"raw_text"`
-	DCS       int    `json:"dcs"`
-	SessionID string `json:"session_id,omitempty"`
-}
-
 type DeliveryStatus struct {
 	MessageID  string               `json:"message_id"`
 	IMSI       string               `json:"imsi"`
@@ -121,9 +113,6 @@ type DeliveryStore interface {
 
 type Service interface {
 	SendSMSWithOptions(ctx context.Context, to, text string, opts SendOptions) (SendOutcome, error)
-	SendUSSD(ctx context.Context, cmd string) (*USSDResult, error)
-	ContinueUSSD(ctx context.Context, sessionID, input string) (*USSDResult, error)
-	CancelUSSD(ctx context.Context, sessionID string) error
 	GetSMSDeliveryStatus(messageID string) (*DeliveryStatus, error)
 }
 

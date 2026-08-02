@@ -14,6 +14,8 @@ import (
 	"github.com/iniwex5/vohive/internal/backend"
 	"github.com/iniwex5/vohive/internal/config"
 	"github.com/iniwex5/vohive/internal/device"
+	"github.com/iniwex5/vohive/internal/vowifihost"
+	"github.com/iniwex5/vowifi-go/runtimehost"
 )
 
 type ussdDeviceBackendStub struct {
@@ -146,6 +148,37 @@ func TestHandleDeviceMgmtExecuteUSSDUsesBackendProvider(t *testing.T) {
 	}
 }
 
+func TestHandleDeviceMgmtExecuteUSSDUsesCSBackendWhileVoWiFiActive(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	p := device.NewPool(&config.Config{})
+	be := &ussdProviderBackendStub{ussdDeviceBackendStub: ussdDeviceBackendStub{mode: backend.BackendQMI}}
+	setNestedPrivateField(t, p, []string{"workers"}, map[string]*device.Worker{
+		"dev-qmi": {ID: "dev-qmi", Backend: be},
+	})
+	host := vowifihost.NewManager()
+	host.RuntimeStore().SetInstance("dev-qmi", &runtimehost.Instance{})
+	setNestedPrivateField(t, p, []string{"vowifiHost"}, host)
+	server := &Server{pool: p}
+
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Params = gin.Params{{Key: "device_id", Value: "dev-qmi"}}
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/devices/dev-qmi/actions/ussd", strings.NewReader(`{"command":"*100#"}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+
+	server.handleDeviceMgmtExecuteUSSD(ctx)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d want=%d body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if be.command != "*100#" {
+		t.Fatalf("provider command=%q, want *100#", be.command)
+	}
+	if !strings.Contains(rec.Body.String(), `"channel":"cs"`) {
+		t.Fatalf("body=%s want CS channel", rec.Body.String())
+	}
+}
+
 func TestHandleDeviceMgmtExecuteUSSDDefaultsToStandardNetworkTimeout(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	p := device.NewPool(&config.Config{})
@@ -196,7 +229,7 @@ func TestHandleDeviceMgmtExecuteUSSDRejectsUnsupportedBackend(t *testing.T) {
 	}
 }
 
-func TestHandleDeviceMgmtContinueUSSDUsesBackendProviderWhenVoWiFiInactive(t *testing.T) {
+func TestHandleDeviceMgmtContinueUSSDUsesBackendProvider(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	p := device.NewPool(&config.Config{})
 	be := &ussdProviderBackendStub{ussdDeviceBackendStub: ussdDeviceBackendStub{mode: backend.BackendMBIM}}
@@ -208,7 +241,7 @@ func TestHandleDeviceMgmtContinueUSSDUsesBackendProviderWhenVoWiFiInactive(t *te
 	rec := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(rec)
 	ctx.Params = gin.Params{{Key: "device_id", Value: "dev-mbim"}}
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/devices/dev-mbim/actions/ussd/continue", strings.NewReader(`{"session_id":"cs","input":" 1 ","timeout_ms":8000}`))
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/devices/dev-mbim/actions/ussd/continue", strings.NewReader(`{"input":" 1 ","timeout_ms":8000}`))
 	ctx.Request.Header.Set("Content-Type", "application/json")
 
 	server.handleDeviceMgmtContinueUSSD(ctx)
@@ -224,7 +257,7 @@ func TestHandleDeviceMgmtContinueUSSDUsesBackendProviderWhenVoWiFiInactive(t *te
 	}
 }
 
-func TestHandleDeviceMgmtCancelUSSDUsesBackendProviderWhenVoWiFiInactive(t *testing.T) {
+func TestHandleDeviceMgmtCancelUSSDUsesBackendProvider(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	p := device.NewPool(&config.Config{})
 	be := &ussdProviderBackendStub{ussdDeviceBackendStub: ussdDeviceBackendStub{mode: backend.BackendMBIM}}
@@ -236,7 +269,7 @@ func TestHandleDeviceMgmtCancelUSSDUsesBackendProviderWhenVoWiFiInactive(t *test
 	rec := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(rec)
 	ctx.Params = gin.Params{{Key: "device_id", Value: "dev-mbim"}}
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/devices/dev-mbim/actions/ussd/cancel", strings.NewReader(`{"session_id":"cs"}`))
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/devices/dev-mbim/actions/ussd/cancel", nil)
 	ctx.Request.Header.Set("Content-Type", "application/json")
 
 	server.handleDeviceMgmtCancelUSSD(ctx)

@@ -2176,8 +2176,7 @@ type executeUSSDRequest struct {
 	TimeoutMs int    `json:"timeout_ms"`
 }
 
-// handleDeviceMgmtExecuteUSSD 执行 USSD 指令
-// 路由策略：VoWiFi 在线时优先使用 VoWiFi 通道，否则回退到 CS 域
+// handleDeviceMgmtExecuteUSSD 执行 CS 域 USSD 指令。
 func (s *Server) handleDeviceMgmtExecuteUSSD(c *gin.Context) {
 	id := deviceIDParam(c)
 	var req executeUSSDRequest
@@ -2206,20 +2205,6 @@ func (s *Server) handleDeviceMgmtExecuteUSSD(c *gin.Context) {
 		timeout = 120 * time.Second
 	}
 
-	// VoWiFi 在线时优先走 VoWiFi
-	if s.pool.IsVoWiFiActive(id) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
-		defer cancel()
-		resp, err := s.pool.SendVoWiFiUSSD(ctx, id, cmd)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error(), "channel": "vowifi"})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"status": "ok", "result": resp, "channel": "vowifi"})
-		return
-	}
-
-	// 回退到 CS 域 USSD
 	provider, ok := worker.Backend.(backend.USSDProvider)
 	if !ok || provider == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "当前设备后端不支持 USSD"})
@@ -2235,12 +2220,11 @@ func (s *Server) handleDeviceMgmtExecuteUSSD(c *gin.Context) {
 }
 
 type continueUSSDRequest struct {
-	SessionID string `json:"session_id" binding:"required"`
 	Input     string `json:"input" binding:"required"`
 	TimeoutMs int    `json:"timeout_ms"`
 }
 
-// handleDeviceMgmtContinueUSSD 发送 USSD 后续输入（多轮菜单选择）
+// handleDeviceMgmtContinueUSSD 发送 CS-USSD 后续输入（多轮菜单选择）。
 func (s *Server) handleDeviceMgmtContinueUSSD(c *gin.Context) {
 	id := deviceIDParam(c)
 	var req continueUSSDRequest
@@ -2263,74 +2247,44 @@ func (s *Server) handleDeviceMgmtContinueUSSD(c *gin.Context) {
 		timeout = 120 * time.Second
 	}
 
-	if !s.pool.IsVoWiFiActive(id) {
-		worker := s.pool.GetWorker(id)
-		if worker == nil {
-			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "设备未找到"})
-			return
-		}
-		provider, ok := worker.Backend.(backend.USSDContinueProvider)
-		if !ok || provider == nil {
-			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "当前设备后端不支持多轮 USSD"})
-			return
-		}
-		resp, err := provider.ContinueUSSD(c.Request.Context(), input, timeout)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error(), "channel": "cs"})
-			return
-		}
-		markCSUSSDSession(resp)
-		c.JSON(http.StatusOK, gin.H{"status": "ok", "result": resp, "channel": "cs"})
+	worker := s.pool.GetWorker(id)
+	if worker == nil {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "设备未找到"})
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
-	defer cancel()
-	resp, err := s.pool.ContinueVoWiFiUSSD(ctx, id, req.SessionID, input)
+	provider, ok := worker.Backend.(backend.USSDContinueProvider)
+	if !ok || provider == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "当前设备后端不支持多轮 USSD"})
+		return
+	}
+	resp, err := provider.ContinueUSSD(c.Request.Context(), input, timeout)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error(), "channel": "cs"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "result": resp, "channel": "vowifi"})
+	markCSUSSDSession(resp)
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "result": resp, "channel": "cs"})
 }
 
-type cancelUSSDRequest struct {
-	SessionID string `json:"session_id"`
-}
-
-// handleDeviceMgmtCancelUSSD 取消活跃的 USSD 会话
+// handleDeviceMgmtCancelUSSD 取消活跃的 CS-USSD 会话。
 func (s *Server) handleDeviceMgmtCancelUSSD(c *gin.Context) {
 	id := deviceIDParam(c)
-	var req cancelUSSDRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		// session_id 是可选的
-		req.SessionID = ""
-	}
 
-	if !s.pool.IsVoWiFiActive(id) {
-		worker := s.pool.GetWorker(id)
-		if worker == nil {
-			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "设备未找到"})
-			return
-		}
-		provider, ok := worker.Backend.(backend.USSDProvider)
-		if !ok || provider == nil {
-			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "当前设备后端不支持 USSD 取消"})
-			return
-		}
-		if err := provider.CancelUSSD(c.Request.Context()); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"status": "ok", "message": "USSD 会话已取消", "channel": "cs"})
+	worker := s.pool.GetWorker(id)
+	if worker == nil {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "设备未找到"})
 		return
 	}
-
-	if err := s.pool.CancelVoWiFiUSSD(c.Request.Context(), id, req.SessionID); err != nil {
+	provider, ok := worker.Backend.(backend.USSDProvider)
+	if !ok || provider == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "当前设备后端不支持 USSD 取消"})
+		return
+	}
+	if err := provider.CancelUSSD(c.Request.Context()); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "message": "USSD 会话已取消"})
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "message": "USSD 会话已取消", "channel": "cs"})
 }
 
 func markCSUSSDSession(resp *backend.USSDResult) {

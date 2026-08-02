@@ -651,18 +651,6 @@ func (s *Service) businessTransactionContext(parent context.Context) (context.Co
 	}
 }
 
-func (s *Service) SendUSSD(context.Context, string) (*messaging.USSDResult, error) {
-	return nil, ErrNotRegistered
-}
-
-func (s *Service) ContinueUSSD(context.Context, string, string) (*messaging.USSDResult, error) {
-	return nil, ErrNotRegistered
-}
-
-func (s *Service) CancelUSSD(context.Context, string) error {
-	return ErrNotRegistered
-}
-
 func (s *Service) GetSMSDeliveryStatus(messageID string) (*messaging.DeliveryStatus, error) {
 	if s == nil || s.store == nil {
 		return nil, messaging.ErrDeliveryNotFound

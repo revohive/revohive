@@ -1092,30 +1092,6 @@ func (i *Instance) GetSMSDeliveryStatus(messageID string) (*messaging.DeliverySt
 	return svc.GetSMSDeliveryStatus(messageID)
 }
 
-func (i *Instance) SendUSSD(ctx context.Context, cmd string) (*messaging.USSDResult, error) {
-	svc := i.Service()
-	if svc == nil {
-		return nil, ErrNotImplemented
-	}
-	return svc.SendUSSD(ctx, cmd)
-}
-
-func (i *Instance) ContinueUSSD(ctx context.Context, sessionID, input string) (*messaging.USSDResult, error) {
-	svc := i.Service()
-	if svc == nil {
-		return nil, ErrNotImplemented
-	}
-	return svc.ContinueUSSD(ctx, sessionID, input)
-}
-
-func (i *Instance) CancelUSSD(ctx context.Context, sessionID string) error {
-	svc := i.Service()
-	if svc == nil {
-		return ErrNotImplemented
-	}
-	return svc.CancelUSSD(ctx, sessionID)
-}
-
 func (i *Instance) setError(class, message, reason string) {
 	if i == nil {
 		return

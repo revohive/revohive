@@ -446,18 +446,6 @@ func (s *runtimeHostIMSReadyTestService) SendSMSWithOptions(context.Context, str
 	return messaging.SendOutcome{}, ErrNotImplemented
 }
 
-func (s *runtimeHostIMSReadyTestService) SendUSSD(context.Context, string) (*messaging.USSDResult, error) {
-	return nil, ErrNotImplemented
-}
-
-func (s *runtimeHostIMSReadyTestService) ContinueUSSD(context.Context, string, string) (*messaging.USSDResult, error) {
-	return nil, ErrNotImplemented
-}
-
-func (s *runtimeHostIMSReadyTestService) CancelUSSD(context.Context, string) error {
-	return ErrNotImplemented
-}
-
 func (s *runtimeHostIMSReadyTestService) GetSMSDeliveryStatus(string) (*messaging.DeliveryStatus, error) {
 	return nil, messaging.ErrDeliveryNotFound
 }
