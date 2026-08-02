@@ -3,8 +3,10 @@ package upstreamproxy
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -135,6 +137,10 @@ func startProbeServerOn(t *testing.T, network, addr string, handler func(net.Con
 	t.Helper()
 	ln, err := net.Listen(network, addr)
 	if err != nil {
+		if network == "tcp6" && (errors.Is(err, syscall.EADDRNOTAVAIL) ||
+			errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)) {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
 		t.Fatalf("listen failed: %v", err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
