@@ -37,6 +37,14 @@ func TestResolveEffectiveCarrierConfigNormalizesMNCToThreeDigits(t *testing.T) {
 	}
 }
 
+func TestResolveVodafoneDEHasNoBuiltinPreset(t *testing.T) {
+	ClearCarrierOverrides()
+	cfg := ResolveEffectiveCarrierConfig(EffectiveCarrierConfigInput{MCC: "262", MNC: "02"})
+	if cfg.PresetID != "" || cfg.IMSRegisterTemplate.ID != "" {
+		t.Fatalf("Vodafone DE must use the unpreset defaults: %+v", cfg)
+	}
+}
+
 func TestLoadCarrierOverridesMergesWithEmbeddedPreset(t *testing.T) {
 	ClearCarrierOverrides()
 	t.Cleanup(ClearCarrierOverrides)

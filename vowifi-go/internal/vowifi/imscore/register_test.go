@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -261,6 +262,76 @@ func TestBuildREGISTERUsesDefaultBinaryTemplate(t *testing.T) {
 			t.Fatalf("Contact order mismatch: %s", contactValue)
 		}
 		last = idx
+	}
+}
+
+func TestBuildREGISTERUsesUnpresetReferenceTemplate(t *testing.T) {
+	svc := NewService(Config{
+		IMSI: "262022617582708",
+		SIP: SIPMessageConfig{
+			Domain:                    "ims.mnc002.mcc262.3gppnetwork.org",
+			MCC:                       "262",
+			MNC:                       "02",
+			IMEI:                      "867435051081768",
+			DeviceModel:               "iphone15,4",
+			LocalHost:                 "2a00:20:80f5:1::10",
+			LocalPort:                 5060,
+			RemoteAddr:                "[2a01:8f0:400:955::5]:5060",
+			Transport:                 "udp",
+			SupportedHeader:           "path, sec-agree",
+			ContactAccessType:         "wlan1",
+			ContactUserMode:           "uuid",
+			ExpiresSeconds:            600000,
+			RegisterRouteMode:         "omit",
+			IncludePANIAuthenticated:  true,
+			UsePlainDigestPlaceholder: true,
+			SecurityClientFullParams:  true,
+			SecurityClientSPI:         2598682164,
+			SecurityClientSPIs:        4014258191,
+			SecurityClientPort:        50961,
+			SecurityClientPortS:       50366,
+		},
+	})
+
+	req, err := svc.buildREGISTER("", 1)
+	if err != nil {
+		t.Fatalf("buildREGISTER: %v", err)
+	}
+	wire := req.String()
+	for _, want := range []string{
+		"CSeq: 1 REGISTER\r\n",
+		"Expires: 600000\r\n",
+		"Supported: path, sec-agree\r\n",
+		`+g.3gpp.accesstype="wlan1"`,
+		`+sip.instance="<urn:gsma:imei:86743505-108176-8>"`,
+		"Security-Client: ipsec-3gpp; alg=hmac-md5-96; ealg=des-ede3-cbc; spi-c=2598682164; spi-s=4014258191; port-c=50961; port-s=50366",
+		"ipsec-3gpp; alg=hmac-sha-1-96; ealg=null; spi-c=2598682164; spi-s=4014258191; port-c=50961; port-s=50366",
+	} {
+		if !strings.Contains(wire, want) {
+			t.Fatalf("REGISTER missing %q:\n%s", want, wire)
+		}
+	}
+	contact := registerHeaderValueForLog(req, "Contact")
+	if !regexp.MustCompile(`^<sip:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}@\[2a00:20:80f5:1::10\]:50366;transport=udp>`).MatchString(contact) {
+		t.Fatalf("Contact does not use the official UUID/port shape: %s", contact)
+	}
+	auth := registerHeaderValueForLog(req, "Authorization")
+	wantAuth := `Digest uri="sip:ims.mnc002.mcc262.3gppnetwork.org",username="262022617582708@ims.mnc002.mcc262.3gppnetwork.org",response="",realm="ims.mnc002.mcc262.3gppnetwork.org",nonce=""`
+	if auth != wantAuth {
+		t.Fatalf("Authorization=%q want %q", auth, wantAuth)
+	}
+	for _, forbidden := range []string{"Route:", "P-Access-Network-Info:", "algorithm=AKAv1-MD5", "prot=esp", "mod=trans"} {
+		if strings.Contains(wire, forbidden) {
+			t.Fatalf("initial REGISTER unexpectedly contains %q:\n%s", forbidden, wire)
+		}
+	}
+
+	authReq, err := svc.buildREGISTER(`Digest username="subscriber"`, 2)
+	if err != nil {
+		t.Fatalf("buildREGISTER(auth): %v", err)
+	}
+	if got := registerHeaderValueForLog(authReq, "P-Access-Network-Info"); got != "IEEE-802.11;country=DE" {
+		t.Fatalf("authenticated P-Access-Network-Info=%q", got)
 	}
 }
 

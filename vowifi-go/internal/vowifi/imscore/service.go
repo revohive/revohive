@@ -111,14 +111,22 @@ type Service struct {
 	supportedHeader           string
 	allowHeader               string
 	contactAccessType         string
+	contactUserMode           string
+	contactUser               string
 	contactParamOrder         []string
+	expiresSeconds            int
+	registerRouteMode         string
+	includePANIAuthenticated  bool
 	secAgreeMode              string
 	usePlainDigestPlaceholder bool
 	securityClient            []SecurityMechanism
 	securityClientHeader      string
 	securityVerifyHeader      string
+	securityClientFullParams  bool
 	securityClientSPI         uint32
+	securityClientSPIs        uint32
 	securityClientPort        int
+	securityClientPortS       int
 	strictSecurityServer      bool
 	remoteAddr                string
 	ipsec3gppInstaller        IPSec3GPPInstaller
@@ -177,6 +185,10 @@ func NewService(cfg Config) *Service {
 	if len(routeSet) == 0 {
 		routeSet = DefaultRegisterRouteSet(sipCfg.RemoteAddr, sipCfg.Transport)
 	}
+	contactUser := ""
+	if strings.EqualFold(strings.TrimSpace(sipCfg.ContactUserMode), "uuid") {
+		contactUser = newContactUUID()
+	}
 	return &Service{
 		deviceID:                  strings.TrimSpace(cfg.DeviceID),
 		traceID:                   strings.TrimSpace(cfg.TraceID),
@@ -206,12 +218,20 @@ func NewService(cfg Config) *Service {
 		supportedHeader:           strings.TrimSpace(sipCfg.SupportedHeader),
 		allowHeader:               strings.TrimSpace(sipCfg.AllowHeader),
 		contactAccessType:         strings.TrimSpace(sipCfg.ContactAccessType),
+		contactUserMode:           strings.TrimSpace(sipCfg.ContactUserMode),
+		contactUser:               contactUser,
 		contactParamOrder:         append([]string(nil), sipCfg.ContactParamOrder...),
+		expiresSeconds:            sipCfg.ExpiresSeconds,
+		registerRouteMode:         strings.TrimSpace(sipCfg.RegisterRouteMode),
+		includePANIAuthenticated:  sipCfg.IncludePANIAuthenticated,
 		secAgreeMode:              strings.TrimSpace(sipCfg.SecAgreeMode),
 		usePlainDigestPlaceholder: sipCfg.UsePlainDigestPlaceholder,
 		securityClient:            append([]SecurityMechanism(nil), sipCfg.SecurityClientMechanisms...),
+		securityClientFullParams:  sipCfg.SecurityClientFullParams,
 		securityClientSPI:         sipCfg.SecurityClientSPI,
+		securityClientSPIs:        sipCfg.SecurityClientSPIs,
 		securityClientPort:        sipCfg.SecurityClientPort,
+		securityClientPortS:       sipCfg.SecurityClientPortS,
 		strictSecurityServer:      sipCfg.StrictSecurityServerOffer,
 		remoteAddr:                strings.TrimSpace(sipCfg.RemoteAddr),
 		registerRetryInterval:     cfg.RegisterRetryInterval,
@@ -444,4 +464,15 @@ func newMessageID() string {
 		return "sms-" + hex.EncodeToString(b[:])
 	}
 	return fmt.Sprintf("sms-%d", time.Now().UnixNano())
+}
+
+func newContactUUID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%08x-0000-4000-8000-%012x", uint32(time.Now().UnixNano()), uint64(time.Now().UnixNano())&0xffffffffffff)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	raw := hex.EncodeToString(b[:])
+	return raw[:8] + "-" + raw[8:12] + "-" + raw[12:16] + "-" + raw[16:20] + "-" + raw[20:]
 }

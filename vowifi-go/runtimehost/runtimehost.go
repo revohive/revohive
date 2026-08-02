@@ -306,14 +306,30 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 		sipCfg.DeviceModel = prepared.EffectiveCarrier.DeviceModel
 		sipCfg.UserAgent = imscore.ResolveUserAgentForModel(prepared.EffectiveCarrier.DeviceModel)
 		tpl := prepared.EffectiveCarrier.IMSRegisterTemplate
-		sipCfg.ICSIRef = tpl.ICSIRef
-		sipCfg.SupportedHeader = tpl.SupportedHeader
-		sipCfg.AllowHeader = tpl.AllowHeader
-		sipCfg.ContactParamOrder = append([]string(nil), tpl.ContactParamOrder...)
-		sipCfg.SecAgreeMode = tpl.SecAgreeMode
-		sipCfg.StrictSecurityServerOffer = tpl.StrictSecurityServerOffer
-		sipCfg.UsePlainDigestPlaceholder = tpl.UsePlainDigestPlaceholder
-		sipCfg.SecurityClientMechanisms = securityMechanismsForStart(tpl.SecurityClientMechanisms)
+		if strings.TrimSpace(tpl.ID) == "" {
+			applyDefaultIMSRegisterProfile(&sipCfg, imsi)
+		} else {
+			sipCfg.ICSIRef = tpl.ICSIRef
+			sipCfg.SupportedHeader = tpl.SupportedHeader
+			sipCfg.AllowHeader = tpl.AllowHeader
+			sipCfg.ContactAccessType = tpl.ContactAccessType
+			sipCfg.ContactUserMode = tpl.ContactUserMode
+			sipCfg.ContactParamOrder = append([]string(nil), tpl.ContactParamOrder...)
+			sipCfg.ExpiresSeconds = tpl.ExpiresSeconds
+			sipCfg.RegisterRouteMode = tpl.RegisterRouteMode
+			sipCfg.IncludePANIAuthenticated = tpl.IncludePANIAuthenticated
+			sipCfg.SecAgreeMode = tpl.SecAgreeMode
+			sipCfg.StrictSecurityServerOffer = tpl.StrictSecurityServerOffer
+			sipCfg.UsePlainDigestPlaceholder = tpl.UsePlainDigestPlaceholder
+			sipCfg.SecurityClientFullParams = tpl.SecurityClientFullParams
+			sipCfg.SecurityClientMechanisms = securityMechanismsForStart(tpl.SecurityClientMechanisms)
+		}
+	}
+	if prepared == nil {
+		applyDefaultIMSRegisterProfile(&sipCfg, imsi)
+	}
+	if sipCfg.SecurityClientFullParams && sipCfg.LocalPort <= 0 {
+		sipCfg.LocalPort = imscore.GenerateRandomSIPPort()
 	}
 	if localHost := imsLocalHostForStart(session); localHost != "" {
 		sipCfg.LocalHost = localHost
@@ -321,6 +337,10 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 	sipCfg.RemoteAddr = imsPCSCFAddrForStart(session)
 	if sipCfg.Transport == "" {
 		sipCfg.Transport = "udp"
+	}
+	registerRoute := imscore.DefaultRegisterRoute(sipCfg.RemoteAddr, sipCfg.Transport)
+	if strings.EqualFold(strings.TrimSpace(sipCfg.RegisterRouteMode), "omit") {
+		registerRoute = ""
 	}
 	logger := currentLogger()
 	logger.Info("IMS Core 正在启动",
@@ -330,7 +350,7 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 		zap.String("remote", sipCfg.RemoteAddr),
 		zap.String("transport", sipCfg.Transport),
 		zap.String("user_agent", firstNonEmpty(sipCfg.UserAgent, imscore.ResolveUserAgentForModel(sipCfg.DeviceModel))),
-		zap.String("route", imscore.DefaultRegisterRoute(sipCfg.RemoteAddr, sipCfg.Transport)),
+		zap.String("route", registerRoute),
 		zap.String("preset_id", imsPresetIDForLog(prepared)),
 		zap.String("register_template", imsRegisterTemplateForLog(prepared)),
 		zap.String("register_policy", "default"),
@@ -369,6 +389,23 @@ func defaultIMSServiceForStart(req StartRequest, prepared *identity.PreparedSess
 	})
 }
 
+func applyDefaultIMSRegisterProfile(cfg *imscore.SIPMessageConfig, imsi string) {
+	if cfg == nil {
+		return
+	}
+	cfg.SupportedHeader = "path, sec-agree"
+	cfg.ContactAccessType = "wlan1"
+	cfg.ContactUserMode = "uuid"
+	cfg.ExpiresSeconds = 600000
+	cfg.RegisterRouteMode = "omit"
+	cfg.IncludePANIAuthenticated = true
+	cfg.UsePlainDigestPlaceholder = true
+	cfg.SecurityClientFullParams = true
+	if imei := imscore.GenerateStableIMEI(imsi, cfg.IMEI, cfg.DeviceModel); imei != "" {
+		cfg.IMEI = imei
+	}
+}
+
 func defaultSIPTransportForStart(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, session *swu.Session, sipCfg imscore.SIPMessageConfig) imscore.SIPTransport {
 	tx, err := imscore.NewSIPUDPTransport(imscore.SIPUDPTransportConfig{
 		UserAgent:           firstNonEmpty(sipCfg.UserAgent, imscore.ResolveUserAgentForModel(sipCfg.DeviceModel)),
@@ -377,6 +414,8 @@ func defaultSIPTransportForStart(_ StartRequest, _ *identity.PreparedSession, _ 
 		RemoteAddr:          firstNonEmpty(sipCfg.RemoteAddr, imsPCSCFAddrForStart(session)),
 		Timeout:             30 * time.Second,
 		InnerPacketEndpoint: session.InnerPacketEndpoint(),
+		LogSIPPlaintext:     true,
+		SIPPlaintextLogPath: "logs/sipdump.log",
 	})
 	if err != nil {
 		return nil

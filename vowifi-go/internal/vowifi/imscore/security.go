@@ -40,25 +40,15 @@ func (s *Service) securityClientHeaderValue() string {
 	if strings.TrimSpace(s.securityClientHeader) != "" {
 		return s.securityClientHeader
 	}
-	spi := s.securityClientSPI
-	if spi == 0 {
-		spi = randomSecuritySPI()
-		s.securityClientSPI = spi
-	}
-	port := s.securityClientPort
-	if port <= 0 {
-		port = s.localPort
-	}
-	if port <= 0 {
-		port = 5060
-	}
+	s.ensureSecurityClientParameters()
 	parts := make([]string, 0, len(s.securityClient))
 	for i, mech := range s.securityClient {
-		mech.SPIc = spi
-		mech.PortC = port
-		s.securityClient[i].SPIc = spi
-		s.securityClient[i].PortC = port
-		if v := securityClientMechanismHeaderValue(mech); v != "" {
+		mech.SPIc = s.securityClientSPI
+		mech.SPIs = s.securityClientSPIs
+		mech.PortC = s.securityClientPort
+		mech.PortS = s.securityClientPortS
+		s.securityClient[i] = mech
+		if v := securityClientMechanismHeaderValue(mech, s.securityClientFullParams); v != "" {
 			parts = append(parts, v)
 		}
 	}
@@ -66,7 +56,31 @@ func (s *Service) securityClientHeaderValue() string {
 	return s.securityClientHeader
 }
 
-func securityClientMechanismHeaderValue(mech SecurityMechanism) string {
+func (s *Service) ensureSecurityClientParameters() {
+	if s == nil {
+		return
+	}
+	if s.securityClientSPI == 0 {
+		s.securityClientSPI = randomSecuritySPI()
+	}
+	if s.securityClientFullParams && s.securityClientSPIs == 0 {
+		for s.securityClientSPIs == 0 || s.securityClientSPIs == s.securityClientSPI {
+			s.securityClientSPIs = randomSecuritySPI()
+		}
+	}
+	if s.securityClientPort <= 0 {
+		if s.securityClientFullParams {
+			s.securityClientPort = randomSecurityPort(0)
+		} else {
+			s.securityClientPort = registerContactPort(s.localPort)
+		}
+	}
+	if s.securityClientFullParams && s.securityClientPortS <= 0 {
+		s.securityClientPortS = randomSecurityPort(s.securityClientPort)
+	}
+}
+
+func securityClientMechanismHeaderValue(mech SecurityMechanism, fullParams bool) string {
 	var b strings.Builder
 	b.WriteString("ipsec-3gpp")
 	if alg := strings.TrimSpace(mech.Alg); alg != "" && !strings.EqualFold(alg, "null") {
@@ -77,15 +91,19 @@ func securityClientMechanismHeaderValue(mech SecurityMechanism) string {
 		b.WriteString("; ealg=")
 		b.WriteString(ealg)
 	}
-	if prot := strings.TrimSpace(mech.Prot); prot != "" {
+	if prot := strings.TrimSpace(mech.Prot); prot != "" && !fullParams {
 		b.WriteString("; prot=")
 		b.WriteString(prot)
 	}
-	if mode := strings.TrimSpace(mech.Mode); mode != "" && !strings.EqualFold(mode, "trans") {
+	if mode := strings.TrimSpace(mech.Mode); mode != "" && !strings.EqualFold(mode, "trans") && !fullParams {
 		b.WriteString("; mod=")
 		b.WriteString(mode)
 	}
-	b.WriteString(fmt.Sprintf("; spi-c=%d; port-c=%d", mech.SPIc, mech.PortC))
+	if fullParams {
+		b.WriteString(fmt.Sprintf("; spi-c=%d; spi-s=%d; port-c=%d; port-s=%d", mech.SPIc, mech.SPIs, mech.PortC, mech.PortS))
+	} else {
+		b.WriteString(fmt.Sprintf("; spi-c=%d; port-c=%d", mech.SPIc, mech.PortC))
+	}
 	return b.String()
 }
 
@@ -109,4 +127,21 @@ func randomSecuritySPI() uint32 {
 		}
 	}
 	return 1
+}
+
+func randomSecurityPort(exclude int) int {
+	const first, count = 49152, 65535 - 49152 + 1
+	var b [2]byte
+	port := first
+	if _, err := rand.Read(b[:]); err == nil {
+		port += int(binary.BigEndian.Uint16(b[:])) % count
+	}
+	if port == exclude {
+		port = first + (port-first+1)%count
+	}
+	return port
+}
+
+func GenerateRandomSIPPort() int {
+	return randomSecurityPort(0)
 }

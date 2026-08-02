@@ -29,6 +29,11 @@ var defaultRegisterSecurityMechanisms = []SecurityMechanism{
 
 func normalizeRegisterSIPConfig(cfg SIPMessageConfig) SIPMessageConfig {
 	out := cfg
+	if out.ExpiresSeconds <= 0 {
+		out.ExpiresSeconds = 3600
+	}
+	out.ContactUserMode = strings.ToLower(strings.TrimSpace(out.ContactUserMode))
+	out.RegisterRouteMode = strings.ToLower(strings.TrimSpace(out.RegisterRouteMode))
 	out.ICSIRef = registerICSIRefValue(out.ICSIRef)
 	out.ContactAccessType = strings.TrimSpace(out.ContactAccessType)
 	if out.ContactAccessType == "" {

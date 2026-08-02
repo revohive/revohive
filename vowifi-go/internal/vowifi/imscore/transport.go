@@ -21,6 +21,8 @@ type SIPUDPTransportConfig struct {
 	RemoteAddr          string
 	Timeout             time.Duration
 	InnerPacketEndpoint ipsec3gpp.PacketEndpoint
+	LogSIPPlaintext     bool
+	SIPPlaintextLogPath string
 }
 
 type SIPUDPTransport struct {
@@ -32,6 +34,7 @@ type SIPUDPTransport struct {
 	localHost  string
 	localPort  int
 	packetConn *ipsec3gpp.PacketConn
+	sipDump    *sipPlaintextLogger
 
 	inboundMu      sync.RWMutex
 	inboundHandler SIPInboundMESSAGEHandler
@@ -54,8 +57,19 @@ func NewSIPUDPTransport(cfg SIPUDPTransportConfig) (*SIPUDPTransport, error) {
 	if cfg.InnerPacketEndpoint != nil && localPort <= 0 {
 		localPort = 5060
 	}
-	packetConn, err := newSIPIPSec3GPPPacketConn(cfg.InnerPacketEndpoint, localHost, localPort, remoteAddr)
+	var sipDump *sipPlaintextLogger
+	var packetObserver ipsec3gpp.PacketObserver
+	if cfg.LogSIPPlaintext && cfg.InnerPacketEndpoint != nil {
+		var err error
+		sipDump, err = newSIPPlaintextLogger(cfg.SIPPlaintextLogPath)
+		if err != nil {
+			return nil, err
+		}
+		packetObserver = sipDump.observe
+	}
+	packetConn, err := newSIPIPSec3GPPPacketConn(cfg.InnerPacketEndpoint, localHost, localPort, remoteAddr, packetObserver)
 	if err != nil {
+		_ = closeSIPPlaintextLogger(sipDump)
 		return nil, err
 	}
 	ua, err := sipgo.NewUA(
@@ -63,6 +77,7 @@ func NewSIPUDPTransport(cfg SIPUDPTransportConfig) (*SIPUDPTransport, error) {
 		sipgo.WithUserAgentHostname(localHost),
 	)
 	if err != nil {
+		_ = closeSIPPlaintextLogger(sipDump)
 		return nil, err
 	}
 	opts := []sipgo.ClientOption{sipgo.WithClientHostname(localHost), sipgo.WithClientNAT()}
@@ -75,6 +90,7 @@ func NewSIPUDPTransport(cfg SIPUDPTransportConfig) (*SIPUDPTransport, error) {
 	client, err := sipgo.NewClient(ua, opts...)
 	if err != nil {
 		_ = ua.Close()
+		_ = closeSIPPlaintextLogger(sipDump)
 		return nil, err
 	}
 	tx := &SIPUDPTransport{
@@ -85,10 +101,12 @@ func NewSIPUDPTransport(cfg SIPUDPTransportConfig) (*SIPUDPTransport, error) {
 		localHost:  localHost,
 		localPort:  localPort,
 		packetConn: packetConn,
+		sipDump:    sipDump,
 	}
 	server, err := sipgo.NewServer(ua)
 	if err != nil {
 		_ = ua.Close()
+		_ = closeSIPPlaintextLogger(sipDump)
 		return nil, err
 	}
 	tx.server = server
@@ -143,10 +161,14 @@ func (t *SIPUDPTransport) Close() error {
 	if t.client != nil {
 		_ = t.client.Close()
 	}
+	var closeErr error
 	if t.ua != nil {
-		return t.ua.Close()
+		closeErr = t.ua.Close()
 	}
-	return nil
+	if err := closeSIPPlaintextLogger(t.sipDump); closeErr == nil {
+		closeErr = err
+	}
+	return closeErr
 }
 
 func (t *SIPUDPTransport) SetInboundMESSAGEHandler(handler SIPInboundMESSAGEHandler) {
@@ -414,7 +436,7 @@ func normalizeSIPRemoteAddr(raw string) string {
 	return net.JoinHostPort(host, strconv.Itoa(5060))
 }
 
-func newSIPIPSec3GPPPacketConn(endpoint ipsec3gpp.PacketEndpoint, localHost string, localPort int, remoteAddr string) (*ipsec3gpp.PacketConn, error) {
+func newSIPIPSec3GPPPacketConn(endpoint ipsec3gpp.PacketEndpoint, localHost string, localPort int, remoteAddr string, observer ipsec3gpp.PacketObserver) (*ipsec3gpp.PacketConn, error) {
 	if endpoint == nil {
 		return nil, nil
 	}
@@ -432,6 +454,7 @@ func newSIPIPSec3GPPPacketConn(endpoint ipsec3gpp.PacketEndpoint, localHost stri
 		LocalPort:  localPort,
 		RemoteIP:   remoteIP,
 		RemotePort: remotePort,
+		Observer:   observer,
 	})
 }
 

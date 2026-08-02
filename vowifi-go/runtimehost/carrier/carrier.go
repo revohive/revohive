@@ -48,8 +48,13 @@ type IMSRegisterTemplate struct {
 	SupportedHeader             string                       `yaml:"supported_header"`
 	AllowHeader                 string                       `yaml:"allow_header"`
 	ICSIRef                     string                       `yaml:"icsi_ref"`
+	ContactAccessType           string                       `yaml:"contact_access_type"`
+	ContactUserMode             string                       `yaml:"contact_user_mode"`
+	ExpiresSeconds              int                          `yaml:"expires_seconds"`
+	RegisterRouteMode           string                       `yaml:"register_route_mode"`
 	SecAgreeMode                string                       `yaml:"sec_agree_mode"`
 	SecurityClientMechanisms    []IPSec3GPPSecurityMechanism `yaml:"security_client_mechanisms"`
+	SecurityClientFullParams    bool                         `yaml:"security_client_full_params"`
 	ContactParamOrder           []string                     `yaml:"contact_param_order"`
 	IncludePANIAuthenticated    bool                         `yaml:"include_pani_authenticated"`
 	StrictSecurityServerOffer   bool                         `yaml:"strict_security_server_offer"`
@@ -392,11 +397,26 @@ func mergeIMSRegisterTemplate(dst *IMSRegisterTemplate, src IMSRegisterTemplate)
 	if src.ICSIRef != "" {
 		dst.ICSIRef = src.ICSIRef
 	}
+	if src.ContactAccessType != "" {
+		dst.ContactAccessType = src.ContactAccessType
+	}
+	if src.ContactUserMode != "" {
+		dst.ContactUserMode = src.ContactUserMode
+	}
+	if src.ExpiresSeconds != 0 {
+		dst.ExpiresSeconds = src.ExpiresSeconds
+	}
+	if src.RegisterRouteMode != "" {
+		dst.RegisterRouteMode = src.RegisterRouteMode
+	}
 	if src.SecAgreeMode != "" {
 		dst.SecAgreeMode = src.SecAgreeMode
 	}
 	if len(src.SecurityClientMechanisms) > 0 {
 		dst.SecurityClientMechanisms = append([]IPSec3GPPSecurityMechanism(nil), src.SecurityClientMechanisms...)
+	}
+	if src.SecurityClientFullParams {
+		dst.SecurityClientFullParams = true
 	}
 	if len(src.ContactParamOrder) > 0 {
 		dst.ContactParamOrder = append([]string(nil), src.ContactParamOrder...)

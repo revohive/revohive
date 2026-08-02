@@ -138,12 +138,19 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 		EffectiveCarrier: carrier.EffectiveCarrierConfig{
 			DeviceModel: "iphone15,4",
 			IMSRegisterTemplate: carrier.IMSRegisterTemplate{
+				ID:                        "custom",
 				SupportedHeader:           "path",
 				AllowHeader:               "REGISTER, MESSAGE",
 				ICSIRef:                   "urn%3Acustom",
+				ContactAccessType:         "wlan1",
+				ContactUserMode:           "uuid",
+				ExpiresSeconds:            600000,
+				RegisterRouteMode:         "omit",
 				ContactParamOrder:         []string{"audio", "smsip"},
+				IncludePANIAuthenticated:  true,
 				SecAgreeMode:              "off",
 				UsePlainDigestPlaceholder: true,
+				SecurityClientFullParams:  true,
 			},
 		},
 	}
@@ -165,8 +172,67 @@ func TestDefaultIMSServiceForStartPropagatesRegisterTemplate(t *testing.T) {
 	if !got.UsePlainDigestPlaceholder {
 		t.Fatalf("UsePlainDigestPlaceholder not propagated: %#v", got)
 	}
+	if got.ContactAccessType != "wlan1" || got.ContactUserMode != "uuid" || got.ExpiresSeconds != 600000 || got.RegisterRouteMode != "omit" {
+		t.Fatalf("Vodafone register shape not propagated: %#v", got)
+	}
+	if !got.IncludePANIAuthenticated || !got.SecurityClientFullParams {
+		t.Fatalf("Vodafone register phase/security flags not propagated: %#v", got)
+	}
+	if got.LocalPort < 49152 || got.LocalPort > 65535 {
+		t.Fatalf("initial SIP local port = %d", got.LocalPort)
+	}
+	if got.IMEI != "356938031234561" {
+		t.Fatalf("profile IMEI = %q", got.IMEI)
+	}
 	if got.UserAgent != "iOS/18.2.1 iPhone (iPhone15,4)" {
 		t.Fatalf("UserAgent = %q", got.UserAgent)
+	}
+}
+
+func TestDefaultIMSServiceForStartUsesUnpresetRegisterProfile(t *testing.T) {
+	oldFactory := newSIPTransportForStart
+	t.Cleanup(func() { newSIPTransportForStart = oldFactory })
+
+	var got imscore.SIPMessageConfig
+	newSIPTransportForStart = func(_ StartRequest, _ *identity.PreparedSession, _ *swu.Config, _ *swu.Session, sipCfg imscore.SIPMessageConfig) imscore.SIPTransport {
+		got = sipCfg
+		return nil
+	}
+
+	prepared := identity.PreparedSession{
+		Profile: identity.Profile{
+			IMSI: "262022617582708",
+			MCC:  "262",
+			MNC:  "02",
+			IMEI: "867435051081768",
+		},
+		IMSIdentity: identity.IMSIdentity{
+			Domain: "ims.mnc002.mcc262.3gppnetwork.org",
+			IMPI:   "262022617582708@ims.mnc002.mcc262.3gppnetwork.org",
+			IMPU:   "sip:262022617582708@ims.mnc002.mcc262.3gppnetwork.org",
+		},
+	}
+	session := swu.NewSession(&swu.Config{}, zap.NewNop())
+	_ = defaultIMSServiceForStart(StartRequest{
+		DeviceID: "dev-1",
+		Prepared: &prepared,
+	}, &prepared, &swu.Config{}, session)
+
+	if got.SupportedHeader != "path, sec-agree" || got.ContactAccessType != "wlan1" || got.ContactUserMode != "uuid" {
+		t.Fatalf("unpreset REGISTER identity shape = %#v", got)
+	}
+	if got.ExpiresSeconds != 600000 || got.RegisterRouteMode != "omit" {
+		t.Fatalf("unpreset REGISTER transaction shape = %#v", got)
+	}
+	if !got.IncludePANIAuthenticated || !got.UsePlainDigestPlaceholder || !got.SecurityClientFullParams {
+		t.Fatalf("unpreset REGISTER phase/security flags = %#v", got)
+	}
+	wantIMEI := imscore.GenerateStableIMEI("262022617582708", "867435051081768", "")
+	if got.IMEI != wantIMEI || got.IMEI[:8] != "86743505" {
+		t.Fatalf("unpreset stable IMEI = %q want %q", got.IMEI, wantIMEI)
+	}
+	if got.LocalPort < 49152 || got.LocalPort > 65535 {
+		t.Fatalf("unpreset initial SIP local port = %d", got.LocalPort)
 	}
 }
 

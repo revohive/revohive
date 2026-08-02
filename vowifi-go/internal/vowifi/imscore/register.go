@@ -226,12 +226,14 @@ func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request
 	}
 	requestURI := sipkit.SIPURI("", domain)
 	user := s.publicIdentityUser()
+	contactUser := s.registerContactUser()
 	localHost := s.localHost
 	if localHost == "" {
 		localHost = "0.0.0.0"
 	}
-	contact := sipkit.SIPURI(user, localHost)
-	contact.Port = registerContactPort(s.localPort)
+	s.ensureSecurityClientParameters()
+	contact := sipkit.SIPURI(contactUser, localHost)
+	contact.Port = s.registerContactPort()
 	contact.UriParams = registerContactURIParams(s.transport)
 	contactParams := s.registerContactParams()
 	// IMS AKA requires even the initial (unauthenticated) REGISTER to carry an
@@ -239,7 +241,8 @@ func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request
 	// response and nonce, so the S-CSCF can locate the subscriber and issue the
 	// 401 challenge. Without it the network rejects the request with 403 Forbidden.
 	// After the challenge, buildREGISTER is called with the fully computed digest.
-	if authorization == "" {
+	initial := strings.TrimSpace(authorization) == ""
+	if initial {
 		authorization = buildBootstrapAuthorizationAKAv1MD5(
 			requestURI.String(),
 			s.privateIdentityUser(),
@@ -250,7 +253,7 @@ func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request
 	pani := s.pAccessNetworkInfo()
 
 	headers := make([]sipkit.Header, 0, 14)
-	headers = append(headers, sipkit.Header{Name: "Expires", Value: "3600"})
+	headers = append(headers, sipkit.Header{Name: "Expires", Value: strconv.Itoa(s.expiresSeconds)})
 	if s.secAgreeEnabled() {
 		headers = append(headers,
 			sipkit.Header{Name: "Require", Value: "sec-agree"},
@@ -263,13 +266,14 @@ func (s *Service) buildREGISTER(authorization string, cseq uint32) (*sip.Request
 	if s.allowHeader != "" {
 		headers = append(headers, sipkit.Header{Name: "Allow", Value: s.allowHeader})
 	}
-	if pani != "" && !s.usePlainDigestPlaceholder {
+	includePANI := pani != "" && (!s.includePANIAuthenticated || !initial)
+	if includePANI && !s.usePlainDigestPlaceholder {
 		headers = append(headers, sipkit.Header{Name: "P-Access-Network-Info", Value: pani})
 	}
 	if authorization != "" {
 		headers = append(headers, sipkit.Header{Name: "Authorization", Value: authorization})
 	}
-	if pani != "" && s.usePlainDigestPlaceholder {
+	if includePANI && s.usePlainDigestPlaceholder {
 		headers = append(headers, sipkit.Header{Name: "P-Access-Network-Info", Value: pani})
 	}
 	if userAgent := strings.TrimSpace(s.userAgent); userAgent != "" {
@@ -346,6 +350,29 @@ func registerContactPort(port int) int {
 	return 5060
 }
 
+func (s *Service) registerContactPort() int {
+	if s != nil && s.securityClientFullParams {
+		s.ensureSecurityClientParameters()
+		if s.securityClientPortS > 0 {
+			return s.securityClientPortS
+		}
+	}
+	if s == nil {
+		return 5060
+	}
+	return registerContactPort(s.localPort)
+}
+
+func (s *Service) registerContactUser() string {
+	if s == nil {
+		return "anonymous"
+	}
+	if strings.EqualFold(strings.TrimSpace(s.contactUserMode), "uuid") && strings.TrimSpace(s.contactUser) != "" {
+		return strings.TrimSpace(s.contactUser)
+	}
+	return s.publicIdentityUser()
+}
+
 func registerContactURIParams(transport string) sip.HeaderParams {
 	params := sip.NewParams()
 	tp := strings.ToLower(strings.TrimSpace(transport))
@@ -368,6 +395,9 @@ func (s *Service) registerContactAccessType() string {
 
 func (s *Service) registerRouteHeaderValue() string {
 	if s == nil {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(s.registerRouteMode), "omit") {
 		return ""
 	}
 	for _, route := range s.routeSet {

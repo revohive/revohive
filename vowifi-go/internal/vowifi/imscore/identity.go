@@ -2,6 +2,7 @@ package imscore
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"strings"
 )
 
@@ -33,6 +34,37 @@ func GenerateRandomIMEIForModel(model string) string {
 		tac = fallbackIMEITAC
 	}
 	base := tac + randomDigitsN(6)
+	return base + imeiLuhnCheckDigit(base)
+}
+
+func GenerateStableIMEI(seed, sourceIMEI, model string) string {
+	tac := ""
+	if digits := onlyDigits(sourceIMEI); len(digits) == 14 || len(digits) == 15 {
+		tac = digits[:8]
+	}
+	canonical := normalizeModelName(model)
+	if tac == "" {
+		_, resolvedTAC, ok := resolveKnownModelTAC(model)
+		if ok {
+			tac = resolvedTAC
+		}
+	}
+	if tac == "" {
+		tac = fallbackIMEITAC
+	}
+	seed = strings.TrimSpace(seed)
+	if seed == "" {
+		seed = onlyDigits(sourceIMEI)
+	}
+	if seed == "" {
+		seed = canonical
+	}
+	digest := sha256.Sum256([]byte(seed + "|" + canonical + "|" + tac))
+	serial := make([]byte, 6)
+	for i := range serial {
+		serial[i] = '0' + digest[i]%10
+	}
+	base := tac + string(serial)
 	return base + imeiLuhnCheckDigit(base)
 }
 

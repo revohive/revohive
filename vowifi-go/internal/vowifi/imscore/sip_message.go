@@ -30,13 +30,20 @@ type SIPMessageConfig struct {
 	SupportedHeader           string
 	AllowHeader               string
 	ContactAccessType         string
+	ContactUserMode           string
 	ContactParamOrder         []string
+	ExpiresSeconds            int
+	RegisterRouteMode         string
+	IncludePANIAuthenticated  bool
 	SecAgreeMode              string
 	StrictSecurityServerOffer bool
 	UsePlainDigestPlaceholder bool
 	SecurityClientMechanisms  []SecurityMechanism
+	SecurityClientFullParams  bool
 	SecurityClientSPI         uint32
+	SecurityClientSPIs        uint32
 	SecurityClientPort        int
+	SecurityClientPortS       int
 }
 
 func (s *Service) buildOutboundMESSAGE(msg OutboundSMSMessage) (*sip.Request, error) {

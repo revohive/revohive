@@ -21,6 +21,17 @@ type PacketEndpoint interface {
 	ReadPacket(context.Context) ([]byte, error)
 }
 
+type PacketObservation struct {
+	Direction   string
+	Network     string
+	Source      string
+	Destination string
+	Payload     []byte
+	Timestamp   time.Time
+}
+
+type PacketObserver func(PacketObservation)
+
 type PacketConnConfig struct {
 	Endpoint   PacketEndpoint
 	LocalIP    net.IP
@@ -28,6 +39,7 @@ type PacketConnConfig struct {
 	RemoteIP   net.IP
 	RemotePort int
 	Transport  *Transport
+	Observer   PacketObserver
 }
 
 type PacketConn struct {
@@ -40,6 +52,7 @@ type PacketConn struct {
 
 	transformMu sync.RWMutex
 	transform   *Transport
+	observer    PacketObserver
 
 	reassemblyMu sync.Mutex
 	reassembly   map[ipv4FragmentKey]*ipv4FragmentSet
@@ -81,6 +94,7 @@ func NewPacketConn(cfg PacketConnConfig) (*PacketConn, error) {
 		ctx:       ctx,
 		cancel:    cancel,
 		transform: cfg.Transport,
+		observer:  cfg.Observer,
 	}, nil
 }
 
@@ -131,6 +145,7 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		if !ok || !udpAddrMatches(dst, c.local) || !udpAddrMatches(src, c.remote) {
 			continue
 		}
+		c.observePacket("INBOUND", src, dst, payload)
 		n := copy(b, payload)
 		return n, src, nil
 	}
@@ -169,7 +184,35 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 			return 0, err
 		}
 	}
+	c.observePacket("OUTBOUND", c.local, remote, b)
 	return len(b), nil
+}
+
+func (c *PacketConn) observePacket(direction string, source, destination *net.UDPAddr, payload []byte) {
+	if c == nil || c.observer == nil {
+		return
+	}
+	observation := PacketObservation{
+		Direction:   direction,
+		Network:     "UDP",
+		Source:      udpAddrString(source),
+		Destination: udpAddrString(destination),
+		Payload:     cloneBytes(payload),
+		Timestamp:   time.Now().UTC(),
+	}
+	// Diagnostics must never interrupt SIP delivery, even if an injected
+	// observer is faulty.
+	func() {
+		defer func() { _ = recover() }()
+		c.observer(observation)
+	}()
+}
+
+func udpAddrString(addr *net.UDPAddr) string {
+	if addr == nil {
+		return ""
+	}
+	return addr.String()
 }
 
 func (c *PacketConn) Close() error {
