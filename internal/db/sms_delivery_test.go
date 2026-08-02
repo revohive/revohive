@@ -148,6 +148,43 @@ END`).Error; err != nil {
 	}
 }
 
+func TestUnknownSMSDeliveryCanConvergeFromLateReport(t *testing.T) {
+	if err := Init(filepath.Join(t.TempDir(), "sms_delivery_unknown.db")); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	now := time.Now()
+	if err := CreateSMSDelivery(
+		SMSDelivery{MessageID: "msg-unknown", IMSI: "imsi-1", DeviceID: "dev-1", Peer: "+10086", Content: "hello", CreatedAt: now},
+		[]SMSDeliveryPart{{PartNo: 1, CallID: "call-1", RPMR: 1, SentAt: now}},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplySMSDeliveryPartReport(SMSDeliveryPartReport{
+		MessageID: "msg-unknown", PartNo: 1, RPMR: 1, State: SMSDeliveryPartStateUnknown, ErrorText: "transaction timeout", At: now.Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	status, err := GetSMSDeliveryStatus("msg-unknown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.State != SMSDeliveryStateUnknown || status.Acks != 0 || status.LastError != "transaction timeout" || status.Parts[0].State != SMSDeliveryPartStateUnknown {
+		t.Fatalf("unknown status=%+v parts=%+v", status, status.Parts)
+	}
+	if _, err := ApplySMSDeliveryPartReport(SMSDeliveryPartReport{
+		InReplyTo: "call-1", DeviceID: "dev-1", RPMR: 1, State: SMSDeliveryPartStateAcked, SIPCode: 200, At: now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	status, err = GetSMSDeliveryStatus("msg-unknown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.State != SMSDeliveryStateAcked || status.Acks != 1 || status.LastError != "" || status.Parts[0].State != SMSDeliveryPartStateAcked {
+		t.Fatalf("converged status=%+v parts=%+v", status, status.Parts)
+	}
+}
+
 func TestInitMigratesLegacySMSDeliveryPartIndex(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	dialector, err := openSQLiteDialector("modernc", path)

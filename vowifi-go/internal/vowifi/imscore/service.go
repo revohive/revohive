@@ -27,7 +27,23 @@ var (
 	ErrNoAKAProvider       = errors.New("IMS AKA provider unavailable")
 	ErrSMSCUnavailable     = errors.New("SMSC is not configured")
 	ErrSubmitReportTimeout = errors.New("submit-report timeout")
+	ErrSIPRequestNotSent   = errors.New("IMS SIP request was not sent")
+	ErrSMSSubmitUnknown    = errors.New("IMS SMS submit outcome is unknown")
 )
+
+func sipRequestNotSent(err error) error {
+	if err == nil {
+		return ErrSIPRequestNotSent
+	}
+	return fmt.Errorf("%w: %w", ErrSIPRequestNotSent, err)
+}
+
+func smsSubmitUnknown(err error) error {
+	if err == nil {
+		return ErrSMSSubmitUnknown
+	}
+	return fmt.Errorf("%w: %w", ErrSMSSubmitUnknown, err)
+}
 
 type SMSTransport interface {
 	SendSMSRPData(context.Context, OutboundSMSMessage) (SMSPartResult, error)
@@ -446,6 +462,35 @@ func (s *Service) SendSMSWithOptions(ctx context.Context, to, text string, opts 
 		}
 		result, err := tx.SendSMSRPData(ctx, msg)
 		if err != nil {
+			if errors.Is(err, ErrSMSSubmitUnknown) {
+				if usingSIPTransport {
+					s.maybeNotifySMSReady(ctx)
+					report, reportErr := s.waitPendingSMSReport(ctx, pending)
+					if reportErr == nil {
+						switch report.State {
+						case "acked":
+							acked++
+							if report.StoreError != "" {
+								outcome.DeliveryState = smsDeliveryState(acked, len(messages))
+								return outcome, errors.New(report.StoreError)
+							}
+							continue
+						case "failed":
+							reportErr := errors.New(strings.TrimSpace(report.ErrorText))
+							if strings.TrimSpace(report.ErrorText) == "" {
+								reportErr = errors.New(formatRPError(report.RPCause))
+							}
+							outcome.DeliveryState = "failed"
+							if report.StoreError != "" {
+								reportErr = errors.Join(reportErr, errors.New(report.StoreError))
+							}
+							return outcome, reportErr
+						}
+					}
+				}
+				s.unregisterPendingSMSReport(pending)
+				return s.markSMSDeliveryPartUnknown(outcome, msg, result, err)
+			}
 			s.unregisterPendingSMSReport(pending)
 			return s.failSMSDeliveryPart(outcome, msg, result, "failed", 0, err)
 		}
@@ -545,6 +590,20 @@ func (s *Service) failSMSDeliveryPart(outcome messaging.SendOutcome, msg Outboun
 		sendErr = errors.Join(sendErr, storeErr)
 	}
 	return outcome, sendErr
+}
+
+func (s *Service) markSMSDeliveryPartUnknown(outcome messaging.SendOutcome, msg OutboundSMSMessage, result SMSPartResult, submitErr error) (messaging.SendOutcome, error) {
+	outcome.DeliveryState = "unknown"
+	errText := ErrSMSSubmitUnknown.Error()
+	if submitErr != nil {
+		errText = submitErr.Error()
+	} else {
+		submitErr = ErrSMSSubmitUnknown
+	}
+	if storeErr := s.applySMSDeliveryPartReport(msg, result, "unknown", 0, errText); storeErr != nil {
+		submitErr = errors.Join(submitErr, storeErr)
+	}
+	return outcome, submitErr
 }
 
 func (s *Service) applySMSDeliveryPartReport(msg OutboundSMSMessage, result SMSPartResult, state string, rpCause int, errText string) error {

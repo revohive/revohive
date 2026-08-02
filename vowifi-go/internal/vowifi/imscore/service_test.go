@@ -93,6 +93,8 @@ func (f *fakeDeliveryStore) ApplySMSDeliveryPartReport(report messaging.Delivery
 
 func (f *fakeDeliveryStore) recompute() {
 	acked := 0
+	hasUnknown := false
+	unknownError := ""
 	for _, p := range f.parts {
 		if p.State == "failed" || p.State == "timeout" {
 			f.state = "failed"
@@ -102,8 +104,15 @@ func (f *fakeDeliveryStore) recompute() {
 		if p.State == "acked" {
 			acked++
 		}
+		if p.State == "unknown" {
+			hasUnknown = true
+			unknownError = p.ErrorText
+		}
 	}
-	if len(f.parts) > 0 && acked == len(f.parts) {
+	if hasUnknown {
+		f.state = "unknown"
+		f.lastError = unknownError
+	} else if len(f.parts) > 0 && acked == len(f.parts) {
 		f.state = "acked"
 	} else if acked > 0 {
 		f.state = "partial_ack"
@@ -495,6 +504,112 @@ func TestServiceSendSMSWithSIPTransportTimesOutWaitingForSubmitReport(t *testing
 	}
 	if len(dispatch.events) != 1 || dispatch.events[0].Type() != eventhost.EventTypeSMSReady {
 		t.Fatalf("events=%+v", dispatch.events)
+	}
+}
+
+func TestServiceSendSMSMarksTransactionErrorUnknownWithoutBlindRetry(t *testing.T) {
+	store := &fakeDeliveryStore{}
+	tx := &smsSIPTransport{handler: func(*sip.Request) (*sip.Response, error) {
+		return nil, context.DeadlineExceeded
+	}}
+	svc := NewService(Config{
+		DeviceID:            "dev-1",
+		IMSI:                "001010123456789",
+		SMSC:                "+15550009999",
+		DeliveryStore:       store,
+		SIPTransport:        tx,
+		SubmitReportTimeout: 5 * time.Millisecond,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+		NewMessageID: func() string { return "msg-submit-unknown" },
+	})
+	svc.registered.Store(true)
+
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if !errors.Is(err, ErrSMSSubmitUnknown) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+	if out.MessageID != "msg-submit-unknown" || out.PartsTotal != 1 || out.DeliveryState != "unknown" {
+		t.Fatalf("outcome=%+v", out)
+	}
+	if len(tx.requests) != 1 {
+		t.Fatalf("MESSAGE attempts=%d want 1", len(tx.requests))
+	}
+	if store.state != "unknown" || len(store.parts) != 1 || store.parts[0].State != "unknown" {
+		t.Fatalf("store state=%q parts=%+v", store.state, store.parts)
+	}
+}
+
+func TestServiceSendSMSCanResolveUnknownTransactionFromIndependentRPACK(t *testing.T) {
+	store := &fakeDeliveryStore{}
+	var svc *Service
+	tx := &smsSIPTransport{handler: func(req *sip.Request) (*sip.Response, error) {
+		class := smscodec.ClassifyRPDU(req.Body())
+		callID := firstHeaderValue(req, "Call-ID")
+		go func() {
+			report := inboundSMSRequestForTest([]byte{smscodec.RPMessageTypeAckMT, class.MessageRef}, "rp-ack-after-tx-error")
+			report.AppendHeader(sip.NewHeader("In-Reply-To", callID))
+			_, _ = svc.HandleInboundMESSAGE(context.Background(), report)
+		}()
+		return nil, context.DeadlineExceeded
+	}}
+	svc = NewService(Config{
+		DeviceID:            "dev-1",
+		IMSI:                "001010123456789",
+		SMSC:                "+15550009999",
+		DeliveryStore:       store,
+		SIPTransport:        tx,
+		SubmitReportTimeout: time.Second,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+		NewMessageID: func() string { return "msg-submit-late-ack" },
+	})
+	svc.registered.Store(true)
+
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if err != nil {
+		t.Fatalf("SendSMSWithOptions: %v", err)
+	}
+	if out.MessageID != "msg-submit-late-ack" || out.DeliveryState != "acked" {
+		t.Fatalf("outcome=%+v", out)
+	}
+	if len(tx.requests) != 1 || store.state != "acked" || len(store.parts) != 1 || store.parts[0].State != "acked" {
+		t.Fatalf("requests=%d store state=%q parts=%+v", len(tx.requests), store.state, store.parts)
+	}
+}
+
+func TestServiceSendSMSMarksPreflightNotSentFailureDefinitive(t *testing.T) {
+	store := &fakeDeliveryStore{}
+	tx := &smsSIPTransport{handler: func(*sip.Request) (*sip.Response, error) {
+		return nil, sipRequestNotSent(errors.New("protected flow unavailable"))
+	}}
+	svc := NewService(Config{
+		DeviceID:      "dev-1",
+		IMSI:          "001010123456789",
+		SMSC:          "+15550009999",
+		DeliveryStore: store,
+		SIPTransport:  tx,
+		SIP: SIPMessageConfig{
+			Domain:    "ims.example",
+			LocalHost: "192.0.2.10",
+		},
+		NewMessageID: func() string { return "msg-submit-not-sent" },
+	})
+	svc.registered.Store(true)
+
+	out, err := svc.SendSMSWithOptions(context.Background(), "+12345", "hello", messaging.SendOptions{})
+	if !errors.Is(err, ErrSIPRequestNotSent) || errors.Is(err, ErrSMSSubmitUnknown) {
+		t.Fatalf("err=%v", err)
+	}
+	if out.MessageID != "msg-submit-not-sent" || out.DeliveryState != "failed" {
+		t.Fatalf("outcome=%+v", out)
+	}
+	if len(tx.requests) != 1 || store.state != "failed" || store.parts[0].State != "failed" {
+		t.Fatalf("requests=%d store state=%q parts=%+v", len(tx.requests), store.state, store.parts)
 	}
 }
 

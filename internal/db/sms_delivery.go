@@ -13,6 +13,7 @@ const (
 	SMSDeliveryStatePartialAck = "partial_ack"
 	SMSDeliveryStateAcked      = "acked"
 	SMSDeliveryStateFailed     = "failed"
+	SMSDeliveryStateUnknown    = "unknown"
 )
 
 const (
@@ -20,6 +21,7 @@ const (
 	SMSDeliveryPartStateAcked   = "acked"
 	SMSDeliveryPartStateFailed  = "failed"
 	SMSDeliveryPartStateTimeout = "timeout"
+	SMSDeliveryPartStateUnknown = "unknown"
 )
 
 // SMSDelivery 记录一条上行短信(message 级别)的发送追踪状态。
@@ -166,7 +168,7 @@ func ApplySMSDeliveryPartReport(report SMSDeliveryPartReport) (SMSDeliveryPart, 
 		state = SMSDeliveryPartStateFailed
 	}
 	switch state {
-	case SMSDeliveryPartStatePending, SMSDeliveryPartStateAcked, SMSDeliveryPartStateFailed, SMSDeliveryPartStateTimeout:
+	case SMSDeliveryPartStatePending, SMSDeliveryPartStateAcked, SMSDeliveryPartStateFailed, SMSDeliveryPartStateTimeout, SMSDeliveryPartStateUnknown:
 	default:
 		return SMSDeliveryPart{}, errors.New("SMS delivery part state 非法")
 	}
@@ -220,7 +222,7 @@ func ApplySMSDeliveryPartReport(report SMSDeliveryPartReport) (SMSDeliveryPart, 
 			cutoff := at.Add(-120 * time.Second)
 			part, findErr = findLatest(baseQuery().
 				Where("sms_delivery_part.rp_mr = ? AND sms_delivery_part.created_at >= ?", report.RPMR, cutoff).
-				Where("sms_delivery_part.state IN ?", []string{SMSDeliveryPartStatePending, SMSDeliveryPartStateAcked, SMSDeliveryPartStateFailed, SMSDeliveryPartStateTimeout}))
+				Where("sms_delivery_part.state IN ?", []string{SMSDeliveryPartStatePending, SMSDeliveryPartStateAcked, SMSDeliveryPartStateFailed, SMSDeliveryPartStateTimeout, SMSDeliveryPartStateUnknown}))
 			if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
 				return findErr
 			}
@@ -279,14 +281,28 @@ func recomputeSMSDelivery(tx *gorm.DB, messageID string, at time.Time) error {
 		state = SMSDeliveryStateFailed
 		lastError = strings.TrimSpace(failedPart.ErrorText)
 	} else if errors.Is(failErr, gorm.ErrRecordNotFound) {
+		var unknownPart SMSDeliveryPart
+		unknownErr := tx.Model(&SMSDeliveryPart{}).
+			Where("message_id = ? AND state = ?", messageID, SMSDeliveryPartStateUnknown).
+			Order("updated_at desc").
+			First(&unknownPart).Error
+		hasUnknown := unknownErr == nil
+		if hasUnknown {
+			state = SMSDeliveryStateUnknown
+			lastError = strings.TrimSpace(unknownPart.ErrorText)
+		} else if !errors.Is(unknownErr, gorm.ErrRecordNotFound) {
+			return unknownErr
+		}
 		expected := int64(delivery.PartsTotal)
 		if storedParts > expected {
 			expected = storedParts
 		}
-		if expected > 0 && acked == expected {
-			state = SMSDeliveryStateAcked
-		} else if acked > 0 {
-			state = SMSDeliveryStatePartialAck
+		if !hasUnknown {
+			if expected > 0 && acked == expected {
+				state = SMSDeliveryStateAcked
+			} else if acked > 0 {
+				state = SMSDeliveryStatePartialAck
+			}
 		}
 	} else {
 		return failErr

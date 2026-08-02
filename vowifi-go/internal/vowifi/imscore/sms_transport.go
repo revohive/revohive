@@ -25,6 +25,9 @@ func (t sipSMSTransport) SendSMSRPData(ctx context.Context, msg OutboundSMSMessa
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return SMSPartResult{}, sipRequestNotSent(err)
+	}
 	req := msg.SIPRequest
 	if req == nil {
 		var err error
@@ -37,10 +40,13 @@ func (t sipSMSTransport) SendSMSRPData(ctx context.Context, msg OutboundSMSMessa
 	defer cancel()
 	res, err := t.svc.sipTx.Do(txCtx, req)
 	if err != nil {
-		return SMSPartResult{}, err
+		if errors.Is(err, ErrSIPRequestNotSent) {
+			return SMSPartResult{}, err
+		}
+		return SMSPartResult{}, smsSubmitUnknown(err)
 	}
 	if res == nil {
-		return SMSPartResult{}, errors.New("IMS MESSAGE empty response")
+		return SMSPartResult{}, smsSubmitUnknown(errors.New("IMS MESSAGE empty response"))
 	}
 	out := SMSPartResult{
 		CallID:  responseCallID(res, msg.CallID),

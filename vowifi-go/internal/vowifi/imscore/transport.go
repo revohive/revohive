@@ -209,7 +209,7 @@ func NewSIPNetworkTransport(cfg SIPNetworkTransportConfig) (*SIPNetworkTransport
 
 func (t *SIPNetworkTransport) Do(ctx context.Context, req *sip.Request) (*sip.Response, error) {
 	if t == nil || req == nil {
-		return nil, ErrNoSIPTransport
+		return nil, sipRequestNotSent(ErrNoSIPTransport)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -226,17 +226,17 @@ func (t *SIPNetworkTransport) Do(ctx context.Context, req *sip.Request) (*sip.Re
 	installed := t.installed
 	t.mu.RUnlock()
 	if closed {
-		return nil, net.ErrClosed
+		return nil, sipRequestNotSent(net.ErrClosed)
 	}
 	if !started {
-		return nil, errors.New("IMS SIP network transport is not started")
+		return nil, sipRequestNotSent(errors.New("IMS SIP network transport is not started"))
 	}
 	if !strings.EqualFold(req.Transport(), network) {
-		return nil, fmt.Errorf("IMS SIP request transport %q does not match active %s path", req.Transport(), network)
+		return nil, sipRequestNotSent(fmt.Errorf("IMS SIP request transport %q does not match active %s path", req.Transport(), network))
 	}
 	if installed && strings.EqualFold(network, "tcp") {
 		if err := t.ensureProtectedClientFlow(ctx); err != nil {
-			return nil, fmt.Errorf("IMS protected SIP client flow unavailable: %w", err)
+			return nil, sipRequestNotSent(fmt.Errorf("IMS protected SIP client flow unavailable: %w", err))
 		}
 	}
 	t.mu.RLock()
@@ -245,7 +245,10 @@ func (t *SIPNetworkTransport) Do(ctx context.Context, req *sip.Request) (*sip.Re
 	closed = t.closed
 	t.mu.RUnlock()
 	if closed || client == nil {
-		return nil, net.ErrClosed
+		return nil, sipRequestNotSent(net.ErrClosed)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, sipRequestNotSent(err)
 	}
 	req.SetDestination(remoteAddr)
 	return client.Do(ctx, req)

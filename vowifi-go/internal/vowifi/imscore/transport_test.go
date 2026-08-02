@@ -171,6 +171,14 @@ func TestSingleConnListenerSignalsReadyAfterConnectionRegistration(t *testing.T)
 	}
 }
 
+func TestSIPNetworkTransportClassifiesPreflightFailureAsNotSent(t *testing.T) {
+	tx := &SIPNetworkTransport{}
+	req := sip.NewRequest(sip.MESSAGE, sip.Uri{Scheme: "sip", Host: "ims.example"})
+	if _, err := tx.Do(context.Background(), req); !errors.Is(err, ErrSIPRequestNotSent) {
+		t.Fatalf("Do error=%v want ErrSIPRequestNotSent", err)
+	}
+}
+
 func TestInboundListenerFailurePublishesHealthFailure(t *testing.T) {
 	tx := &SIPNetworkTransport{
 		logger:                zap.NewNop(),
