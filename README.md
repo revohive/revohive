@@ -3,6 +3,7 @@
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm--Noncommercial--1.0.0-blue.svg)](https://polyformproject.org/licenses/noncommercial/1.0.0)
 [![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](apps/vohive/go.mod)
 [![Vue 3](https://img.shields.io/badge/Vue-3-42b883?logo=vue.js)](apps/web/package.json)
+[![CI](https://github.com/revohive/revohive/actions/workflows/ci.yml/badge.svg)](https://github.com/revohive/revohive/actions/workflows/ci.yml)
 
 > [!CAUTION]
 > 本项目为原VoHive项目的延续，原项目已删库。本项目部分使用了逆向工程重建了vowifi-go模块，但尚未也不承诺完全还原原版功能。本项目仅供个人自用，因违规使用造成的一切法律责任由使用者自行承担，与本项目作者及贡献者无关。
@@ -47,7 +48,7 @@ ReVoHive 把模组热插拔管理、SOCKS5/HTTP 代理编排、短信收发、Vo
 - **Backend**:Go 1.26+(Gin、GORM、Viper、euicc-go)
 - **Frontend**:Vue 3 + Vite + TailwindCSS + Element Plus
 - **Database**:SQLite(`vohive.db`)
-- **CI/CD**:GitHub Actions 自动化多架构 Docker 镜像构建与发布
+- **CI/CD**:GitHub Actions 自动测试、nightly 构建、正式二进制与多架构容器发布
 
 ## Monorepo 结构
 
@@ -85,6 +86,15 @@ make build-no-frontend
 # 构建容器镜像
 docker compose build
 ```
+
+## 发布通道
+
+- 每个 `main` 提交通过 CI 后都会生成保留 7 天的 `amd64`、`arm64`、`armv7` nightly artifacts。
+- 每天香港时间 02:00 检查 `main`；仅当最新提交尚未发布时，创建带校验和的 GitHub prerelease。也可以从 Actions 手动触发。
+- `v*` tag 是唯一的正式发布入口，会创建 GitHub Release 并推送 `ghcr.io/revohive/revohive` 多架构容器。
+- 稳定版和 nightly 使用各自的 GitHub Release 通道，程序会根据自身版本自动选择对应通道检查更新。
+
+容器部署方式见 [CONTAINER.md](CONTAINER.md)。
 
 ## 免责声明
 

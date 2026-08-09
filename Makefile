@@ -20,7 +20,7 @@ AMD64_OUT = $(abspath $(DIST_DIR)/$(BINARY_NAME)_$(VERSION_TAG)_linux_amd64)
 ARM64_OUT = $(abspath $(DIST_DIR)/$(BINARY_NAME)_$(VERSION_TAG)_linux_arm64)
 ARMV7_OUT = $(abspath $(DIST_DIR)/$(BINARY_NAME)_$(VERSION_TAG)_linux_armv7)
 
-.PHONY: all workspace test test-go test-web build build-amd64 build-arm64 build-armv7 build-all \
+.PHONY: all workspace test check-go vet-go test-go test-web build build-amd64 build-arm64 build-armv7 build-all \
 	build-no-frontend build-no-frontend-amd64 build-no-frontend-arm64 build-no-frontend-armv7 frontend-dist clean
 
 all: build-all
@@ -29,6 +29,14 @@ workspace:
 	go work sync
 
 test: test-go test-web
+
+check-go: vet-go test-go
+
+vet-go:
+	@set -e; for module in $(GO_MODULES); do \
+		echo "==> go vet ./... ($$module)"; \
+		(cd $$module && go vet ./...); \
+	done
 
 test-go:
 	@set -e; for module in $(GO_MODULES); do \

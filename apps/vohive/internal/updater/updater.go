@@ -17,15 +17,24 @@ import (
 )
 
 const (
-	repoOwner = "iniwex5"
-	repoName  = "vohive-release"
+	releaseAPIBaseURL      = "https://api.github.com/repos/revohive/revohive"
+	releaseMetadataTimeout = 15 * time.Second
+	updateDownloadTimeout  = 2 * time.Minute
+)
+
+type releaseChannel string
+
+const (
+	stableChannel  releaseChannel = "stable"
+	nightlyChannel releaseChannel = "nightly"
 )
 
 type Release struct {
-	TagName string  `json:"tag_name"`
-	Name    string  `json:"name"`
-	Body    string  `json:"body"`
-	Assets  []Asset `json:"assets"`
+	TagName    string  `json:"tag_name"`
+	Name       string  `json:"name"`
+	Body       string  `json:"body"`
+	Prerelease bool    `json:"prerelease"`
+	Assets     []Asset `json:"assets"`
 }
 
 type Asset struct {
@@ -41,141 +50,161 @@ type UpdateInfo struct {
 	IsDocker    bool   `json:"is_docker"`
 }
 
-// CheckUpdate 检查是否有新版本
+// CheckUpdate checks the release channel matching the current build.
 func CheckUpdate() (*UpdateInfo, error) {
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", repoOwner, repoName)
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
+	channel := releaseChannelForVersion(global.Version)
+	release, err := fetchRelease(
+		&http.Client{Timeout: releaseMetadataTimeout},
+		releaseAPIBaseURL,
+		channel,
+	)
 	if err != nil {
-		return nil, fmt.Errorf("create request failed: %w", err)
-	}
-	req.Header.Set("Accept", "application/vnd.github.v3+json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request github api failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github api returned status: %d", resp.StatusCode)
+		return nil, err
 	}
 
-	var release Release
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return nil, fmt.Errorf("decode response failed: %w", err)
-	}
-
-	currentVersion := global.Version
-	if !strings.HasPrefix(currentVersion, "v") {
-		currentVersion = "v" + currentVersion
-	}
-	latestVersion := release.TagName
-	if !strings.HasPrefix(latestVersion, "v") {
-		latestVersion = "v" + latestVersion
-	}
-
-	// 使用 semver 比较版本
-	hasUpdate := false
-	if semver.IsValid(currentVersion) && semver.IsValid(latestVersion) {
-		if semver.Compare(currentVersion, latestVersion) < 0 {
-			hasUpdate = true
-		}
-	} else {
-		// 如果本地或线上不是标准 semver (比如 unknown, dev 等)，可以尝试直接不等即提示更新
-		if currentVersion != latestVersion {
-			hasUpdate = true
-		}
-	}
-
-	isDocker := false
-	if _, err := os.Stat("/.dockerenv"); err == nil {
-		isDocker = true
-	}
+	currentVersion := normalizeVersion(global.Version, channel)
+	latestVersion := normalizeVersion(release.TagName, channel)
 
 	return &UpdateInfo{
-		HasUpdate:   hasUpdate,
+		HasUpdate:   hasNewerRelease(currentVersion, latestVersion, channel),
 		CurrentVer:  currentVersion,
 		LatestVer:   latestVersion,
 		ReleaseNote: release.Body,
-		IsDocker:    isDocker,
+		IsDocker:    isDockerEnvironment(),
 	}, nil
 }
 
-// ApplyUpdate 获取最新 release 并下载对应架构的二进制进行自我替换
+// ApplyUpdate downloads the newest binary from the current build's release
+// channel and atomically replaces the running executable.
 func ApplyUpdate() error {
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", repoOwner, repoName)
-	client := &http.Client{Timeout: 15 * time.Second}
-
-	resp, err := client.Get(apiURL)
+	channel := releaseChannelForVersion(global.Version)
+	client := &http.Client{Timeout: releaseMetadataTimeout}
+	release, err := fetchRelease(client, releaseAPIBaseURL, channel)
 	if err != nil {
-		return fmt.Errorf("failed to fetch release info: %w", err)
-	}
-	defer resp.Body.Close()
-
-	var release Release
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return fmt.Errorf("failed to decode release info: %w", err)
+		return err
 	}
 
-	// 拼接对应的 asset name。例如: vohive_v1.0.0_linux_amd64
-	targetGoos := runtime.GOOS
 	targetGoarch := runtime.GOARCH
 	if targetGoarch == "arm" {
-		targetGoarch = "armv7" // 根据 Makefile 中的定义，vohive 编的 arm 是 armv7
+		targetGoarch = "armv7"
 	}
 
-	binaryName := "vohive"
-	assetPrefix := fmt.Sprintf("%s_%s_%s_%s", binaryName, release.TagName, targetGoos, targetGoarch)
-
+	assetName := fmt.Sprintf("vohive_%s_%s_%s", release.TagName, runtime.GOOS, targetGoarch)
 	var downloadURL string
 	for _, asset := range release.Assets {
-		if strings.HasPrefix(asset.Name, assetPrefix) {
+		if asset.Name == assetName {
 			downloadURL = asset.BrowserDownloadURL
 			break
 		}
 	}
-
 	if downloadURL == "" {
-		return fmt.Errorf("no matching asset found for architecture %s_%s", targetGoos, targetGoarch)
+		return fmt.Errorf("release %s has no asset %s", release.TagName, assetName)
 	}
 
 	logger.Info("开始下载更新", "url", downloadURL)
-
-	// 下载二进制
-	dlResp, err := http.Get(downloadURL)
+	downloadClient := &http.Client{Timeout: updateDownloadTimeout}
+	downloadResponse, err := downloadClient.Get(downloadURL)
 	if err != nil {
-		return fmt.Errorf("failed to download update: %w", err)
+		return fmt.Errorf("download update: %w", err)
 	}
-	defer dlResp.Body.Close()
-
-	if dlResp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download failed with status %d", dlResp.StatusCode)
+	defer downloadResponse.Body.Close()
+	if downloadResponse.StatusCode != http.StatusOK {
+		return fmt.Errorf("download update: unexpected HTTP status %s", downloadResponse.Status)
 	}
 
-	// 执行替换
-	err = selfupdate.Apply(dlResp.Body, selfupdate.Options{})
-	if err != nil {
-		// 回滚
-		if rerr := selfupdate.RollbackError(err); rerr != nil {
-			return fmt.Errorf("update failed and rollback failed: %v, original error: %w", rerr, err)
+	if err := selfupdate.Apply(downloadResponse.Body, selfupdate.Options{}); err != nil {
+		if rollbackErr := selfupdate.RollbackError(err); rollbackErr != nil {
+			return fmt.Errorf("update failed and rollback failed: %v, original error: %w", rollbackErr, err)
 		}
 		return fmt.Errorf("update failed: %w", err)
 	}
 
 	logger.Info("应用更新成功，正在准备重启...")
-
-	// 延迟退出以便接口能返回成功响应
 	go func() {
 		time.Sleep(2 * time.Second)
 		logger.Info("进程发出关闭信号以应用更新")
 		if process, err := os.FindProcess(os.Getpid()); err == nil {
-			process.Signal(syscall.SIGTERM)
-		} else {
-			os.Exit(0)
+			_ = process.Signal(syscall.SIGTERM)
+			return
 		}
+		os.Exit(0)
 	}()
 
 	return nil
+}
+
+func fetchRelease(client *http.Client, apiBaseURL string, channel releaseChannel) (*Release, error) {
+	endpoint := strings.TrimRight(apiBaseURL, "/") + "/releases/latest"
+	if channel == nightlyChannel {
+		endpoint = strings.TrimRight(apiBaseURL, "/") + "/releases?per_page=100"
+	}
+
+	request, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create release request: %w", err)
+	}
+	request.Header.Set("Accept", "application/vnd.github+json")
+	request.Header.Set("User-Agent", "ReVoHive-Updater")
+
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("request GitHub releases: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("request GitHub releases: unexpected HTTP status %s", response.Status)
+	}
+
+	if channel == stableChannel {
+		var release Release
+		if err := json.NewDecoder(response.Body).Decode(&release); err != nil {
+			return nil, fmt.Errorf("decode stable release: %w", err)
+		}
+		return &release, nil
+	}
+
+	var releases []Release
+	if err := json.NewDecoder(response.Body).Decode(&releases); err != nil {
+		return nil, fmt.Errorf("decode nightly releases: %w", err)
+	}
+	for i := range releases {
+		if releases[i].Prerelease && strings.HasPrefix(releases[i].TagName, "nightly-") {
+			return &releases[i], nil
+		}
+	}
+	return nil, fmt.Errorf("no nightly release is available")
+}
+
+func releaseChannelForVersion(version string) releaseChannel {
+	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if strings.HasPrefix(version, "nightly-") {
+		return nightlyChannel
+	}
+	return stableChannel
+}
+
+func normalizeVersion(version string, channel releaseChannel) string {
+	version = strings.TrimSpace(version)
+	if channel == nightlyChannel {
+		return strings.TrimPrefix(version, "v")
+	}
+	if strings.HasPrefix(version, "v") {
+		return version
+	}
+	return "v" + version
+}
+
+func hasNewerRelease(currentVersion, latestVersion string, channel releaseChannel) bool {
+	if channel == nightlyChannel {
+		return currentVersion != latestVersion
+	}
+	if semver.IsValid(currentVersion) && semver.IsValid(latestVersion) {
+		return semver.Compare(currentVersion, latestVersion) < 0
+	}
+	return currentVersion != latestVersion
+}
+
+func isDockerEnvironment() bool {
+	_, err := os.Stat("/.dockerenv")
+	return err == nil
 }

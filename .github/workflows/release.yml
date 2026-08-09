@@ -1,0 +1,214 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  go-check:
+    name: Go checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: |
+            apps/vohive/go.sum
+            packages/qqbot/go.sum
+            packages/quectel-qmi-go/go.sum
+            packages/vowifi-go/go.sum
+
+      - name: Vet and test all Go modules
+        run: make check-go
+
+  frontend:
+    name: Check and build frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --prefix apps/web
+
+      - name: Lint, typecheck, and test
+        run: make test-web
+
+      - name: Build frontend
+        run: npm run build --prefix apps/web
+
+      - name: Upload frontend build
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web-dist
+          path: apps/web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build-binaries:
+    name: Build linux/${{ matrix.artifact_arch }}
+    runs-on: ubuntu-latest
+    needs:
+      - go-check
+      - frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goarch: amd64
+            goarm: ''
+            artifact_arch: amd64
+          - goarch: arm64
+            goarm: ''
+            artifact_arch: arm64
+          - goarch: arm
+            goarm: '7'
+            artifact_arch: armv7
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: |
+            apps/vohive/go.sum
+            packages/qqbot/go.sum
+            packages/quectel-qmi-go/go.sum
+            packages/vowifi-go/go.sum
+
+      - name: Download frontend build
+        uses: actions/download-artifact@v4
+        with:
+          name: release-web-dist
+          path: apps/vohive/internal/web/dist
+
+      - name: Build binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILDTIME="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          mkdir -p out
+          cd apps/vohive
+          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} \
+            go build -trimpath -buildvcs=false -tags "with_utls nomsgpack" \
+            -ldflags "-s -w -X 'github.com/iniwex5/vohive/internal/global.Version=${GITHUB_REF_NAME}' -X 'github.com/iniwex5/vohive/internal/global.BuildTime=${BUILDTIME}'" \
+            -o "../../out/vohive_${GITHUB_REF_NAME}_linux_${{ matrix.artifact_arch }}" ./cmd/vohive
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries-${{ matrix.artifact_arch }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  github-release:
+    name: Publish GitHub release
+    runs-on: ubuntu-latest
+    needs: build-binaries
+    permissions:
+      contents: write
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-binaries-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum vohive_* > SHA256SUMS
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: VoHive ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: false
+          make_latest: true
+          files: dist/*
+          fail_on_unmatched_files: true
+
+  container:
+    name: Publish multi-arch container
+    runs-on: ubuntu-latest
+    needs: build-binaries
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=${{ github.ref_name }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Prepare build metadata
+        id: build_meta
+        shell: bash
+        run: |
+          echo "buildtime=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            BUILDTIME=${{ steps.build_meta.outputs.buildtime }}
+            REVISION=${{ github.sha }}
+            ENABLE_UPX=0

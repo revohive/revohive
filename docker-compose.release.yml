@@ -1,0 +1,17 @@
+# Use the stable multi-arch image published by .github/workflows/release.yml.
+
+services:
+  vohive:
+    image: ghcr.io/revohive/revohive:latest
+    container_name: vohive
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    volumes:
+      - ./config:/app/config
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - /dev:/dev
+    environment:
+      TZ: Asia/Hong_Kong
+      CONFIG_PATH: /app/config/config.yaml
