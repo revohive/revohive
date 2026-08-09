@@ -157,6 +157,21 @@ func (c *qmiBootstrapDiscoveryCache) Get() ([]QMIDevice, error) {
 	return c.list, c.err
 }
 
+func resolveManagedQMIBootstrapAttachment(cfg config.DeviceConfig, hardware []CompatibleModem) (QMIDevice, bool) {
+	resolved := ResolveDeviceIdentities(hardware, []config.DeviceConfig{cfg})
+	if len(resolved.Matched) == 0 {
+		return QMIDevice{}, false
+	}
+
+	hw := resolved.Matched[0].Hardware
+	return QMIDevice{
+		ControlPath:  strings.TrimSpace(hw.ControlPath),
+		NetInterface: hw.NetInterface,
+		ATPort:       hw.ATPort,
+		USBPath:      hw.USBPath,
+	}, true
+}
+
 func buildESIMQMITransport(cfg config.DeviceConfig, qmiCore *qmicore.Manager) (esim.QMIAPDUTransport, esim.QMIAPDUTransportLifecycle, error) {
 	if deriveESIMTransport(cfg) != config.ESIMTransportQMI {
 		return nil, nil, nil
@@ -299,15 +314,8 @@ func (p *Pool) AddWorkerFromConfig(devCfg config.DeviceConfig) (*Worker, error) 
 				logger.Debug("QMI 静态路径启动前发现失败", "device", devCfg.ID, "err", qmiErr)
 			} else {
 				hardware := p.collectRescanHardware(qmiList, liveWorkerIndex)
-				resolved := ResolveDeviceIdentities(hardware, []config.DeviceConfig{devCfg})
-				if len(resolved.Matched) > 0 {
-					hw := resolved.Matched[0].Hardware
-					selected = QMIDevice{
-						ControlPath:  strings.TrimSpace(hw.ControlPath),
-						NetInterface: hw.NetInterface,
-						ATPort:       hw.ATPort,
-						USBPath:      hw.USBPath,
-					}
+				if live, ok := resolveManagedQMIBootstrapAttachment(devCfg, hardware); ok {
+					selected = live
 					selectedByDiscovery = true
 				}
 			}
