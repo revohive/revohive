@@ -18,12 +18,13 @@ jobs:
   go-check:
     name: Go checks
     runs-on: ubuntu-latest
+    needs: web-check
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.work
           cache-dependency-path: |
@@ -31,6 +32,12 @@ jobs:
             packages/qqbot/go.sum
             packages/quectel-qmi-go/go.sum
             packages/vowifi-go/go.sum
+
+      - name: Download frontend build
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-web-dist
+          path: apps/vohive/internal/web/dist
 
       - name: Vet and test all Go modules
         run: make check-go
@@ -40,10 +47,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: npm
@@ -59,7 +66,7 @@ jobs:
         run: npm run build --prefix apps/web
 
       - name: Upload frontend build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ci-web-dist
           path: apps/web/dist
@@ -69,15 +76,13 @@ jobs:
   build-smoke:
     name: Integrated build smoke test
     runs-on: ubuntu-latest
-    needs:
-      - go-check
-      - web-check
+    needs: go-check
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.work
           cache-dependency-path: |
@@ -87,7 +92,7 @@ jobs:
             packages/vowifi-go/go.sum
 
       - name: Download frontend build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ci-web-dist
           path: apps/vohive/internal/web/dist

@@ -35,7 +35,7 @@ jobs:
       revision: ${{ steps.meta.outputs.revision }}
     steps:
       - name: Checkout with tags
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
@@ -75,12 +75,12 @@ jobs:
     if: needs.metadata.outputs.build == 'true'
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.metadata.outputs.revision }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: npm
@@ -92,7 +92,7 @@ jobs:
           npm run build --prefix apps/web
 
       - name: Upload frontend build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-web-dist
           path: apps/web/dist
@@ -121,12 +121,12 @@ jobs:
             artifact_arch: armv7
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.metadata.outputs.revision }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.work
           cache-dependency-path: |
@@ -136,7 +136,7 @@ jobs:
             packages/vowifi-go/go.sum
 
       - name: Download frontend build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: nightly-web-dist
           path: apps/vohive/internal/web/dist
@@ -153,7 +153,7 @@ jobs:
             -o "../../out/vohive_${{ needs.metadata.outputs.version }}_linux_${{ matrix.artifact_arch }}" ./cmd/vohive
 
       - name: Upload commit artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-binaries-${{ matrix.artifact_arch }}
           path: out/*
@@ -171,7 +171,7 @@ jobs:
       contents: write
     steps:
       - name: Download binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: nightly-binaries-*
           merge-multiple: true

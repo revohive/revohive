@@ -16,12 +16,13 @@ jobs:
   go-check:
     name: Go checks
     runs-on: ubuntu-latest
+    needs: frontend
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.work
           cache-dependency-path: |
@@ -29,6 +30,12 @@ jobs:
             packages/qqbot/go.sum
             packages/quectel-qmi-go/go.sum
             packages/vowifi-go/go.sum
+
+      - name: Download frontend build
+        uses: actions/download-artifact@v8
+        with:
+          name: release-web-dist
+          path: apps/vohive/internal/web/dist
 
       - name: Vet and test all Go modules
         run: make check-go
@@ -38,10 +45,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: npm
@@ -57,7 +64,7 @@ jobs:
         run: npm run build --prefix apps/web
 
       - name: Upload frontend build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-web-dist
           path: apps/web/dist
@@ -67,9 +74,7 @@ jobs:
   build-binaries:
     name: Build linux/${{ matrix.artifact_arch }}
     runs-on: ubuntu-latest
-    needs:
-      - go-check
-      - frontend
+    needs: go-check
     strategy:
       fail-fast: false
       matrix:
@@ -85,10 +90,10 @@ jobs:
             artifact_arch: armv7
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.work
           cache-dependency-path: |
@@ -98,7 +103,7 @@ jobs:
             packages/vowifi-go/go.sum
 
       - name: Download frontend build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-web-dist
           path: apps/vohive/internal/web/dist
@@ -116,7 +121,7 @@ jobs:
             -o "../../out/vohive_${GITHUB_REF_NAME}_linux_${{ matrix.artifact_arch }}" ./cmd/vohive
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-binaries-${{ matrix.artifact_arch }}
           path: out/*
@@ -131,7 +136,7 @@ jobs:
       contents: write
     steps:
       - name: Download binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-binaries-*
           merge-multiple: true
@@ -164,16 +169,16 @@ jobs:
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -181,7 +186,7 @@ jobs:
 
       - name: Extract image metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -197,7 +202,7 @@ jobs:
           echo "buildtime=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "${GITHUB_OUTPUT}"
 
       - name: Build and push image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
